@@ -1,0 +1,605 @@
+# FerroTune tweak catalog.
+#
+# Each tweak lists registry values and service startup types to set.
+# Before applying, FerroTune saves the exact current state, and "Undo" restores it.
+# `undo` is only a fallback for tweaks that were applied before FerroTune saw them
+# (for example by another tool): omitted on a registry op means "delete the value".
+#
+# Many entries are based on Chris Titus Tech's WinUtil (MIT), see THIRD_PARTY_NOTICES.md.
+#
+# requires: desktop | laptop | win11 | nvidia | amd_cpu | intel_cpu
+# restart:  none | explorer | logoff | reboot
+# level:    safe | advanced | risky (lowers protection on purpose: red, asks first)
+# special:  power | timer | hibernate | defender | dxprefs | shadercache (extra work in src/special.rs)
+# extra:    (on a registry op) written on apply, not required to count as applied
+# oneclick: true = part of "Optimize in one click" (safe for everyone, no feature people may need is lost)
+# with:     ids of tweaks applied together with this one
+# tags:     what it does for the user: fps | input | smooth | aim | privacy | background | look | comfort | junk | stable | disk
+# common:   true = useful on every PC (privacy, junk removal), picked by "Select common".
+#           Everything else depends on the device and how it is used: the user picks it.
+
+# ─────────────────────────────── Privacy ───────────────────────────────
+
+[[tweak]]
+id = "telemetry"
+oneclick = true
+tags = ["privacy", "background"]
+common = true
+category = "privacy"
+level = "safe"
+restart = "reboot"
+title_en = "Disable telemetry"
+title_ru = "Отключить телеметрию"
+desc_en = "Turns off Connected User Experiences (DiagTrack), the advertising ID, tailored experiences, inking/typing data collection and feedback prompts."
+desc_ru = "Выключает службу телеметрии DiagTrack, рекламный ID, «персональные рекомендации», сбор данных ввода и рукописного текста, запросы отзывов."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo', name = "Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Privacy', name = "TailoredExperiencesWithDiagnosticDataEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy', name = "HasAccepted", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Input\TIPC', name = "Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\InputPersonalization', name = "RestrictImplicitInkCollection", value = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\InputPersonalization', name = "RestrictImplicitTextCollection", value = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\InputPersonalization\TrainedDataStore', name = "HarvestContacts", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Personalization\Settings', name = "AcceptedPrivacyPolicy", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "Start_TrackProgs", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Siuf\Rules', name = "NumberOfSIUFInPeriod", value = { type = "Dword", data = 0 } },
+]
+svc = [
+  { name = "DiagTrack", start = "Disabled", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "edge_debloat"
+oneclick = true
+tags = ["privacy", "junk"]
+common = true
+category = "privacy"
+level = "safe"
+restart = "none"
+title_en = "Debloat Microsoft Edge"
+title_ru = "Вычистить Microsoft Edge"
+desc_en = "Edge no longer keeps running in the background after you close it and is not preloaded at startup. Turns off Edge telemetry, recommendations, shopping assistant, Rewards, Collections, sidebar widgets, the first-run setup and the \"make Edge default\" nagging; stops Edge updates from putting a desktop shortcut. Edge will show \"managed by your organization\": that is how these settings work. Restart Edge to see it."
+desc_ru = "Edge больше не висит в фоне после закрытия и не запускается заранее вместе с Windows. Выключает телеметрию Edge, рекомендации, помощника покупок, Rewards, «Коллекции», виджеты, мастер первого запуска и уговоры сделать Edge браузером по умолчанию; обновления Edge больше не кладут ярлык на рабочий стол. Edge будет писать «управляется организацией»: так работают эти настройки. Заработает после перезапуска Edge."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\EdgeUpdate', name = "CreateDesktopShortcutDefault", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "PersonalizationReportingEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "ShowRecommendationsEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "HideFirstRunExperience", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "UserFeedbackAllowed", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "ConfigureDoNotTrack", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "AlternateErrorPagesEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "EdgeCollectionsEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "EdgeShoppingAssistantEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "MicrosoftEdgeInsiderPromotionEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "ShowMicrosoftRewards", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "WebWidgetAllowed", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "DiagnosticData", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "EdgeAssetDeliveryServiceEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "WalletDonationEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "DefaultBrowserSettingsCampaignEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "BackgroundModeEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "StartupBoostEnabled", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "activity_history"
+oneclick = true
+tags = ["privacy"]
+common = true
+category = "privacy"
+level = "safe"
+restart = "logoff"
+title_en = "Disable activity history"
+title_ru = "Отключить историю активности"
+desc_en = "Stops Windows from publishing and uploading your activity history. Clipboard history keeps working."
+desc_ru = "Windows перестаёт собирать и отправлять историю того, что ты открывал. Журнал буфера обмена продолжает работать."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\System', name = "PublishUserActivities", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\System', name = "UploadUserActivities", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "location"
+tags = ["privacy"]
+category = "privacy"
+level = "safe"
+restart = "reboot"
+title_en = "Disable location tracking"
+title_ru = "Отключить отслеживание местоположения"
+desc_en = "Denies location access to apps and stops the geolocation service. Weather and Find My Device will not know where you are."
+desc_ru = "Запрещает приложениям доступ к местоположению и выключает службу геолокации. Погода и «Поиск устройства» не будут знать, где ты."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location', name = "Value", value = { type = "Sz", data = "Deny" }, undo = { type = "Sz", data = "Allow" } },
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}', name = "SensorPermissionState", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SYSTEM\Maps', name = "AutoUpdateEnabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+]
+svc = [
+  { name = "lfsvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "delivery_optimization"
+oneclick = true
+tags = ["background"]
+common = true
+category = "privacy"
+level = "safe"
+restart = "none"
+title_en = "Stop sharing updates with other PCs"
+title_ru = "Не раздавать обновления другим ПК"
+desc_en = "Delivery Optimization stops uploading Windows updates to other computers over your internet connection. Updates still download normally."
+desc_ru = "Windows перестаёт раздавать обновления чужим компьютерам через твой интернет. Сами обновления скачиваются как обычно."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization', name = "DODownloadMode", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "device_metadata"
+oneclick = true
+tags = ["junk"]
+common = true
+category = "privacy"
+level = "safe"
+restart = "none"
+title_en = "Block device companion apps"
+title_ru = "Не ставить «фирменные» приложения устройств"
+desc_en = "Windows stops downloading extra apps and ads when you plug in a new device (for example a monitor or mouse)."
+desc_ru = "Windows перестаёт сама скачивать дополнительные приложения и рекламу, когда подключаешь новое устройство, например монитор или мышь."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\Device Metadata', name = "PreventDeviceMetadataFromNetwork", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "wpbt"
+special = "wpbt"
+tags = ["junk"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_en = "Block firmware-installed programs (WPBT)"
+title_ru = "Запретить программы из BIOS (WPBT)"
+desc_en = "Stops Windows from running programs embedded in the motherboard firmware at boot (vendor utilities, anti-theft agents). Some OEM laptop features may stop working."
+desc_ru = "Windows не будет запускать при загрузке программы, зашитые в BIOS материнки: фирменные утилиты производителя, «антивор». На некоторых ноутбуках могут пропасть фирменные функции."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\Session Manager', name = "DisableWpbtExecution", value = { type = "Dword", data = 1 } },
+]
+
+# ─────────────────────────────── Gaming ────────────────────────────────
+
+[[tweak]]
+id = "mouse_accel"
+oneclick = true
+tags = ["aim"]
+category = "gaming"
+level = "safe"
+restart = "logoff"
+title_en = "Disable mouse acceleration"
+title_ru = "Отключить ускорение мыши"
+desc_en = "Turns off \"Enhance pointer precision\": the cursor moves exactly as far as your hand does, which keeps aim consistent in games."
+desc_ru = "Выключает «Повышенную точность установки указателя»: курсор двигается ровно настолько, насколько двигается рука. Прицел в играх становится стабильнее."
+reg = [
+  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseSpeed", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "1" } },
+  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold1", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "6" } },
+  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold2", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "10" } },
+]
+
+[[tweak]]
+id = "game_dvr"
+oneclick = true
+tags = ["fps"]
+category = "gaming"
+level = "safe"
+restart = "logoff"
+title_en = "Disable background game recording"
+title_ru = "Отключить фоновую запись игр"
+desc_en = "Stops Xbox Game Bar from recording gameplay in the background, which costs some FPS. Screenshots with Win+Alt+PrtScn still work."
+desc_ru = "Xbox Game Bar перестаёт записывать игру в фоне, а эта запись отнимает немного FPS. Скриншоты через Win+Alt+PrtScn работают."
+reg = [
+  { hive = "HKCU", path = 'System\GameConfigStore', name = "GameDVR_Enabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\GameDVR', name = "AppCaptureEnabled", value = { type = "Dword", data = 0 }, extra = true },
+]
+
+[[tweak]]
+id = "game_mode"
+oneclick = true
+tags = ["fps"]
+category = "gaming"
+level = "safe"
+restart = "none"
+title_en = "Enable Game Mode"
+title_ru = "Включить игровой режим"
+desc_en = "Windows Game Mode pauses updates and background work while a game runs. It is on by default, this turns it back on if something disabled it."
+desc_ru = "Игровой режим Windows притормаживает обновления и фоновые задачи, пока идёт игра. По умолчанию он включён, твик возвращает его, если что-то его выключило."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AllowAutoGameMode", value = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AutoGameModeEnabled", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "sticky_keys"
+oneclick = true
+tags = ["comfort"]
+category = "gaming"
+level = "safe"
+restart = "logoff"
+title_en = "Disable the Sticky Keys popup"
+title_ru = "Убрать окно залипания клавиш"
+desc_en = "Pressing Shift five times no longer throws you out of a game with the Sticky Keys dialog."
+desc_ru = "Пять нажатий Shift больше не выкидывают из игры окном «Залипание клавиш»."
+reg = [
+  { hive = "HKCU", path = 'Control Panel\Accessibility\StickyKeys', name = "Flags", value = { type = "Sz", data = "506" }, undo = { type = "Sz", data = "510" } },
+]
+
+[[tweak]]
+id = "mpo_off"
+tags = ["smooth"]
+category = "gaming"
+level = "advanced"
+restart = "reboot"
+title_en = "Disable Multiplane Overlay (MPO)"
+title_ru = "Отключить Multiplane Overlay (MPO)"
+desc_en = "Fixes flickering, black screens and stutter in some browsers and games, mostly on NVIDIA cards. Only use it if you actually have these problems."
+desc_ru = "Лечит мерцание, чёрные экраны и микрофризы в браузерах и играх, чаще всего на видеокартах NVIDIA. Ставь, только если такие проблемы правда есть."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\Dwm', name = "OverlayTestMode", value = { type = "Dword", data = 5 } },
+]
+
+[[tweak]]
+id = "no_wu_drivers"
+tags = ["stable"]
+category = "system"
+level = "advanced"
+restart = "none"
+title_en = "Windows does not install drivers by itself"
+title_ru = "Windows не ставит драйверы сама"
+desc_en = "Windows Update stops fetching drivers when a device is installed, so it cannot swap your chosen graphics driver for its own. FerroTune turns this on before a clean driver install; undo it here any time. Drivers for new devices then come from their makers' sites."
+desc_ru = "Windows Update перестаёт сам качать драйверы для устройств и не подменит выбранный драйвер видеокарты своим. FerroTune включает это перед чистой установкой драйвера, откатить можно здесь. Драйверы для новых устройств тогда ставишь с сайтов производителей."
+reg = [
+  # The group policy "Do not include drivers with Windows Updates": what actually stops Windows Update from
+  # installing drivers. The status follows it; the two below also stop Windows from looking for drivers of
+  # newly connected devices online, and are set together with it (extra = not part of the status).
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate', name = "ExcludeWUDriversInQualityUpdate", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching', name = "SearchOrderConfig", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 }, extra = true },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\DriverSearching', name = "DontSearchWindowsUpdate", value = { type = "Dword", data = 1 }, extra = true },
+]
+
+[[tweak]]
+id = "xbox_off"
+tags = ["background"]
+category = "gaming"
+level = "advanced"
+restart = "reboot"
+title_en = "Turn off Xbox services"
+title_ru = "Выключить службы Xbox"
+desc_en = "Disables Xbox Live sign-in, cloud saves, Xbox networking and the Xbox accessory service. Game Bar itself keeps working (overlay, FPS counter, screenshots). Games from Game Pass and the Xbox app, Minecraft Bedrock sign-in and Xbox cloud saves stop working; Xbox Wireless Adapter pads may need the service back."
+desc_ru = "Выключает вход в Xbox Live, облачные сохранения, сеть Xbox и службу аксессуаров Xbox. Сам Game Bar работает (оверлей, счётчик FPS, скриншоты). Перестанут работать игры из Game Pass и приложения Xbox, вход в Minecraft Bedrock и облачные сохранения Xbox; геймпадам через Xbox Wireless Adapter служба может понадобиться."
+svc = [
+  { name = "XblAuthManager", start = "Disabled", undo = "Manual" },
+  { name = "XblGameSave", start = "Disabled", undo = "Manual" },
+  { name = "XboxNetApiSvc", start = "Disabled", undo = "Manual" },
+  { name = "XboxGipSvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "timer_res"
+oneclick = true
+tags = ["input"]
+category = "gaming"
+level = "advanced"
+restart = "reboot"
+requires = ["win11"]
+special = "timer"
+title_en = "0.5 ms timer resolution (lower input delay)"
+title_ru = "Таймер 0.5 мс (меньше задержка ввода)"
+desc_en = "A tiny background copy of FerroTune (no window, ~0% CPU) starts with Windows and holds the system timer at 0.5 ms instead of the usual 1-15.6 ms: games sleep and wake more precisely, frame pacing and input feel tighter. Slightly more power use, not for laptops on battery."
+desc_ru = "Маленькая фоновая копия FerroTune (без окна, ~0% CPU) стартует с Windows и держит системный таймер на 0.5 мс вместо обычных 1-15.6 мс: игры точнее засыпают и просыпаются, кадры ровнее, ввод отзывчивее. Чуть больше расход энергии, ноутбукам от батареи не нужно."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\Session Manager\kernel', name = "GlobalTimerResolutionRequests", value = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Run', name = "FerroTune Timer", value = { type = "Sz", data = '"{exe}" --timer' } },
+]
+
+[[tweak]]
+id = "shader_cache_av"
+oneclick = true
+tags = ["smooth", "fps"]
+category = "gaming"
+level = "advanced"
+restart = "none"
+special = "shadercache"
+title_en = "Shader caches: skip antivirus scanning"
+title_ru = "Кэш шейдеров без проверки антивирусом"
+desc_en = "Adds the shader cache folders (DirectX, NVIDIA/AMD/Intel and Steam shadercache) to Microsoft Defender exclusions. When a game compiles shaders it writes thousands of small files, and Defender scans each one at that moment: that adds stutter right in the match. Only these cache folders are excluded, Defender keeps protecting everything else. Switching off removes exactly the exclusions FerroTune added."
+desc_ru = "Добавляет папки кэша шейдеров (DirectX, NVIDIA/AMD/Intel и shadercache Steam) в исключения Microsoft Defender. Когда игра компилирует шейдеры, она пишет тысячи мелких файлов, и Defender тут же проверяет каждый: это добавляет фризы прямо в катке. Исключаются только папки кэша, всё остальное Defender защищает как раньше. Выключение убирает ровно те исключения, что добавил FerroTune."
+
+[[tweak]]
+id = "power_plan"
+oneclick = true
+tags = ["fps", "input"]
+category = "gaming"
+level = "advanced"
+restart = "none"
+requires = ["desktop"]
+special = "power"
+title_en = "FerroTune power plan"
+title_ru = "План питания FerroTune"
+desc_en = "A copy of your current power plan (same sleep and screen timeouts) tuned for response: energy performance preference 0 instead of 25, full boost, no core parking, USB, PCIe, SATA and NVMe never drop into power saving. The CPU and devices answer at once instead of waking up first: fewer micro-stutters, steadier input. Undo switches back to your old plan and deletes this one."
+desc_ru = "Копия твоего текущего плана питания (те же сон и отключение экрана), настроенная на отклик: приоритет производительности 0 вместо 25, полный буст, без парковки ядер, USB, PCIe, SATA и NVMe никогда не уходят в энергосбережение. Процессор и устройства отвечают сразу, а не просыпаются: меньше микрофризов, ровнее ввод. «Откатить» вернёт старый план и удалит этот."
+
+[[tweak]]
+id = "hags"
+special = "hags"
+tags = ["fps"]
+category = "gaming"
+level = "advanced"
+restart = "reboot"
+title_en = "Hardware-accelerated GPU scheduling (HAGS)"
+title_ru = "Аппаратное планирование GPU (HAGS)"
+desc_en = "The GPU manages its own memory and queue. Required for DLSS Frame Generation and usually a bit lower latency on RTX 30+ / RX 6000+. On older cards and some games it can be worse: compare."
+desc_ru = "Видеокарта сама управляет своей памятью и очередью. Нужно для DLSS Frame Generation, на RTX 30+ / RX 6000+ обычно чуть меньше задержка. На старых картах и в некоторых играх бывает хуже: сравни."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\GraphicsDrivers', name = "HwSchMode", value = { type = "Dword", data = 2 }, undo = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "windowed_games"
+oneclick = true
+tags = ["input", "smooth"]
+category = "gaming"
+level = "advanced"
+restart = "none"
+requires = ["win11"]
+special = "dxprefs"
+title_en = "Optimizations for windowed games"
+title_ru = "Оптимизации для оконных игр"
+desc_en = "Windows 11 runs older DirectX 10/11 games in windowed and borderless mode with the modern flip model: lower latency, VRR and Auto HDR work. Opinions differ: some games feel better, some players see stutter or overlay issues. Try it and undo if you do not like it."
+desc_ru = "Windows 11 запускает старые игры на DirectX 10/11 в оконном режиме и «без рамки» через современную модель вывода: меньше задержка, работают VRR и Auto HDR. Мнения расходятся: где-то лучше, у кого-то появляются фризы или проблемы с оверлеями. Попробуй и откати, если не понравится."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\DirectX\UserGpuPreferences', name = "DirectXUserGlobalSettings", value = { type = "Sz", data = "" } },
+]
+
+# ─────────────────────────────── Interface ─────────────────────────────
+
+[[tweak]]
+id = "animations_off"
+tags = ["look"]
+category = "interface"
+level = "safe"
+restart = "logoff"
+title_en = "Turn off Windows animations (keep smooth fonts)"
+title_ru = "Убрать анимации Windows (шрифты оставить сглаженными)"
+desc_en = "Visual effects set to best performance: no window open/close and minimize animations, no fading menus and tooltips, no taskbar animations, no shadows and translucent selection, no Aero Peek, window contents are not redrawn while dragging. Windows feel instant and sharper. Kept on: ClearType font smoothing and picture thumbnails. Takes effect after signing out."
+desc_ru = "Визуальные эффекты в режим «наилучшее быстродействие»: без анимации открытия, закрытия и сворачивания окон, без плавных меню и подсказок, без анимаций панели задач, без теней и полупрозрачного выделения, без Aero Peek, окно не перерисовывается при перетаскивании. Всё открывается мгновенно и выглядит резче. Остаются: сглаживание шрифтов ClearType и миниатюры картинок. Заработает после выхода из системы."
+reg = [
+  { hive = "HKCU", path = 'Control Panel\Desktop', name = "UserPreferencesMask", value = { type = "Binary", data = [144, 18, 3, 128, 16, 0, 0, 0] }, undo = { type = "Binary", data = [158, 30, 7, 128, 18, 0, 0, 0] } },
+  { hive = "HKCU", path = 'Control Panel\Desktop', name = "DragFullWindows", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "1" } },
+  { hive = "HKCU", path = 'Control Panel\Desktop', name = "FontSmoothing", value = { type = "Sz", data = "2" }, undo = { type = "Sz", data = "2" } },
+  { hive = "HKCU", path = 'Control Panel\Desktop\WindowMetrics', name = "MinAnimate", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "1" } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "TaskbarAnimations", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "ListviewAlphaSelect", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "ListviewShadow", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "IconsOnly", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects', name = "VisualFXSetting", value = { type = "Dword", data = 3 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\DWM', name = "EnableAeroPeek", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "bing_search"
+oneclick = true
+tags = ["privacy"]
+common = true
+category = "interface"
+level = "safe"
+restart = "explorer"
+title_en = "Remove web results from Start search"
+title_ru = "Убрать интернет из поиска в Пуске"
+desc_en = "Start menu search shows only your apps, files and settings, without Bing results. Search also gets faster."
+desc_ru = "Поиск в меню Пуск показывает только твои программы, файлы и настройки, без результатов из Bing. Заодно поиск работает быстрее."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Search', name = "BingSearchEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Policies\Microsoft\Windows\Explorer', name = "DisableSearchBoxSuggestions", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "end_task"
+tags = ["comfort"]
+category = "interface"
+level = "safe"
+restart = "none"
+requires = ["win11"]
+title_en = "\"End task\" in the taskbar menu"
+title_ru = "«Завершить задачу» в меню панели задач"
+desc_en = "Right-click a program on the taskbar to kill it, without opening Task Manager."
+desc_ru = "Правый клик по программе на панели задач позволяет сразу её закрыть, не открывая диспетчер задач."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings', name = "TaskbarEndTask", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "bsod_details"
+tags = ["look"]
+category = "interface"
+level = "safe"
+restart = "reboot"
+title_en = "Detailed blue screen"
+title_ru = "Подробный синий экран"
+desc_en = "Blue screens show the technical error code and parameters instead of a sad smiley. Useful when tuning overclocks."
+desc_ru = "Синий экран показывает технический код ошибки и параметры вместо грустного смайлика. Полезно, когда подбираешь разгон."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\CrashControl', name = "DisplayParameters", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\CrashControl', name = "DisableEmoticon", value = { type = "Dword", data = 1 } },
+]
+
+# ─────────────────────────────── System ────────────────────────────────
+
+[[tweak]]
+id = "background_apps"
+oneclick = true
+tags = ["background"]
+category = "system"
+level = "safe"
+restart = "logoff"
+title_en = "Stop Store apps running in the background"
+title_ru = "Запретить приложениям Store работать в фоне"
+desc_en = "Microsoft Store apps (Mail, Weather, Xbox and so on) stop running when they are closed. Their notifications may arrive late."
+desc_ru = "Приложения из Microsoft Store (Почта, Погода, Xbox и другие) перестают работать, когда закрыты. Уведомления от них могут приходить с задержкой."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications', name = "GlobalUserDisabled", value = { type = "Dword", data = 1 }, undo = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "services_manual"
+oneclick = true
+tags = ["background"]
+category = "system"
+level = "safe"
+restart = "reboot"
+title_en = "Set rarely used services to manual"
+title_ru = "Редкие службы — запуск вручную"
+desc_en = "Maps updates and Storage Service no longer start with Windows. They still start on demand when something needs them."
+desc_ru = "Службы обновления карт и хранилища больше не стартуют вместе с Windows. Если они понадобятся, Windows запустит их сама."
+svc = [
+  { name = "MapsBroker", start = "Manual", undo = "AutomaticDelayed" },
+  { name = "StorSvc", start = "Manual", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "hibernate_off"
+oneclick = true
+tags = ["disk"]
+category = "system"
+level = "safe"
+restart = "none"
+requires = ["desktop"]
+special = "hibernate"
+title_en = "Turn off hibernation"
+title_ru = "Отключить гибернацию"
+desc_en = "Deletes hiberfil.sys (as large as a big part of your RAM) and turns off Fast Startup with it, so a shutdown is a real shutdown: fewer driver glitches after power on. Sleep keeps working."
+desc_ru = "Удаляет hiberfil.sys (размером с большую часть оперативки) и вместе с ним выключает «Быстрый запуск»: выключение становится настоящим, меньше глюков драйверов после включения. Сон работает как раньше."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\Power', name = "HibernateEnabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "services_trim"
+oneclick = true
+tags = ["background", "fps"]
+category = "system"
+level = "advanced"
+restart = "reboot"
+title_en = "Disable background Windows services"
+title_ru = "Отключить фоновые службы Windows"
+desc_en = "Error reporting, diagnostics and troubleshooters, link tracking, compatibility assistant, parental controls, Offline Files, retail demo, WAP push, fax and phone service stop running in the background. Lost: Windows troubleshooters, Family Safety limits, calls through Phone Link."
+desc_ru = "Перестают работать в фоне: отчёты об ошибках, диагностика и средства устранения неполадок, отслеживание ссылок, помощник совместимости, родительский контроль, автономные файлы, демо-режим магазина, WAP push, факс и служба телефона. Не будет: «Устранения неполадок» Windows, ограничений Family Safety и звонков через «Связь с телефоном»."
+svc = [
+  { name = "WerSvc", start = "Disabled", undo = "Manual" },
+  { name = "dmwappushservice", start = "Disabled", undo = "Manual" },
+  { name = "DPS", start = "Disabled", undo = "Automatic" },
+  { name = "WdiServiceHost", start = "Disabled", undo = "Manual" },
+  { name = "WdiSystemHost", start = "Disabled", undo = "Manual" },
+  { name = "diagnosticshub.standardcollector.service", start = "Disabled", undo = "Manual" },
+  { name = "TrkWks", start = "Disabled", undo = "Automatic" },
+  { name = "PcaSvc", start = "Disabled", undo = "AutomaticDelayed" },
+  { name = "WpcMonSvc", start = "Disabled", undo = "Manual" },
+  { name = "CscService", start = "Disabled", undo = "Manual" },
+  { name = "RetailDemo", start = "Disabled", undo = "Manual" },
+  { name = "PhoneSvc", start = "Disabled", undo = "Manual" },
+  { name = "Fax", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "print_off"
+tags = ["background"]
+category = "system"
+level = "safe"
+restart = "reboot"
+title_en = "Disable printing (Print Spooler)"
+title_ru = "Отключить печать (диспетчер печати)"
+desc_en = "The print service stops running in the background, and with it an old source of security holes (PrintNightmare). Lost: printing to any printer and Microsoft Print to PDF. Have a printer? Leave this off."
+desc_ru = "Служба печати больше не работает в фоне, заодно закрыт старый источник уязвимостей (PrintNightmare). Не будет: печати на принтер и «Печати в PDF». Есть принтер — не включай."
+svc = [
+  { name = "Spooler", start = "Disabled", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "search_off"
+tags = ["background"]
+category = "system"
+level = "advanced"
+restart = "reboot"
+title_en = "Disable search indexing"
+title_ru = "Отключить индексирование поиска"
+desc_en = "The Windows Search indexer stops scanning your folders in the background; the search box leaves the taskbar and search highlights are gone. Barely changes FPS in games: it frees a few dozen MB of memory and background disk work, noticeable on weak PCs with an HDD and on laptops. Start still finds apps and settings; finding files by content gets slower (no index)."
+desc_ru = "Индексатор Windows Search перестаёт перебирать твои папки в фоне, поле поиска пропадает с панели задач, «интересное в поиске» выключается. На FPS в играх почти не влияет: освобождает несколько десятков МБ памяти и фоновую работу диска, заметно на слабых ПК с HDD и ноутбуках. Пуск по-прежнему находит программы и настройки, а поиск файлов по содержимому станет медленнее (без индекса)."
+svc = [
+  { name = "WSearch", start = "Disabled", undo = "AutomaticDelayed" },
+]
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Search', name = "SearchboxTaskbarMode", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\SearchSettings', name = "IsDynamicSearchBoxEnabled", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "sysmain_off"
+tags = ["background"]
+category = "system"
+level = "advanced"
+restart = "reboot"
+title_en = "Disable SysMain (Superfetch)"
+title_ru = "Отключить SysMain (Superfetch)"
+desc_en = "SysMain watches which programs you start and preloads them into free memory ahead of time. On an SSD or NVMe that gains almost nothing, and on a weak PC with an HDD it is a known cause of the disk sitting at 100%. On FPS in games it has next to no effect, so do not expect a jump. Downsides: programs may open a little slower the first time after boot, and Windows memory compression, which runs through this service, stops too. That matters on 8 GB of RAM or less, so leave it on there."
+desc_ru = "SysMain следит, какие программы ты запускаешь, и заранее подгружает их в свободную память. На SSD и NVMe выигрыш от этого почти нулевой, а на слабых ПК с HDD именно SysMain часто держит диск на 100%. На FPS в играх почти не влияет, так что прироста не жди. Минусы: программы после загрузки могут открываться чуть медленнее в первый раз, и выключается сжатие памяти Windows, которое работает через эту службу. Это важно при 8 ГБ оперативки и меньше: там лучше не трогать."
+svc = [
+  { name = "SysMain", start = "Disabled", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "all_services_off"
+tags = ["background", "fps"]
+category = "system"
+level = "risky"
+restart = "reboot"
+special = "defender"
+with = ["services_trim"]
+title_en = "Disable all Windows services, Defender included"
+title_ru = "Отключить все службы Windows, вместе с Defender"
+desc_en = "Full Windows without background junk: everything from \"Disable background Windows services\" plus search indexing, SysMain and Microsoft Defender (real-time protection, cloud, network inspection, its drivers). Most FPS, but the PC is left WITHOUT an antivirus: run only files you trust. Needs Tamper Protection turned off first. Undo, reboot and turn Tamper Protection back on to restore."
+desc_ru = "Полная Windows без фонового мусора: всё из «Отключить фоновые службы Windows» плюс индексирование поиска, SysMain и Microsoft Defender (защита в реальном времени, облако, проверка сети, его драйверы). Максимум FPS, но ПК остаётся БЕЗ антивируса: запускай только то, чему доверяешь. Сначала нужно выключить «Защиту от подделки». Вернуть: «Откатить», перезагрузка и снова включить «Защиту от подделки»."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender', name = "DisableAntiSpyware", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection', name = "DisableRealtimeMonitoring", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection', name = "DisableBehaviorMonitoring", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection', name = "DisableOnAccessProtection", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection', name = "DisableScanOnRealtimeEnable", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection', name = "DisableIOAVProtection", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', name = "SpynetReporting", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender\Spynet', name = "SubmitSamplesConsent", value = { type = "Dword", data = 2 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications', name = "DisableNotifications", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\WinDefend', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 2 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\MDCoreSvc', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 2 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\WdNisSvc', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 3 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\WdNisDrv', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 3 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\WdFilter', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\WdBoot', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\Sense', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 3 } },
+]
+svc = [
+  { name = "WSearch", start = "Disabled", undo = "AutomaticDelayed" },
+  { name = "SysMain", start = "Disabled", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "vbs_off"
+special = "vbs"
+tags = ["fps"]
+category = "system"
+level = "risky"
+restart = "reboot"
+title_en = "Disable VBS and Memory Integrity"
+title_ru = "Отключить VBS и «Целостность памяти»"
+desc_en = "Virtualization-based security and Memory Integrity (HVCI) cost about 5-10% FPS on many CPUs. Turning them off removes a layer of kernel protection against malware. FACEIT and other anti-cheats that require kernel protection will NOT start: if you play on FACEIT, leave this alone."
+desc_ru = "Безопасность на основе виртуализации и «Целостность памяти» (HVCI) отнимают около 5-10% FPS на многих процессорах. Без них у ядра Windows на один слой защиты от вирусов меньше. FACEIT и другие античиты, которым нужна защита ядра, НЕ запустятся: если играешь на FACEIT, не трогай."
+reg = [
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\DeviceGuard', name = "EnableVirtualizationBasedSecurity", value = { type = "Dword", data = 0 } },
+  { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity', name = "Enabled", value = { type = "Dword", data = 0 } },
+]

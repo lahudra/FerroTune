@@ -1,0 +1,381 @@
+//! Interrupt settings per PCI device: MSI mode, interrupt priority and CPU affinity
+//! (what MSI Utility / IRQ Policy tools do), plus which USB devices hang off each controller.
+//!
+//! Settings live under
+//! `HKLM\SYSTEM\CurrentControlSet\Enum\<instance>\Device Parameters\Interrupt Management`
+//! and take effect after a reboot. Changes go through the tweak engine, so they are
+//! journaled and can be undone exactly.
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+use windows_sys::Win32::Devices::Properties::DEVPROPKEY;
+
+use crate::reg::{self, Hive, Value};
+use crate::sys::from_wide;
+use crate::tweaks::{Category, Level, RegOp, Restart, Tweak};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Gpu,
+    Net,
+    Usb,
+    Storage,
+    Audio,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Settings {
+    /// MSISupported: None = not set (driver default).
+    pub msi: Option<bool>,
+    /// DevicePriority: 0 undefined, 1 low, 2 normal, 3 high.
+    pub priority: u32,
+    /// Logical CPUs from AssignmentSetOverride when DevicePolicy = 4 (specified processors), else 0.
+    pub cpus: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub instance: String,
+    pub name: String,
+    pub kind: Kind,
+    pub msi_capable: bool,
+    pub msix_capable: bool,
+    pub max_messages: u32,
+    /// What the device uses right now (after the last boot).
+    pub msi_active: bool,
+    pub irq_count: usize,
+    pub usb_children: Vec<String>,
+    /// A mouse / keyboard hangs somewhere under this (USB) controller.
+    pub has_mouse: bool,
+    pub has_keyboard: bool,
+    pub settings: Settings,
+}
+
+const DEVPKEY_NAME: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+const DEVPKEY_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
+const DEVPKEY_CLASS: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 9 };
+const DEVPKEY_BUS_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x540b947e_8b40_45bc_a8a2_6a0b894cbda2), pid: 4 };
+const DEVPKEY_INT_SUPPORT: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 14 };
+const DEVPKEY_INT_MAX: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 15 };
+
+fn prop_bytes(dev: u32, key: &DEVPROPKEY) -> Option<Vec<u8>> {
+    unsafe {
+        let mut ty = 0u32;
+        let mut size = 0u32;
+        CM_Get_DevNode_PropertyW(dev, key, &mut ty, std::ptr::null_mut(), &mut size, 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        if CM_Get_DevNode_PropertyW(dev, key, &mut ty, buf.as_mut_ptr(), &mut size, 0) != CR_SUCCESS {
+            return None;
+        }
+        Some(buf)
+    }
+}
+
+fn prop_string(dev: u32, key: &DEVPROPKEY) -> Option<String> {
+    let b = prop_bytes(dev, key)?;
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let s = from_wide(&w).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn prop_u32(dev: u32, key: &DEVPROPKEY) -> Option<u32> {
+    let b = prop_bytes(dev, key)?;
+    Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+}
+
+fn instance_id(dev: u32) -> String {
+    let mut buf = [0u16; 512];
+    unsafe {
+        if CM_Get_Device_IDW(dev, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
+            return String::new();
+        }
+    }
+    from_wide(&buf)
+}
+
+fn children(dev: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut c = 0u32;
+        if CM_Get_Child(&mut c, dev, 0) != CR_SUCCESS {
+            return out;
+        }
+        out.push(c);
+        let mut s = c;
+        while CM_Get_Sibling(&mut s, s, 0) == CR_SUCCESS {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn walk(dev: u32, f: &mut impl FnMut(u32)) {
+    for c in children(dev) {
+        f(c);
+        walk(c, f);
+    }
+}
+
+/// (number of allocated interrupts, any of them message-signaled).
+fn interrupts(dev: u32) -> (usize, bool) {
+    let (mut count, mut msi) = (0usize, false);
+    unsafe {
+        let mut lc = 0usize;
+        if CM_Get_First_Log_Conf(&mut lc, dev, ALLOC_LOG_CONF) != CR_SUCCESS {
+            return (0, false);
+        }
+        let mut cur = lc;
+        let mut rd = 0usize;
+        while CM_Get_Next_Res_Des(&mut rd, cur, ResType_IRQ, std::ptr::null_mut(), 0) == CR_SUCCESS {
+            let mut size = 0u32;
+            if CM_Get_Res_Des_Data_Size(&mut size, rd, 0) == CR_SUCCESS && size as usize >= std::mem::size_of::<IRQ_DES_64>() {
+                let mut buf = vec![0u8; size as usize];
+                if CM_Get_Res_Des_Data(rd, buf.as_mut_ptr() as *mut _, size, 0) == CR_SUCCESS {
+                    let d = std::ptr::read_unaligned(buf.as_ptr() as *const IRQ_DES_64);
+                    count += 1;
+                    // Message-signaled interrupts get "negative" vector numbers.
+                    if (d.IRQD_Alloc_Num as i32) < 0 {
+                        msi = true;
+                    }
+                }
+            }
+            if cur != lc {
+                CM_Free_Res_Des_Handle(cur);
+            }
+            cur = rd;
+        }
+        if cur != lc {
+            CM_Free_Res_Des_Handle(cur);
+        }
+        CM_Free_Log_Conf_Handle(lc);
+    }
+    (count, msi)
+}
+
+fn kind_of(class: &str) -> Kind {
+    match class.to_ascii_lowercase().as_str() {
+        "display" => Kind::Gpu,
+        "net" => Kind::Net,
+        "usb" => Kind::Usb,
+        "scsiadapter" | "hdc" => Kind::Storage,
+        "media" => Kind::Audio,
+        _ => Kind::Other,
+    }
+}
+
+fn base(instance: &str) -> String {
+    format!(r"SYSTEM\CurrentControlSet\Enum\{instance}\Device Parameters\Interrupt Management")
+}
+fn msi_path(instance: &str) -> String {
+    format!(r"{}\MessageSignaledInterruptProperties", base(instance))
+}
+fn aff_path(instance: &str) -> String {
+    format!(r"{}\Affinity Policy", base(instance))
+}
+
+pub fn read_settings(instance: &str) -> Settings {
+    let dw = |p: &str, n: &str| match reg::read(Hive::Hklm, p, n) {
+        Some(Value::Dword(v)) => Some(v),
+        _ => None,
+    };
+    let msi = dw(&msi_path(instance), "MSISupported").map(|v| v != 0);
+    let priority = dw(&aff_path(instance), "DevicePriority").unwrap_or(0).min(3);
+    let cpus = if dw(&aff_path(instance), "DevicePolicy") == Some(4) {
+        match reg::read(Hive::Hklm, &aff_path(instance), "AssignmentSetOverride") {
+            Some(Value::Binary(b)) => {
+                let mut x = [0u8; 8];
+                for (d, s) in x.iter_mut().zip(b.iter()) {
+                    *d = *s;
+                }
+                u64::from_le_bytes(x)
+            }
+            Some(Value::Qword(v)) => v,
+            Some(Value::Dword(v)) => v as u64,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    Settings { msi, priority, cpus }
+}
+
+/// True when the device is present, started and has no problem code.
+pub fn is_started(instance: &str) -> bool {
+    let id = crate::sys::wide(instance);
+    let mut dev = 0u32;
+    unsafe {
+        if CM_Locate_DevNodeW(&mut dev, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return false;
+        }
+        let (mut status, mut problem) = (0u32, 0u32);
+        if CM_Get_DevNode_Status(&mut status, &mut problem, dev, 0) != CR_SUCCESS {
+            return false;
+        }
+        status & DN_STARTED != 0 && problem == 0
+    }
+}
+
+/// Restart a device so new interrupt settings take effect without a reboot
+/// (Windows' own `pnputil /restart-device`), then wait until it runs again.
+pub fn restart_device(instance: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(crate::nvidia::system_tool("pnputil.exe"))
+        .args(["/restart-device", instance])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    for _ in 0..60 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if is_started(instance) {
+            std::thread::sleep(std::time::Duration::from_secs(2)); // let the driver settle
+            return Ok(());
+        }
+    }
+    Err(format!("{instance}: {} ({})", crate::sys::l("устройство не запустилось после перезапуска", "device did not start again after the restart"), String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// All PCI devices that use interrupts, plus the USB devices under each controller.
+pub fn devices() -> Vec<Device> {
+    let mut root = 0u32;
+    unsafe {
+        if CM_Locate_DevNodeW(&mut root, std::ptr::null(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS {
+            return Vec::new();
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &mut |dev| {
+        let instance = instance_id(dev);
+        if !instance.to_ascii_uppercase().starts_with("PCI\\") {
+            return;
+        }
+        let (irq_count, msi_active) = interrupts(dev);
+        if irq_count == 0 {
+            return;
+        }
+        let class = prop_string(dev, &DEVPKEY_CLASS).unwrap_or_default();
+        let name = prop_string(dev, &DEVPKEY_NAME)
+            .or_else(|| prop_string(dev, &DEVPKEY_DESC))
+            .unwrap_or_else(|| instance.clone());
+        let support = prop_u32(dev, &DEVPKEY_INT_SUPPORT).unwrap_or(0);
+        let kind = kind_of(&class);
+        let mut usb_children = Vec::new();
+        let (mut has_mouse, mut has_keyboard) = (false, false);
+        if kind == Kind::Usb {
+            walk(dev, &mut |c| match prop_string(c, &DEVPKEY_CLASS).unwrap_or_default().to_ascii_lowercase().as_str() {
+                "mouse" => has_mouse = true,
+                "keyboard" => has_keyboard = true,
+                _ => {}
+            });
+            walk(dev, &mut |c| {
+                let id = instance_id(c).to_ascii_uppercase();
+                if !id.starts_with("USB\\VID_") || id.contains("&MI_") {
+                    return;
+                }
+                let n = prop_string(c, &DEVPKEY_BUS_DESC).or_else(|| prop_string(c, &DEVPKEY_DESC)).unwrap_or_default();
+                if n.is_empty() || n.to_ascii_lowercase().contains("hub") || usb_children.contains(&n) {
+                    return;
+                }
+                usb_children.push(n);
+            });
+        }
+        out.push(Device {
+            settings: read_settings(&instance),
+            instance,
+            name,
+            kind,
+            msi_capable: support & 0x2 != 0,
+            msix_capable: support & 0x4 != 0,
+            max_messages: prop_u32(dev, &DEVPKEY_INT_MAX).unwrap_or(0),
+            msi_active,
+            irq_count,
+            usb_children,
+            has_mouse,
+            has_keyboard,
+        });
+    });
+    out
+}
+
+/// A one-off tweak that sets this device's interrupt settings to `want`.
+/// It always lists all four values, so the first snapshot covers everything later changes touch.
+pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
+    let (mp, ap) = (msi_path(&dev.instance), aff_path(&dev.instance));
+    let cur = |p: &str, n: &str| reg::read(Hive::Hklm, p, n);
+    let msi = match want.msi {
+        Some(on) => Some(Value::Dword(on as u32)),
+        None => cur(&mp, "MSISupported"),
+    };
+    let priority = if want.priority == 0 { None } else { Some(Value::Dword(want.priority)) };
+    let (policy, mask) = if want.cpus != 0 {
+        (Some(Value::Dword(4)), Some(Value::Binary(want.cpus.to_le_bytes().to_vec())))
+    } else if cur(&ap, "DevicePolicy") == Some(Value::Dword(4)) {
+        (None, None)
+    } else {
+        (cur(&ap, "DevicePolicy"), cur(&ap, "AssignmentSetOverride"))
+    };
+    let op = |path: &str, name: &str, value: Option<Value>| RegOp {
+        hive: Hive::Hklm,
+        path: path.to_string(),
+        name: name.into(),
+        value,
+        undo: None,
+        extra: false,
+    };
+    Tweak {
+        id: format!("irq:{}", dev.instance),
+        category: Category::System,
+        level: Level::Advanced,
+        common: false,
+        oneclick: false,
+        restart: Restart::Reboot,
+        requires: vec![],
+        tags: vec![],
+        title_en: dev.name.clone(),
+        title_ru: dev.name.clone(),
+        desc_en: String::new(),
+        desc_ru: String::new(),
+        reg: vec![
+            op(&mp, "MSISupported", msi),
+            op(&ap, "DevicePriority", priority),
+            op(&ap, "DevicePolicy", policy),
+            op(&ap, "AssignmentSetOverride", mask),
+        ],
+        svc: vec![],
+        special: None,
+        with: vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_devices() {
+        let d = devices();
+        assert!(!d.is_empty());
+        for x in &d {
+            eprintln!(
+                "{:?} | {} | msi_cap={} msix={} max={} active_msi={} irqs={} | {:?} | usb={:?}\n    {}",
+                x.kind, x.name, x.msi_capable, x.msix_capable, x.max_messages, x.msi_active, x.irq_count, x.settings, x.usb_children, x.instance
+            );
+        }
+    }
+
+    #[test]
+    fn device_parameters_are_writable_by_admin() {
+        // Opens with write access only; nothing is written.
+        if !crate::sys::is_elevated() {
+            return;
+        }
+        for x in devices() {
+            let p = format!(r"SYSTEM\CurrentControlSet\Enum\{}\Device Parameters", x.instance);
+            let r = reg::Key::open(Hive::Hklm, &p, true);
+            eprintln!("{} -> {}", x.name, match &r { Ok(Some(_)) => "writable".to_string(), Ok(None) => "missing".into(), Err(e) => e.clone() });
+        }
+    }
+}

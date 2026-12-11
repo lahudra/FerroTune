@@ -1,0 +1,481 @@
+//! Tweak catalog, status detection, apply and exact undo.
+//!
+//! Before a tweak touches anything, the exact previous state of every value and
+//! service it changes is saved in the journal (HKLM\SOFTWARE\FerroTune\Journal,
+//! writable only by administrators). Undo restores that state. Undo only ever
+//! touches values and services the catalog declares for that tweak, so a
+//! tampered journal cannot be used to write arbitrary registry keys.
+
+use serde::{Deserialize, Serialize};
+
+use crate::hw::{HwInfo, Vendor};
+use crate::reg::{self, Hive, Value};
+use crate::svc::{self, Start};
+
+static CATALOG_TOML: &str = include_str!("../catalog/tweaks.toml");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    Privacy,
+    Gaming,
+    Interface,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Safe,
+    Advanced,
+    /// Lowers protection on purpose (Defender, VBS): shown in red, asks for confirmation.
+    Risky,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Restart {
+    None,
+    Explorer,
+    Logoff,
+    Reboot,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RegOp {
+    pub hive: Hive,
+    pub path: String,
+    pub name: String,
+    /// Target value; `None` means the value must be absent.
+    pub value: Option<Value>,
+    /// Fallback for undo without a journal entry; `None` = delete the value.
+    pub undo: Option<Value>,
+    /// Written on apply, but not needed for the tweak to count as on: Windows' own switch
+    /// (e.g. in Settings) turns the feature off without creating this value.
+    #[serde(default)]
+    pub extra: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SvcOp {
+    pub name: String,
+    pub start: Start,
+    pub undo: Start,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Tweak {
+    pub id: String,
+    pub category: Category,
+    pub level: Level,
+    /// Useful on every PC (privacy, junk removal); the rest depends on the device and its use.
+    #[serde(default)]
+    pub common: bool,
+    /// Part of "Optimize in one click".
+    #[serde(default)]
+    pub oneclick: bool,
+    pub restart: Restart,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    /// What it does for the user (UI labels): fps, input, smooth, aim, privacy, background, look, comfort, junk, stable, disk.
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub title_en: String,
+    pub title_ru: String,
+    pub desc_en: String,
+    pub desc_ru: String,
+    #[serde(default)]
+    pub reg: Vec<RegOp>,
+    #[serde(default)]
+    pub svc: Vec<SvcOp>,
+    /// Extra work done in code (see `special.rs`): "power", "timer", "hibernate", "defender".
+    #[serde(default)]
+    pub special: Option<String>,
+    /// Other tweaks applied first together with this one (undo leaves them alone).
+    #[serde(default)]
+    pub with: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Catalog {
+    tweak: Vec<Tweak>,
+}
+
+pub fn catalog() -> Vec<Tweak> {
+    let c: Catalog = toml::from_str(CATALOG_TOML).expect("built-in tweak catalog is invalid");
+    let mut list = c.tweak;
+    // `{exe}` in a string value = this program's path (autostart entries).
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
+    for t in &mut list {
+        for op in &mut t.reg {
+            for v in [&mut op.value, &mut op.undo].into_iter().flatten() {
+                if let Value::Sz(s) = v {
+                    *s = s.replace("{exe}", &exe);
+                }
+            }
+        }
+        crate::special::adjust(t);
+    }
+    list
+}
+
+impl Tweak {
+    pub fn title(&self) -> &str {
+        crate::sys::l(&self.title_ru, &self.title_en)
+    }
+
+    pub fn desc(&self) -> &str {
+        crate::sys::l(&self.desc_ru, &self.desc_en)
+    }
+
+    /// `None` if the tweak fits this PC, otherwise the reason it doesn't.
+    pub fn unavailable(&self, hw: &HwInfo) -> Option<String> {
+        use crate::sys::l;
+        for r in &self.requires {
+            let (ok, why) = match r.as_str() {
+                "win11" => (hw.win11(), l("только Windows 11", "Windows 11 only")),
+                "desktop" => (!hw.laptop, l("только для ПК", "desktops only")),
+                "laptop" => (hw.laptop, l("только для ноутбуков", "laptops only")),
+                "nvidia" => (hw.has_gpu(Vendor::Nvidia), l("нужна видеокарта NVIDIA", "needs an NVIDIA GPU")),
+                "amd_cpu" => (hw.cpu_vendor == Vendor::Amd, l("нужен процессор AMD", "needs an AMD CPU")),
+                "intel_cpu" => (hw.cpu_vendor == Vendor::Intel, l("нужен процессор Intel", "needs an Intel CPU")),
+                other => (false, other),
+            };
+            if !ok {
+                return Some(why.to_string());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Applied,
+    NotApplied,
+    Partial,
+}
+
+fn reg_matches(op: &RegOp) -> bool {
+    reg::read(op.hive, &op.path, &op.name) == op.value
+}
+
+fn svc_matches(op: &SvcOp) -> bool {
+    match svc::get(&op.name) {
+        Ok(Some(s)) => s == op.start,
+        // Not installed on this PC: nothing to do, counts as done.
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+pub fn status(t: &Tweak) -> Status {
+    if let Some(st) = crate::special::status(t) {
+        return st;
+    }
+    let checks: Vec<bool> =
+        t.reg.iter().filter(|op| !op.extra).map(reg_matches).chain(t.svc.iter().map(svc_matches)).collect();
+    if checks.iter().all(|&b| b) {
+        Status::Applied
+    } else if checks.iter().any(|&b| b) {
+        Status::Partial
+    } else {
+        Status::NotApplied
+    }
+}
+
+// ───────────────────────────── journal ─────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RegPrior {
+    hive: Hive,
+    path: String,
+    name: String,
+    key_existed: bool,
+    old: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SvcPrior {
+    name: String,
+    old: Option<Start>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Entry {
+    reg: Vec<RegPrior>,
+    svc: Vec<SvcPrior>,
+}
+
+/// Where the undo journal lives. Production: HKLM (admin-only). Tests: HKCU.
+pub struct Journal {
+    hive: Hive,
+    path: String,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Journal { hive: Hive::Hklm, path: r"SOFTWARE\FerroTune\Journal".into() }
+    }
+}
+
+impl Journal {
+    fn load(&self, id: &str) -> Option<Entry> {
+        match reg::read(self.hive, &self.path, id)? {
+            Value::Sz(s) => serde_json::from_str(&s).ok(),
+            _ => None,
+        }
+    }
+
+    fn save(&self, id: &str, e: &Entry) -> Result<(), String> {
+        let s = serde_json::to_string(e).map_err(|e| e.to_string())?;
+        reg::write(self.hive, &self.path, id, Some(&Value::Sz(s)))
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        reg::write(self.hive, &self.path, id, None)
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.load(id).is_some()
+    }
+}
+
+fn snapshot(t: &Tweak) -> Result<Entry, String> {
+    let reg = t
+        .reg
+        .iter()
+        .map(|op| RegPrior {
+            hive: op.hive,
+            path: op.path.clone(),
+            name: op.name.clone(),
+            key_existed: reg::key_exists(op.hive, &op.path),
+            old: reg::read(op.hive, &op.path, &op.name),
+        })
+        .collect();
+    let mut svc = Vec::new();
+    for op in &t.svc {
+        svc.push(SvcPrior { name: op.name.clone(), old: svc::get(&op.name)? });
+    }
+    Ok(Entry { reg, svc })
+}
+
+fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
+    let mut errors = Vec::new();
+    for p in &e.reg {
+        // Only restore what this tweak declares (journal tampering guard).
+        if !t.reg.iter().any(|op| op.hive == p.hive && op.path == p.path && op.name == p.name) {
+            continue;
+        }
+        if let Err(err) = reg::write(p.hive, &p.path, &p.name, p.old.as_ref()) {
+            errors.push(err);
+        }
+        if !p.key_existed {
+            let _ = reg::delete_key_if_empty(p.hive, &p.path);
+        }
+    }
+    for p in &e.svc {
+        if !t.svc.iter().any(|op| op.name == p.name) {
+            continue;
+        }
+        if let Some(old) = p.old {
+            if let Err(err) = svc::set(&p.name, old) {
+                errors.push(err);
+            }
+        }
+    }
+    errors
+}
+
+fn write_target(t: &Tweak) -> Result<(), String> {
+    for op in &t.reg {
+        reg::write(op.hive, &op.path, &op.name, op.value.as_ref())?;
+    }
+    for op in &t.svc {
+        svc::set(&op.name, op.start)?;
+    }
+    Ok(())
+}
+
+/// Apply a tweak. Saves the previous state first; on any failure rolls back.
+pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
+    crate::special::before_apply(t)?;
+    // Re-applying keeps the original snapshot, so undo still returns to the real "before".
+    let entry = match j.load(&t.id) {
+        Some(e) => e,
+        None => {
+            let e = snapshot(t)?;
+            j.save(&t.id, &e)?;
+            e
+        }
+    };
+    if let Err(err) = write_target(t) {
+        let _ = restore(t, &entry);
+        let _ = j.remove(&t.id);
+        return Err(err);
+    }
+    crate::special::after_apply(t)
+}
+
+/// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.
+pub fn undo(t: &Tweak, j: &Journal) -> Result<(), String> {
+    crate::special::before_undo(t)?;
+    let errors = match j.load(&t.id) {
+        Some(e) => restore(t, &e),
+        None => {
+            let mut errors = Vec::new();
+            for op in &t.reg {
+                if let Err(e) = reg::write(op.hive, &op.path, &op.name, op.undo.as_ref()) {
+                    errors.push(e);
+                }
+            }
+            for op in &t.svc {
+                if let Ok(Some(_)) = svc::get(&op.name) {
+                    if let Err(e) = svc::set(&op.name, op.undo) {
+                        errors.push(e);
+                    }
+                }
+            }
+            errors
+        }
+    };
+    let mut errors = errors;
+    if let Err(e) = crate::special::after_undo(t) {
+        errors.push(e);
+    }
+    if errors.is_empty() {
+        j.remove(&t.id)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_journal(name: &str) -> Journal {
+        Journal { hive: Hive::Hkcu, path: format!(r"Software\FerroTune\TestJournal{name}") }
+    }
+
+    const P: &str = r"Software\FerroTune\TestTarget";
+
+    fn fake(id: &str) -> Tweak {
+        Tweak {
+            id: id.into(),
+            category: Category::System,
+            level: Level::Safe,
+            common: false,
+            oneclick: false,
+            restart: Restart::None,
+            requires: vec![],
+            tags: vec![],
+            title_en: String::new(),
+            title_ru: String::new(),
+            desc_en: String::new(),
+            desc_ru: String::new(),
+            reg: vec![
+                RegOp { hive: Hive::Hkcu, path: P.into(), name: "A".into(), value: Some(Value::Dword(0)), undo: None, extra: false },
+                RegOp { hive: Hive::Hkcu, path: format!(r"{P}\Sub"), name: "B".into(), value: Some(Value::Sz("x".into())), undo: None, extra: false },
+            ],
+            svc: vec![],
+            special: None,
+            with: vec![],
+        }
+    }
+
+    #[test]
+    fn catalog_parses_and_ids_unique() {
+        let c = catalog();
+        assert!(c.len() >= 10);
+        let mut ids: Vec<_> = c.iter().map(|t| t.id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), c.len());
+        for t in &c {
+            assert!(!t.reg.is_empty() || !t.svc.is_empty() || t.special.is_some(), "{} does nothing", t.id);
+            for w in &t.with {
+                assert!(c.iter().any(|x| &x.id == w), "{}: unknown with {w}", t.id);
+            }
+            assert!(!t.tags.is_empty(), "{} has no tags", t.id);
+            for g in &t.tags {
+                const KNOWN: &[&str] = &["fps", "input", "smooth", "aim", "privacy", "background", "look", "comfort", "junk", "stable", "disk"];
+                assert!(KNOWN.contains(&g.as_str()), "{}: unknown tag {g}", t.id);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_then_undo_restores_exact_state() {
+        let j = test_journal("A");
+        let t = fake("roundtrip");
+        // Before: A exists with 7, Sub key does not exist.
+        reg::write(Hive::Hkcu, P, "A", Some(&Value::Dword(7))).unwrap();
+        assert_eq!(status(&t), Status::NotApplied);
+
+        apply(&t, &j).unwrap();
+        assert_eq!(status(&t), Status::Applied);
+        assert!(j.has("roundtrip"));
+        // Re-apply must not overwrite the original snapshot.
+        apply(&t, &j).unwrap();
+
+        undo(&t, &j).unwrap();
+        assert_eq!(reg::read(Hive::Hkcu, P, "A"), Some(Value::Dword(7)));
+        assert!(!reg::key_exists(Hive::Hkcu, &format!(r"{P}\Sub")), "created key must be removed");
+        assert!(!j.has("roundtrip"));
+
+        reg::write(Hive::Hkcu, P, "A", None).unwrap();
+        reg::delete_key_if_empty(Hive::Hkcu, P).unwrap();
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, r"Software\FerroTune\TestJournalA");
+    }
+
+    #[test]
+    fn tampered_journal_cannot_touch_undeclared_values() {
+        let j = test_journal("B");
+        let t = fake("tamper");
+        let evil = Entry {
+            reg: vec![RegPrior {
+                hive: Hive::Hkcu,
+                path: r"Software\FerroTune\TestEvil".into(),
+                name: "Run".into(),
+                key_existed: true,
+                old: Some(Value::Sz("calc.exe".into())),
+            }],
+            svc: vec![],
+        };
+        j.save("tamper", &evil).unwrap();
+        undo(&t, &j).unwrap();
+        assert_eq!(reg::read(Hive::Hkcu, r"Software\FerroTune\TestEvil", "Run"), None);
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, r"Software\FerroTune\TestJournalB");
+    }
+
+    /// `FERROTUNE_STATUS_TEST=id1,id2 cargo test live_status -- --nocapture`: read-only status of tweaks.
+    #[test]
+    fn live_status() {
+        let Ok(ids) = std::env::var("FERROTUNE_STATUS_TEST") else { return };
+        for t in catalog().iter().filter(|t| ids.split(',').any(|i| i == t.id)) {
+            eprintln!("{}: {:?}", t.id, status(t));
+        }
+    }
+
+    /// `FERROTUNE_AUDIT=1 cargo test tweak_audit -- --nocapture`: every tweak, its status and each setting
+    /// as it is on this PC (read-only).
+    #[test]
+    fn tweak_audit() {
+        if std::env::var("FERROTUNE_AUDIT").is_err() {
+            return;
+        }
+        for t in catalog() {
+            eprintln!("== {} [{:?}] special={:?}", t.id, status(&t), t.special);
+            for op in &t.reg {
+                let now = reg::read(op.hive, &op.path, &op.name);
+                let ok = now == op.value;
+                eprintln!("   {} {:?} {}\\{} = {:?} (want {:?}){}", if ok { "ok " } else { "-- " }, op.hive, op.path, op.name, now, op.value, if op.extra { " extra" } else { "" });
+            }
+            for op in &t.svc {
+                let now = svc::get(&op.name);
+                eprintln!("   {} svc {} = {:?} (want {:?})", if svc_matches(op) { "ok " } else { "-- " }, op.name, now, op.start);
+            }
+        }
+    }
+}

@@ -1,0 +1,2397 @@
+﻿import "fonts/Onest-400.ttf";
+import "fonts/Onest-500.ttf";
+import "fonts/Onest-600.ttf";
+import "fonts/Onest-700.ttf";
+import "fonts/Unbounded-500.ttf";
+import "fonts/Unbounded-700.ttf";
+import "fonts/Unbounded-800.ttf";
+
+import { ScrollView, AboutSlint, LineEdit } from "std-widgets.slint";
+
+export struct HwRow {
+    label: string,
+    value: string,
+    icon: string,
+}
+
+export struct TweakRow {
+    id: string,
+    title: string,
+    desc: string,
+    category: string,
+    advanced: bool,
+    risky: bool,
+    common: bool,
+    // 0 = not applied, 1 = partial, 2 = applied
+    status: int,
+    selected: bool,
+    available: bool,
+    reason: string,
+    restart: string,
+    can-undo: bool,
+    tags: [string],
+}
+
+export struct NvComp {
+    dir: string,
+    title: string,
+    desc: string,
+    on: bool,
+}
+
+export struct RamCell {
+    name: string,
+    value: string,
+    hint: string,
+}
+
+export struct RamMod {
+    title: string,
+    sub: string,
+}
+
+export struct DrvRow {
+    kind: int,      // 0 NVIDIA page, 1 AMD, 2 Intel, 3 board site
+    title: string,
+    detail: string,
+    button: string,
+}
+
+export struct NvDrv {
+    version: string,
+    date: string,
+    newest: bool,
+    recommended: bool,
+    alt: bool,
+    installed: bool,
+}
+
+export struct CleanRow {
+    title: string,
+    desc: string,
+    size: string,
+    mb: float,
+    on: bool,
+}
+
+export struct AppRow {
+    idx: int,
+    title: string,
+    desc: string,
+    size: string,
+    group: int,
+    head: string,
+    on: bool,
+}
+
+export struct AutoRow {
+    idx: int,
+    name: string,
+    desc: string,
+    command: string,
+    location: string,
+    publisher: string,
+    enabled: bool,
+    can-toggle: bool,
+    signed: bool,
+    windows: bool,
+    flag: string,
+}
+
+export struct LatRow {
+    module: string,
+    friendly: string,
+    dpc: string,
+    isr: string,
+    count: string,
+    total: string,
+    level: int,
+}
+
+export struct BenchRow {
+    label: string,
+    avg: string,
+    low1: string,
+    low01: string,
+    stdev: string,
+    best: bool,
+    current: bool,
+}
+
+export struct CoreRow {
+    title: string,
+    cpus: string,
+    score: string,
+    bar: float,
+    load: string,
+    preferred: bool,
+    role: string,
+    skipped: bool,
+}
+
+export struct IrqRow {
+    name: string,
+    kind: string,
+    info: string,
+    usb: string,
+    msi-capable: bool,
+    msi: bool,
+    msi-active: bool,
+    priority: int,
+    cpus: [bool],
+    auto-cpus: bool,
+    dirty: bool,
+    can-reset: bool,
+}
+
+export global L {
+    in property <bool> ru;
+    public pure function t(ru-text: string, en-text: string) -> string {
+        return self.ru ? ru-text : en-text;
+    }
+}
+
+// Palette: blued steel with the temper colours steel takes when it is heated
+// (straw → bronze → violet → blue). The temper gradient is the brand mark.
+global C {
+    out property <color> bg: #111722;
+    out property <color> panel: #151c29;
+    out property <color> card: #1a2231;
+    out property <color> card-hover: #212b3d;
+    out property <color> line: #2a3548;
+    out property <color> text: #edf1f8;
+    out property <color> dim: #8e99b0;
+    out property <color> accent: #ee8a3c;   // bronze
+    out property <color> accent2: #f4c76e;  // straw
+    out property <color> violet: #9d74f5;
+    out property <color> blue: #4f8dff;
+    out property <color> ok: #46d89a;
+    out property <color> warn: #ffd25e;
+    out property <color> bad: #ff5c70;
+    out property <color> on-accent: #1b1208;
+}
+
+component Icon inherits Image {
+    in property <string> name;
+    in property <color> tint: C.text;
+    source: name == "cpu" ? @image-url("icons/cpu.svg") : name == "gpu" ? @image-url("icons/gpu.svg") : name == "ram" ? @image-url("icons/ram.svg") : name == "board" ? @image-url("icons/board.svg") : name == "bios" ? @image-url("icons/bios.svg") : name == "windows" ? @image-url("icons/windows.svg") : name == "desktop" ? @image-url("icons/desktop.svg") : name == "overview" ? @image-url("icons/overview.svg") : name == "tweaks" ? @image-url("icons/tweaks.svg") : name == "bolt" ? @image-url("icons/bolt.svg") : name == "irq" ? @image-url("icons/irq.svg") : name == "driver" ? @image-url("icons/driver.svg") : name == "info" ? @image-url("icons/info.svg") : name == "startup" ? @image-url("icons/startup.svg") : name == "package" ? @image-url("icons/package.svg") : name == "clean" ? @image-url("icons/clean.svg") : name == "gauge" ? @image-url("icons/gauge.svg") : @image-url("icons/check.svg");
+    colorize: tint;
+    width: 18px; height: 18px;
+}
+
+component NavItem inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> active;
+    in property <bool> soon;
+    callback clicked;
+    height: 36px;
+    border-radius: 10px;
+    background: !active && ta.has-hover ? C.card.with-alpha(0.7) : transparent;
+    animate background { duration: 140ms; }
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 11px;
+        Icon { name: root.icon; tint: active ? C.accent2 : ta.has-hover ? C.text : C.dim; y: (parent.height - self.height) / 2; animate tint { duration: 200ms; } }
+        Text { text: root.text; color: soon ? C.dim : active ? C.text : ta.has-hover ? C.text : C.text.with-alpha(0.82); font-size: 13.5px; font-weight: active ? 600 : 500; vertical-alignment: center; horizontal-stretch: 1; animate color { duration: 200ms; } }
+        if soon : Rectangle {
+            width: 44px; height: 18px; y: (parent.height - self.height) / 2;
+            border-radius: 9px; background: C.line;
+            Text { text: L.t("скоро", "soon"); color: C.dim; font-size: 10px; }
+        }
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 36px;
+    min-width: txt.preferred-width + 30px;
+    border-radius: 10px;
+    background: !enabled ? C.card : primary ? (ta.has-hover ? @linear-gradient(100deg, #ffe09a 0%, #ff9d4d 100%) : @linear-gradient(100deg, C.accent2 0%, C.accent 100%)) : (ta.has-hover ? C.card-hover : C.card);
+    border-width: primary && enabled ? 0 : 1px;
+    border-color: ta.has-hover && enabled ? C.dim.with-alpha(0.5) : C.line;
+    drop-shadow-blur: primary && enabled && ta.has-hover ? 18px : 0px;
+    drop-shadow-color: C.accent.with-alpha(0.45);
+    transform-scale-x: ta.pressed && enabled ? 96% : 100%;
+    transform-scale-y: ta.pressed && enabled ? 96% : 100%;
+    animate background, border-color { duration: 140ms; }
+    animate drop-shadow-blur { duration: 220ms; easing: ease-out; }
+    animate transform-scale-x, transform-scale-y { duration: 110ms; easing: ease-out; }
+    txt := Text {
+        text: root.text;
+        color: !enabled ? C.dim : primary ? C.on-accent : C.text;
+        font-size: 13px;
+        font-weight: primary ? 700 : 500;
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 30px;
+    min-width: t.preferred-width + 24px;
+    border-radius: 15px;
+    background: active ? C.accent2.with-alpha(0.14) : ta.has-hover ? C.card-hover : transparent;
+    border-width: 1px;
+    border-color: active ? C.accent2.with-alpha(0.8) : C.line;
+    animate background, border-color { duration: 160ms; }
+    t := Text { text: root.text; color: active ? C.accent2 : ta.has-hover ? C.text : C.dim; font-size: 12.5px; font-weight: active ? 600 : 500; animate color { duration: 160ms; } }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component Badge inherits Rectangle {
+    in property <string> text;
+    in property <color> fg;
+    height: 20px;
+    width: t.preferred-width + 16px;
+    border-radius: 10px;
+    background: fg.with-alpha(0.14);
+    t := Text { text: root.text; color: fg; font-size: 11px; font-weight: 600; }
+}
+
+component Check inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> enabled: true;
+    width: 20px; height: 20px;
+    border-radius: 6px;
+    background: checked ? @linear-gradient(135deg, C.accent2 0%, C.accent 100%) : transparent;
+    border-width: checked ? 0 : 1.5px;
+    border-color: enabled ? C.dim : C.line;
+    transform-scale-x: checked ? 100% : 92%;
+    transform-scale-y: checked ? 100% : 92%;
+    animate transform-scale-x, transform-scale-y { duration: 260ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+    if checked : Icon { name: "check"; tint: C.on-accent; width: 14px; height: 14px; }
+}
+
+component Toggle inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    width: 40px; height: 22px;
+    border-radius: 11px;
+    background: !enabled ? C.line : on ? @linear-gradient(90deg, C.accent2 0%, C.accent 100%) : C.line.brighter(0.3);
+    opacity: enabled ? 1.0 : 0.5;
+    animate background { duration: 120ms; }
+    Rectangle {
+        width: 16px; height: 16px; y: 3px;
+        x: on ? parent.width - self.width - 3px : 3px;
+        border-radius: 8px;
+        background: on ? C.on-accent : C.text;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    TouchArea { enabled: root.enabled; clicked => { root.toggled(!root.on); } }
+}
+
+// Progress in temper colours; while work runs a glint travels along it.
+// animation-tick() is read only while busy, so an idle bar costs no redraws.
+
+// Timing tiles in rows of `cols`, hint on hover.
+component RamGrid inherits Rectangle {
+    in property <[RamCell]> cells;
+    in property <int> cols: 6;
+    in property <bool> big;
+    property <length> gap: 10px;
+    property <length> tw: (self.width - (cols - 1) * gap) / cols;
+    property <length> th: big ? 86px : 64px;
+    height: ceil(cells.length / cols) * (th + gap) - gap;
+    for c[i] in cells : Rectangle {
+        x: mod(i, cols) * (tw + gap);
+        y: floor(i / cols) * (th + gap);
+        width: tw; height: th;
+        border-radius: 12px;
+        background: gta.has-hover ? C.card-hover : C.card;
+        border-width: 1px; border-color: gta.has-hover ? C.accent2.with-alpha(0.5) : C.line;
+        gta := TouchArea { }
+        VerticalLayout {
+            padding: 12px; spacing: 2px; alignment: center;
+            Text { text: c.name; color: C.dim; font-size: 11px; }
+            Text { text: c.value; color: big ? C.accent2 : C.text; font-size: big ? 28px : 19px; font-weight: 700; font-family: "Unbounded"; }
+        }
+        if gta.has-hover && c.hint != "" : Rectangle {
+            y: parent.height + 6px; x: 0; z: 10;
+            width: max(parent.width, 240px); height: ht.preferred-height + 16px;
+            border-radius: 8px; background: #0b0f17; border-width: 1px; border-color: C.line;
+            ht := Text { x: 8px; width: parent.width - 16px; text: c.hint; color: C.text; font-size: 11px; wrap: word-wrap; }
+        }
+    }
+}
+
+// What a tweak does for the player, in their words.
+global Tags {
+    public pure function text(k: string) -> string {
+        return k == "fps" ? L.t("Больше FPS", "More FPS")
+            : k == "input" ? L.t("Меньше инпут-лаг", "Less input lag")
+            : k == "smooth" ? L.t("Плавность", "Smoothness")
+            : k == "aim" ? L.t("Прицел", "Aim")
+            : k == "privacy" ? L.t("Приватность", "Privacy")
+            : k == "background" ? L.t("Меньше фона", "Less background")
+            : k == "look" ? L.t("Внешний вид", "Look")
+            : k == "comfort" ? L.t("Удобство", "Comfort")
+            : k == "junk" ? L.t("Без мусора", "No junk")
+            : k == "stable" ? L.t("Стабильность", "Stability")
+            : k == "disk" ? L.t("Место на диске", "Disk space")
+            : k;
+    }
+    public pure function color(k: string) -> color {
+        return k == "fps" || k == "input" || k == "smooth" || k == "aim" ? C.accent2
+            : k == "privacy" ? C.violet
+            : k == "background" || k == "disk" ? C.blue
+            : k == "look" ? #ff8fb3
+            : C.dim;
+    }
+}
+
+component TweakCard inherits Rectangle {
+    in property <TweakRow> tw;
+    callback toggle;
+    // On = applied; a pending flip shows the state it will have after "Apply changes".
+    property <bool> applied: tw.status == 2;
+    property <bool> on: applied != tw.selected;
+    border-radius: 14px;
+    background: tw.selected ? C.accent2.with-alpha(0.06) : ta.has-hover && tw.available ? C.card-hover : C.card;
+    border-width: 1px;
+    border-color: tw.selected ? C.accent2.with-alpha(0.7) : tw.risky ? C.bad.with-alpha(0.35) : ta.has-hover && tw.available ? C.line.brighter(0.25) : C.line;
+    opacity: tw.available ? 1.0 : 0.5;
+    animate background, border-color { duration: 120ms; }
+    ta := TouchArea { enabled: tw.available; clicked => { root.toggle(); } }
+    HorizontalLayout {
+        padding: 16px; padding-left: 18px; spacing: 16px;
+        VerticalLayout {
+            spacing: 7px; horizontal-stretch: 1;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: tw.title; color: C.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                for g in tw.tags : Badge { text: Tags.text(g); fg: Tags.color(g); }
+                if tw.risky : Badge { text: L.t("опасно", "risky"); fg: C.bad; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+            Text { text: tw.desc; color: C.dim; font-size: 13px; wrap: word-wrap; }
+            HorizontalLayout {
+                spacing: 12px;
+                if tw.selected : Text {
+                    text: root.on ? L.t("Включится после «Применить изменения»", "Turns on with Apply changes") : L.t("Выключится и вернётся как было после «Применить изменения»", "Turns off and goes back to how it was with Apply changes");
+                    color: C.accent2; font-size: 11px; font-weight: 600;
+                }
+                if !tw.selected && tw.status == 1 : Text {
+                    text: L.t("Частично: часть уже выключена вручную или другой программой. Включи, чтобы довести до конца.", "Partly done: some of it was already changed by hand or by another tool. Switch on to finish it.");
+                    color: C.warn; font-size: 11px; font-weight: 600;
+                }
+                if !tw.selected && tw.status != 1 && tw.restart != "" : Text { text: L.t("Заработает ", "Takes effect ") + tw.restart; color: C.dim.darker(0.15); font-size: 11px; }
+                if !tw.available : Text { text: L.t("Недоступно: ", "Unavailable: ") + tw.reason; color: C.warn; font-size: 11px; }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Toggle { on: root.on; enabled: tw.available; toggled(v) => { root.toggle(); } }
+        }
+    }
+}
+
+component HwCard inherits Rectangle {
+    in property <HwRow> info;
+    min-height: 58px;
+    HorizontalLayout {
+        padding-top: 12px; padding-bottom: 12px; spacing: 14px;
+        Icon { name: info.icon; tint: C.accent2; width: 20px; height: 20px; y: (parent.height - self.height) / 2; }
+        VerticalLayout {
+            alignment: center; spacing: 2px;
+            Text { text: info.label; color: C.dim; font-size: 12px; }
+            Text { text: info.value; color: C.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+        }
+    }
+    Rectangle { y: parent.height - 1px; height: 1px; background: C.line.with-alpha(0.6); }
+}
+
+component HeatBar inherits Rectangle {
+    in property <float> value;
+    in property <bool> busy;
+    height: 6px; border-radius: 3px; background: C.line;
+    clip: true;
+    fill := Rectangle {
+        x: 0; height: parent.height; border-radius: 3px;
+        width: parent.width * clamp(root.value, 0, 1);
+        background: @linear-gradient(90deg, C.accent2 0%, C.accent 55%, C.violet 100%);
+        animate width { duration: 360ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+        if root.busy : Rectangle {
+            width: 60px; height: parent.height;
+            x: -60px + (parent.width + 60px) * mod(animation-tick(), 1400ms) / 1400ms;
+            background: @linear-gradient(90deg, transparent 0%, #ffffff66 50%, transparent 100%);
+        }
+    }
+}
+
+component Seg inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    callback clicked;
+    height: 26px;
+    min-width: t.preferred-width + 18px;
+    border-radius: 8px;
+    background: active ? C.accent2.with-alpha(0.14) : ta.has-hover ? C.card-hover : transparent;
+    border-width: 1px;
+    border-color: active ? C.accent2.with-alpha(0.8) : C.line;
+    animate background, border-color { duration: 160ms; }
+    t := Text { text: root.text; color: active ? C.accent2 : ta.has-hover ? C.text : C.dim; font-size: 11.5px; font-weight: active ? 700 : 500; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component CpuChip inherits Rectangle {
+    in property <int> cpu;
+    in property <bool> on;
+    callback clicked;
+    width: 26px; height: 26px;
+    border-radius: 6px;
+    background: on ? C.accent : ta.has-hover ? C.card-hover : C.bg;
+    border-width: 1px;
+    border-color: on ? C.accent : C.line;
+    Text { text: root.cpu; color: on ? C.on-accent : C.dim; font-size: 11px; font-weight: on ? 800 : 400; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+component SectionHead inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    padding-top: 6px; padding-bottom: 10px; spacing: 2px;
+    Text { text: root.title; color: C.accent2; font-size: 13px; font-weight: 700; letter-spacing: 0.3px; }
+    Text { text: root.note; color: C.dim; font-size: 12px; wrap: word-wrap; }
+}
+
+// One row of the CoTuner result table: label + a value per core.
+component CoRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <[int]> values;
+    in property <color> fg: C.text;
+    in property <bool> bold;
+    spacing: 0px;
+    Text { text: root.label; color: C.dim; font-size: 12px; width: 120px; vertical-alignment: center; }
+    for v in root.values : Text {
+        text: v > 0 ? "+" + v : v;
+        color: root.fg; font-size: 14px; font-weight: root.bold ? 800 : 500;
+        width: 52px; horizontal-alignment: center;
+    }
+    Rectangle { horizontal-stretch: 1; }
+}
+
+component Card inherits Rectangle {
+    border-radius: 16px;
+    background: C.card;
+    border-width: 1px;
+    border-color: C.line;
+    // A lighter top edge, like the bevel on a machined steel plate.
+    Rectangle { x: 16px; y: 0; width: parent.width - 32px; height: 1px; background: @linear-gradient(90deg, transparent 0%, #ffffff16 50%, transparent 100%); }
+}
+
+// Check box + title + note; the whole row is clickable.
+component CheckRow inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> title;
+    in property <string> note;
+    callback toggled;
+    height: row.preferred-height;
+    row := HorizontalLayout {
+        spacing: 12px;
+        Check { checked: root.checked; enabled: root.enabled; }
+        VerticalLayout {
+            Text { text: root.title; color: root.enabled ? C.text : C.dim; font-size: 13px; }
+            if root.note != "" : Text { text: root.note; color: C.dim; font-size: 11px; wrap: word-wrap; }
+        }
+    }
+    TouchArea { enabled: root.enabled; clicked => { root.checked = !root.checked; root.toggled(); } }
+}
+
+// Big choice tile (official / optimized driver).
+component Choice inherits Rectangle {
+    in property <bool> active;
+    in property <string> title;
+    in property <string> note;
+    in property <string> badge;
+    callback clicked;
+    border-radius: 14px;
+    background: active ? C.accent2.with-alpha(0.08) : ta.has-hover ? C.card-hover : C.card;
+    border-width: 1px;
+    border-color: active ? C.accent2.with-alpha(0.75) : ta.has-hover ? C.line.brighter(0.25) : C.line;
+    animate background, border-color { duration: 180ms; }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    VerticalLayout {
+        padding: 14px; spacing: 4px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text { text: root.title; color: root.active ? C.accent2 : C.text; font-size: 14px; font-weight: 700; vertical-alignment: center; animate color { duration: 180ms; } }
+            if root.badge != "" : Badge { text: root.badge; fg: C.ok; }
+            Rectangle { horizontal-stretch: 1; }
+        }
+        Text { text: root.note; color: C.dim; font-size: 12px; wrap: word-wrap; }
+    }
+}
+
+component SafetyPill inherits Rectangle {
+    in property <int> score;
+    callback clicked;
+    property <color> fg: score < 0 ? C.dim : score >= 100 ? C.ok : score >= 50 ? C.warn : C.bad;
+    height: 28px;
+    width: t.preferred-width + 22px;
+    border-radius: 14px;
+    background: ta.has-hover ? fg.with-alpha(0.22) : fg.with-alpha(0.12);
+    border-width: 1px;
+    border-color: fg.with-alpha(0.5);
+    t := Text {
+        text: L.t("Безопасность ", "Safety ") + (score < 0 ? "…" : score + "%");
+        color: fg; font-size: 12px; font-weight: 600;
+    }
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// One line of the safety card: state mark, text, what it adds to the score.
+component SafetyLine inherits HorizontalLayout {
+    in property <int> state; // 0 = no, 1 = partly, 2 = yes, -1 = unknown
+    in property <string> text;
+    in property <string> detail;
+    in property <string> points;
+    property <color> fg: state == 2 ? C.ok : state == 1 ? C.warn : state == 0 ? C.bad : C.dim;
+    spacing: 10px;
+    Rectangle {
+        width: 20px; height: 20px; y: (parent.height - self.height) / 2;
+        border-radius: 10px;
+        background: fg.with-alpha(0.16);
+        Text { text: state == 2 ? "✓" : state == 1 ? "~" : state == 0 ? "✕" : "?"; color: fg; font-size: 12px; font-weight: 800; }
+    }
+    VerticalLayout {
+        alignment: center; horizontal-stretch: 1;
+        Text { text: root.text; color: C.text; font-size: 13px; wrap: word-wrap; }
+        if root.detail != "" : Text { text: root.detail; color: C.dim; font-size: 11px; }
+    }
+    Text { text: root.points; color: fg; font-size: 12px; font-weight: 700; vertical-alignment: center; }
+}
+
+component IrqCard inherits Rectangle {
+    in property <IrqRow> d;
+    in property <int> threads;
+    callback set-msi(bool);
+    callback set-priority(int);
+    callback toggle-cpu(int);
+    callback reset;
+    border-radius: 12px;
+    background: C.card;
+    border-width: 1px;
+    border-color: d.dirty ? C.accent.with-alpha(0.7) : C.line;
+    VerticalLayout {
+        padding: 16px; spacing: 10px;
+        HorizontalLayout {
+            spacing: 10px;
+            Icon {
+                name: d.kind == "gpu" ? "gpu" : d.kind == "usb" ? "irq" : d.kind == "storage" ? "bios" : d.kind == "net" ? "driver" : "board";
+                tint: C.accent2; y: (parent.height - self.height) / 2;
+            }
+            Text { text: d.name; color: C.text; font-size: 15px; font-weight: 600; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            if d.dirty : Badge { text: L.t("изменено", "changed"); fg: C.accent2; y: (parent.height - self.height) / 2; }
+            Badge { text: d.msi-active ? L.t("сейчас: MSI", "now: MSI") : L.t("сейчас: линейное", "now: line-based"); fg: d.msi-active ? C.ok : C.warn; y: (parent.height - self.height) / 2; }
+        }
+        Text { text: d.info; color: C.dim; font-size: 12px; }
+        if d.usb != "" : Text { text: L.t("Подключено: ", "Connected: ") + d.usb; color: C.accent2; font-size: 12px; wrap: word-wrap; }
+        HorizontalLayout {
+            spacing: 18px;
+            HorizontalLayout {
+                spacing: 8px;
+                width: 80px;
+                Text { text: "MSI"; color: C.text; font-size: 12px; vertical-alignment: center; width: 30px; }
+                Toggle { on: d.msi; enabled: d.msi-capable; y: (parent.height - self.height) / 2; toggled(v) => { root.set-msi(v); } }
+            }
+            HorizontalLayout {
+                spacing: 4px;
+                Text { text: L.t("Приоритет", "Priority"); color: C.text; font-size: 12px; vertical-alignment: center; }
+                Rectangle { width: 4px; }
+                Seg { text: "Undefined"; active: d.priority == 0; clicked => { root.set-priority(0); } }
+                Seg { text: "Low"; active: d.priority == 1; clicked => { root.set-priority(1); } }
+                Seg { text: "Normal"; active: d.priority == 2; clicked => { root.set-priority(2); } }
+                Seg { text: "High"; active: d.priority == 3; clicked => { root.set-priority(3); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if d.can-reset : Seg { text: L.t("Вернуть как было", "Restore original"); clicked => { root.reset(); } }
+        }
+        HorizontalLayout {
+            spacing: 4px;
+            Text { text: L.t("Ядра", "CPUs"); color: C.text; font-size: 12px; vertical-alignment: center; width: 52px; }
+            Seg { text: L.t("Авто", "Auto"); active: d.auto-cpus; clicked => { root.toggle-cpu(-1); } }
+            Rectangle { width: 8px; }
+            for c[i] in d.cpus : HorizontalLayout {
+                spacing: 0px;
+                if mod(i, 2) == 0 && i > 0 : Rectangle { width: 8px; }
+                CpuChip { cpu: i; on: c; clicked => { root.toggle-cpu(i); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "FerroTune";
+    preferred-width: 1180px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 600px;
+    background: C.bg;
+    default-font-size: 13px;
+    default-font-family: "Onest";
+
+    in property <[HwRow]> hw;
+    in property <[TweakRow]> tweaks;
+    in property <string> version;
+    in property <string> status-text;
+    in property <bool> busy;
+    in property <bool> elevated: true;
+    in property <[DrvRow]> drv-rows;
+    in property <bool> ram-ryzen;
+    in property <string> ram-status;
+    in property <bool> ram-loading: true;
+    in property <bool> ram-has;
+    in property <bool> ram-need-pawnio;
+    in property <string> ram-title;
+    in property <string> ram-main;
+    in property <string> ram-sub;
+    in property <string> ram-warn;
+    in property <string> ram-note;
+    in property <[RamCell]> ram-prim;
+    in property <[RamCell]> ram-sec;
+    in property <[RamCell]> ram-ter;
+    in property <[RamCell]> ram-clk;
+    in property <[RamMod]> ram-mods;
+    callback ram-refresh();
+    // TestMem5 presets
+    in property <[RamCell]> tm-presets;
+    in property <bool> tm-busy;
+    in property <float> tm-progress;
+    in property <string> tm-status;
+    callback tm-run(int);
+    callback ram-install-pawnio();
+    in property <bool> drv-busy;
+    in property <float> drv-progress;
+    in property <string> drv-status;
+    callback drv-run(int);
+    in property <int> applied-count;
+    in property <int> selected-count;
+    in property <int> undo-count;
+    in-out property <int> page: 0;
+    in-out property <string> filter: "all";
+
+    in property <int> safety-score: -1;
+    // One-click optimize
+    in property <int> oc-count;
+    in property <string> oc-what;
+    in-out property <bool> oc-aa: true;
+    in property <string> oc-aa-note;
+    in property <bool> oc-busy;
+    in property <float> oc-progress;
+    in property <string> oc-status;
+    in property <bool> oc-warn;
+    in property <bool> oc-done;
+    callback oc-run();
+    callback oc-refresh();
+    // Game benchmark
+    in property <bool> gb-busy;
+    in property <bool> gb-has;
+    in property <string> gb-avg;
+    in property <string> gb-low1;
+    in property <string> gb-low01;
+    in property <string> gb-when;
+    in property <bool> gb-has-prev;
+    in property <string> gb-prev;
+    in property <string> gb-d-avg;
+    in property <string> gb-d-low1;
+    in property <bool> gb-up-avg;
+    in property <bool> gb-up-low1;
+    in property <string> gb-status;
+    callback gb-run();
+    callback gb-refresh();
+    in property <bool> safety-protection;
+    in property <int> safety-point: -1;
+    in property <string> safety-point-text;
+    in property <bool> safety-busy;
+    in property <string> safety-msg;
+    callback safety-create();
+    callback safety-open-settings();
+    callback safety-refresh();
+
+    in property <bool> co-supported;
+    in property <string> co-cpu;
+    in property <[string]> co-estimates;
+    in property <bool> co-has-state;
+    in property <bool> co-done;
+    in property <string> co-stage-text;
+    in property <string> co-gains-text;
+    in property <[int]> co-reco;
+    in property <[int]> co-safe;
+    in property <[int]> co-max;
+    in property <string> co-msg;
+    in-out property <int> co-preset: 1;
+    callback co-run(string);
+
+    in property <bool> nv-has-gpu;
+    in property <bool> nv-laptop;
+    in property <string> nv-gpu;
+    in property <string> nv-installed;
+    in property <string> nv-rec-version;
+    in property <string> nv-alt-version;
+    in property <string> nv-rec-note;
+    in-out property <string> nv-version;
+    in property <[NvDrv]> nv-drivers;
+    in property <string> nv-drivers-note;
+    in property <[NvComp]> nv-components;
+    in property <bool> nv-busy;
+    in property <bool> nv-ready;
+    in property <float> nv-progress;
+    in property <string> nv-status;
+    in property <string> nv-cache-text;
+    in-out property <bool> nv-official: false;
+    in-out property <bool> nv-ddu: true;
+    in-out property <bool> nv-t-mpo: true;
+    in-out property <bool> nv-t-hdcp: true;
+    in-out property <bool> nv-t-hda: true;
+    in-out property <bool> nv-t-ansel: true;
+    in-out property <bool> nv-auto-reboot: true;
+    in-out property <bool> nv-confirm: false;
+    callback nv-mode-changed();
+    callback nv-toggle(int);
+    callback nv-version-edited();
+    callback nv-prepare();
+    callback nv-cancel();
+    callback nv-install();
+    // AMD driver page (instead of NVIDIA's on a PC with a Radeon and no GeForce)
+    in property <bool> gpu-amd;
+    in property <string> am-gpu;
+    in property <string> am-installed;
+    in property <string> am-rec-version;
+    in property <string> am-alt-version;
+    in property <string> am-rec-note;
+    in property <bool> am-rec-installed;
+    in-out property <string> am-version;
+    in property <[NvDrv]> am-drivers;
+    in property <bool> am-busy;
+    in property <float> am-progress;
+    in property <string> am-status;
+    in property <string> am-cache-text;
+    in-out property <bool> am-no-wu: true;
+    callback am-install();
+    callback am-cancel();
+    callback am-cleanup();
+    callback nv-cleanup();
+    callback co-refresh();
+    in property <[IrqRow]> irq-rows;
+    in property <int> irq-threads;
+    in property <int> irq-dirty;
+    in property <bool> irq-busy;
+    in property <string> irq-status;
+    in-out property <bool> irq-all: false;
+    callback irq-set-msi(int, bool);
+    callback irq-set-priority(int, int);
+    callback irq-toggle-cpu(int, int);
+    callback irq-apply();
+    callback irq-discard();
+    callback irq-reset(int);
+    callback irq-show-all(bool);
+    callback irq-reload();
+
+    in property <[CleanRow]> clean-rows;
+    in property <bool> clean-busy;
+    in property <string> clean-status;
+    in property <string> clean-total;
+    callback clean-toggle(int);
+    callback clean-scan();
+    callback clean-run();
+
+    in property <[AppRow]> deb-rows;
+    in property <bool> deb-busy;
+    in property <string> deb-status;
+    in property <bool> deb-onedrive;
+    in-out property <bool> deb-onedrive-on: false;
+    in property <[AppRow]> deb-gone;
+    in property <string> deb-summary;
+    callback deb-toggle(int);
+    callback deb-group(int);
+    callback deb-onedrive-changed();
+    changed deb-onedrive-on => { root.deb-onedrive-changed(); }
+    callback deb-restore(int);
+    callback deb-run();
+
+    in property <[AutoRow]> auto-rows;
+    in property <bool> auto-busy;
+    in property <string> auto-status;
+    in-out property <int> auto-tab;
+    in-out property <bool> auto-show-windows;
+    in-out property <string> auto-search;
+    in property <[int]> auto-counts: [0, 0, 0, 0, 0, 0];
+    in property <bool> auto-loading;
+    callback auto-toggle(int);
+    callback auto-reload();
+    callback auto-filter();
+
+    in property <[LatRow]> lat-rows;
+    in property <bool> lat-busy;
+    in property <string> lat-status;
+    in-out property <int> lat-secs: 30;
+    in property <string> lat-max-dpc: "—";
+    in property <string> lat-max-isr: "—";
+    in property <int> lat-verdict: -1;
+    in property <string> lat-verdict-text;
+    in property <[float]> lat-cpu-loads;
+    in property <string> lat-cpu-note;
+    in property <string> lat-verify;
+    callback lat-run();
+    callback lat-cancel();
+
+    in property <[CoreRow]> aa-rows;
+    in property <bool> aa-busy;
+    in property <bool> aa-ready;
+    in property <float> aa-progress;
+    in property <string> aa-status;
+    in property <string> aa-gpu;
+    in property <string> aa-mice;
+    in property <[BenchRow]> pb-rows;
+    in property <bool> pb-busy;
+    in property <float> pb-progress;
+    in property <string> pb-status;
+    in-out property <int> pb-secs: 20;
+    in property <string> pb-best;
+    callback pb-run();
+    callback pb-cancel();
+    callback pb-apply();
+    callback aa-run();
+    callback aa-apply();
+    callback aa-undo();
+
+    callback toggle(int);
+    callback apply-selected();
+    callback undo-selected();
+    callback select-common();
+    in-out property <bool> risky-ask;
+    in-out property <bool> risky-confirmed;
+    in property <string> risky-names;
+    callback clear-selection();
+
+    HorizontalLayout {
+        // ───────── sidebar ─────────
+        Rectangle {
+            width: 236px;
+            background: C.panel;
+            Rectangle { x: parent.width - 1px; width: 1px; background: C.line; }
+            VerticalLayout {
+                padding: 14px; padding-top: 20px; spacing: 0px;
+                HorizontalLayout {
+                    padding-left: 8px; padding-bottom: 22px; spacing: 11px;
+                    Rectangle {
+                        width: 36px; height: 36px; border-radius: 11px;
+                        background: @linear-gradient(135deg, C.accent2 0%, C.accent 38%, C.violet 72%, C.blue 100%);
+                        Text { text: "Fe"; color: C.on-accent; font-size: 15px; font-weight: 800; font-family: "Unbounded"; }
+                    }
+                    VerticalLayout {
+                        alignment: center; spacing: 1px;
+                        Text { text: "FerroTune"; color: C.text; font-size: 16px; font-weight: 700; font-family: "Unbounded"; }
+                        Text { text: "v" + root.version; color: C.dim; font-size: 11px; }
+                    }
+                }
+                // Fixed positions so the active marker can glide between items.
+                nav := Rectangle {
+                    height: 518px;
+                    property <length> h: 36px;
+                    marker := Rectangle {
+                        x: 0; width: parent.width; height: nav.h;
+                        // Glides from the old item to the new one (own clock: works with Windows animations off too).
+                        y: root.nav-from < 0 || root.nav-to < 0 ? max(root.nav-to, 0px) : root.nav-from + (root.nav-to - root.nav-from) * root.mv-e;
+                        border-radius: 10px;
+                        background: C.card-hover;
+                        opacity: root.nav-to < 0 ? 0 : 1;
+                        Rectangle {
+                            x: 0; y: 8px; width: 3px; height: parent.height - 16px; border-radius: 2px;
+                            background: @linear-gradient(180deg, C.accent2 0%, C.accent 50%, C.violet 100%);
+                        }
+                    }
+                    NavItem { width: nav.width; y: 0px; icon: "overview"; text: L.t("Обзор", "Overview"); active: root.page == 0; clicked => { root.page = 0; } }
+                    Text { x: 14px; y: 52px; text: "Windows"; color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; y: 72px; icon: "tweaks"; text: L.t("Твики Windows", "Windows tweaks"); active: root.page == 1; clicked => { root.page = 1; } }
+                    NavItem { width: nav.width; y: 110px; icon: "startup"; text: L.t("Автозагрузка", "Startup"); active: root.page == 7; clicked => { root.page = 7; } }
+                    NavItem { width: nav.width; y: 148px; icon: "package"; text: L.t("Удаление мусора", "Remove bloat"); active: root.page == 8; clicked => { root.page = 8; } }
+                    NavItem { width: nav.width; y: 186px; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
+                    Text { x: 14px; y: 238px; text: L.t("Железо", "Hardware"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; y: 258px; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
+                    NavItem { width: nav.width; y: 296px; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
+                    NavItem { width: nav.width; y: 334px; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
+                    NavItem { width: nav.width; y: 372px; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
+                    Text { x: 14px; y: 424px; text: L.t("Драйверы", "Drivers"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; y: 444px; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
+                    NavItem { width: nav.width; y: 482px; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
+                }
+                Rectangle { vertical-stretch: 1; }
+                NavItem { icon: "info"; text: L.t("О программе", "About"); active: root.page == 6; clicked => { root.page = 6; } }
+            }
+        }
+
+        // ───────── main ─────────
+        VerticalLayout {
+            horizontal-stretch: 1;
+
+            if !root.elevated : Rectangle {
+                height: 40px;
+                background: C.warn.with-alpha(0.12);
+                Text {
+                    text: L.t("Запущено без прав администратора: можно смотреть, но не применять твики. Перезапусти FerroTune и нажми «Да» в окне UAC.",
+                              "Running without admin rights: you can look around but not apply tweaks. Restart FerroTune and click Yes in the UAC prompt.");
+                    color: C.warn; font-size: 12px;
+                }
+            }
+
+            // Overview
+            if root.page == 0 : ScrollView {
+              VerticalLayout {
+                padding: 32px; padding-right: 44px; spacing: 20px; alignment: start;
+                Text { text: L.t("Твоя система", "Your system"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Всё, что меняет FerroTune, записывается в журнал и откатывается одной кнопкой. Сама программа ничего не меняет без твоего нажатия.",
+                              "Everything FerroTune changes is journaled and can be undone with one click. It changes nothing unless you press a button.");
+                    color: C.dim; font-size: 14px; wrap: word-wrap;
+                }
+                // One click: the thing most people came for.
+                Rectangle {
+                    border-radius: 20px;
+                    background: @linear-gradient(115deg, #2a1c12 0%, #1d1a2c 60%, #171d2b 100%);
+                    border-width: 1px; border-color: C.accent.with-alpha(0.45);
+                    drop-shadow-blur: 30px; drop-shadow-color: C.accent.with-alpha(0.12);
+                    Rectangle { x: -80px; y: -120px; width: 380px; height: 380px; border-radius: 190px; background: @radial-gradient(circle, C.accent.with-alpha(0.20) 0%, transparent 70%); }
+                    Rectangle { x: parent.width - 260px; y: 20px; width: 320px; height: 320px; border-radius: 160px; background: @radial-gradient(circle, C.violet.with-alpha(0.16) 0%, transparent 70%); }
+                    VerticalLayout {
+                        padding: 26px; padding-left: 28px; spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 20px;
+                            VerticalLayout {
+                                spacing: 8px; horizontal-stretch: 1; alignment: center;
+                                Text { text: root.oc-done ? L.t("Готово", "Done") : L.t("Оптимизировать в один клик", "Optimize in one click"); color: C.text; font-size: 22px; font-weight: 800; font-family: "Unbounded"; wrap: word-wrap; }
+                                Text { text: root.oc-what; color: C.dim; font-size: 13px; wrap: word-wrap; }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle {
+                                    width: 230px; height: 56px; border-radius: 16px;
+                                    property <bool> live: !root.oc-busy && root.elevated && (root.oc-count > 0 || root.oc-aa);
+                                    background: !live ? C.card : octa.pressed ? @linear-gradient(90deg, C.accent.darker(0.15), C.accent2.darker(0.15)) : @linear-gradient(90deg, C.accent, C.accent2);
+                                    drop-shadow-blur: live && octa.has-hover ? 26px : 14px; drop-shadow-color: live ? C.accent.with-alpha(0.45) : transparent;
+                                    transform-scale-x: octa.pressed ? 0.97 : 1.0; transform-scale-y: octa.pressed ? 0.97 : 1.0;
+                                    animate drop-shadow-blur, transform-scale-x, transform-scale-y { duration: 120ms; }
+                                    octa := TouchArea { enabled: parent.live; clicked => { root.oc-run(); } }
+                                    Text {
+                                        text: root.oc-busy ? L.t("Оптимизирую…", "Optimizing…") : root.oc-warn ? L.t("Всё равно оптимизировать", "Optimize anyway") : L.t("Оптимизировать", "Optimize");
+                                        color: parent.live ? C.on-accent : C.dim; font-size: 16px; font-weight: 800; font-family: "Unbounded";
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Check { checked: root.oc-aa; y: (parent.height - self.height) / 2; }
+                            ocaa := TouchArea {
+                                enabled: !root.oc-busy;
+                                clicked => { root.oc-aa = !root.oc-aa; }
+                                Text {
+                                    x: 0; width: parent.width;
+                                    text: L.t("Ещё раскидать прерывания видеокарты и USB по лучшим ядрам (AutoAffinity, замер ~10 секунд, нужна перезагрузка)", "Also move GPU and USB interrupts to the best cores (AutoAffinity, ~10 s measurement, needs a restart)");
+                                    color: C.text; font-size: 12px; vertical-alignment: center; wrap: word-wrap;
+                                }
+                            }
+                        }
+                        if root.oc-aa-note != "" : Text { text: root.oc-aa-note; color: root.oc-aa ? C.warn : C.dim; font-size: 12px; wrap: word-wrap; }
+                        if root.oc-busy : HeatBar { value: root.oc-progress; busy: true; }
+                        if root.oc-status != "" : Text { text: root.oc-status; color: root.oc-warn ? C.warn : root.oc-done ? C.ok : C.dim; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                // Game benchmark: the before / after number people want to see.
+                Card {
+                    VerticalLayout {
+                        padding: 22px; spacing: 14px;
+                        HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                spacing: 6px; horizontal-stretch: 1; alignment: center;
+                                Text { text: L.t("Замер FPS как в CS2", "CS2-style FPS benchmark"); color: C.text; font-size: 17px; font-weight: 700; }
+                                Text {
+                                    text: L.t("3 минуты нагрузки как у кадра CS2: логика игры по памяти, потоки движка, сотни draw calls и раунд со смоками и гранатами. Сделай замер до оптимизации и после перезагрузки: здесь будет видно, сколько это дало. Закрой игры и браузер; окно откроется на весь экран, Esc отменяет.",
+                                              "3 minutes of a CS2-like frame load: game logic over memory, engine threads, hundreds of draw calls and a round with smokes and grenades. Run it before optimizing and after the restart to see what it gave. Close games and the browser; the window goes full screen, Esc cancels.");
+                                    color: C.dim; font-size: 12px; wrap: word-wrap;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn { text: root.gb-busy ? L.t("Идёт замер…", "Running…") : L.t("Запустить замер · 3 мин", "Run benchmark · 3 min"); primary: !root.gb-has; enabled: !root.gb-busy && !root.oc-busy; clicked => { root.gb-run(); } }
+                            }
+                        }
+                        if root.gb-has : HorizontalLayout {
+                            spacing: 12px;
+                            for m[mi] in [
+                                { label: L.t("Средний FPS", "Average FPS"), value: root.gb-avg, delta: root.gb-d-avg, up: root.gb-up-avg },
+                                { label: "1% low", value: root.gb-low1, delta: root.gb-d-low1, up: root.gb-up-low1 },
+                                { label: "0.1% low", value: root.gb-low01, delta: "", up: true },
+                            ] : Rectangle {
+                                border-radius: 14px; background: C.panel; border-width: 1px; border-color: C.line;
+                                horizontal-stretch: 1;
+                                VerticalLayout {
+                                    padding: 14px; padding-left: 16px; spacing: 4px;
+                                    Text { text: m.label; color: C.dim; font-size: 12px; }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Text { text: m.value; color: mi == 1 ? C.accent2 : C.text; font-size: 30px; font-weight: 800; font-family: "Unbounded"; vertical-alignment: bottom; }
+                                        if m.delta != "" : Text { text: m.delta; color: m.up ? C.ok : C.bad; font-size: 14px; font-weight: 700; vertical-alignment: bottom; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                }
+                            }
+                        }
+                        if root.gb-has : Text {
+                            text: root.gb-when + (root.gb-has-prev ? "   ·   " + L.t("прошлый замер: ", "previous: ") + root.gb-prev : "");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        if root.gb-status != "" : Text { text: root.gb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                // Hero: the temper ring. The one place the brand gradient is spent.
+                hero := Card {
+                    property <color> fg: root.safety-score < 0 ? C.dim : root.safety-score >= 100 ? C.ok : root.safety-score >= 50 ? C.warn : C.bad;
+                    // Fills from zero with a count-up when the score arrives.
+                    property <float> ring: max(0, root.safety-score) * root.fill;
+                    property <angle> sweep: min(359.9deg, 360deg * ring / 100);
+                    HorizontalLayout {
+                        padding: 22px; spacing: 26px;
+                        Rectangle {
+                            width: 176px; height: 176px; y: (parent.height - self.height) / 2;
+                            // soft heat glow behind the ring
+                            Rectangle {
+                                width: 132px; height: 132px; border-radius: 66px;
+                                background: @radial-gradient(circle, C.accent.with-alpha(0.16 * hero.ring / 100) 0%, transparent 70%);
+                            }
+                            Path {
+                                width: 100%; height: 100%;
+                                viewbox-width: 100; viewbox-height: 100;
+                                commands: "M 50 7 A 43 43 0 1 1 49.99 7";
+                                stroke: C.line; stroke-width: 9px; stroke-line-cap: round;
+                            }
+                            if hero.ring > 0.5 : Path {
+                                width: 100%; height: 100%;
+                                viewbox-width: 100; viewbox-height: 100;
+                                commands: "M 50 7 A 43 43 0 " + (hero.sweep > 180deg ? "1" : "0") + " 1 " + (50 + 43 * sin(hero.sweep)) + " " + (50 - 43 * cos(hero.sweep));
+                                stroke: @linear-gradient(135deg, C.accent2 0%, C.accent 40%, C.violet 75%, C.blue 100%);
+                                stroke-width: 9px; stroke-line-cap: round;
+                            }
+                            VerticalLayout {
+                                alignment: center; spacing: 2px;
+                                Text {
+                                    text: root.safety-score < 0 ? "…" : round(hero.ring) + "%";
+                                    color: C.text; font-size: 27px; font-weight: 800; font-family: "Unbounded"; horizontal-alignment: center;
+                                }
+                                Text { text: L.t("безопасность", "safety"); color: hero.fg; font-size: 12px; font-weight: 600; horizontal-alignment: center; }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 10px; horizontal-stretch: 1;
+                            Text { text: L.t("Перед твиками", "Before tweaks"); color: C.text; font-size: 17px; font-weight: 700; font-family: "Unbounded"; }
+                            SafetyLine {
+                                state: root.safety-score < 0 ? -1 : root.safety-protection ? 2 : 0;
+                                text: L.t("Защита системы (точки восстановления) включена", "System Protection (restore points) is on");
+                                points: "+50%";
+                            }
+                            SafetyLine {
+                                state: root.safety-score < 0 ? -1 : !root.safety-protection ? 0 : root.safety-point;
+                                text: L.t("Есть свежая точка восстановления (за последние 24 ч)", "A fresh restore point exists (last 24 h)");
+                                detail: root.safety-score < 0 ? "" : root.safety-point-text;
+                                points: root.safety-point == 1 ? "+20%" : "+50%";
+                            }
+                            Text {
+                                text: L.t("FerroTune сам точки не создаёт: сделай её перед твиками, и если что-то пойдёт не так, Windows можно вернуть целиком. Кнопка «Откатить» внутри FerroTune работает и без неё.",
+                                          "FerroTune never makes restore points on its own: make one before tweaking, so Windows can be rolled back as a whole if anything goes wrong. FerroTune's own Undo works without it too.");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                if root.safety-protection : Btn {
+                                    text: L.t("Создать точку восстановления", "Create a restore point");
+                                    primary: root.safety-score < 100;
+                                    enabled: !root.safety-busy && root.elevated && root.safety-score >= 0;
+                                    clicked => { root.safety-create(); }
+                                }
+                                if !root.safety-protection : Btn {
+                                    text: L.t("Открыть настройки защиты", "Open protection settings");
+                                    primary: true;
+                                    enabled: root.safety-score >= 0;
+                                    clicked => { root.safety-open-settings(); }
+                                }
+                                Btn { text: L.t("Проверить снова", "Check again"); enabled: !root.safety-busy && root.safety-score >= 0; clicked => { root.safety-refresh(); } }
+                                Text { text: root.safety-msg; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                            }
+                        }
+                    }
+                }
+                // Hardware passport: one sheet, two columns, hairline rows.
+                Card {
+                    VerticalLayout {
+                        padding: 20px; padding-top: 14px; padding-bottom: 8px; spacing: 4px;
+                        Text { text: L.t("Твой ПК", "Your PC"); color: C.text; font-size: 15px; font-weight: 700; font-family: "Unbounded"; }
+                        GridLayout {
+                            spacing-horizontal: 32px; spacing-vertical: 0px;
+                            for r[i] in root.hw : HwCard { info: r; col: mod(i, 2); row: floor(i / 2); }
+                        }
+                    }
+                }
+                Card {
+                    HorizontalLayout {
+                        padding: 20px; spacing: 18px;
+                        VerticalLayout {
+                            alignment: center; horizontal-stretch: 1; spacing: 10px;
+                            HorizontalLayout {
+                                Text { text: L.t("Твики Windows", "Windows tweaks"); color: C.text; font-size: 15px; font-weight: 700; font-family: "Unbounded"; horizontal-stretch: 1; }
+                                Text { text: root.applied-count + " / " + root.tweaks.length; color: C.dim; font-size: 13px; font-weight: 600; }
+                            }
+                            Rectangle {
+                                height: 6px; border-radius: 3px; background: C.line;
+                                Rectangle {
+                                    x: 0; height: parent.height; border-radius: 3px;
+                                    width: root.tweaks.length == 0 ? 0 : parent.width * root.applied-count / root.tweaks.length * root.fill;
+                                    background: @linear-gradient(90deg, C.accent2 0%, C.accent 60%, C.violet 100%);
+                                    animate width { duration: 900ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+                                }
+                            }
+                        }
+                        VerticalLayout { alignment: center; Btn { text: L.t("Открыть твики", "Open tweaks"); primary: root.applied-count == 0; clicked => { root.page = 1; } } }
+                    }
+                }
+              }
+            }
+
+            // Tweaks
+            if root.page == 1 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 16px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1; spacing: 4px;
+                        Text { text: L.t("Твики Windows", "Windows tweaks"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                        Text {
+                            text: L.t("Включено значит применено. Переключи что нужно и нажми «Применить изменения». Перед изменением FerroTune запоминает, что было, и выключение возвращает всё точь-в-точь.",
+                                      "On means applied. Flip what you need and press Apply changes. Before changing anything FerroTune saves what was there, and switching off puts it back exactly.");
+                            color: C.dim; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Chip { text: L.t("Все", "All"); active: root.filter == "all"; clicked => { root.filter = "all"; } }
+                    Chip { text: L.t("Для игр: FPS и инпут", "For games: FPS and input"); active: root.filter == "gaming"; clicked => { root.filter = "gaming"; } }
+                    Chip { text: L.t("Приватность", "Privacy"); active: root.filter == "privacy"; clicked => { root.filter = "privacy"; } }
+                    Chip { text: L.t("Внешний вид и удобство", "Look and comfort"); active: root.filter == "interface"; clicked => { root.filter = "interface"; } }
+                    Chip { text: L.t("Система", "System"); active: root.filter == "system"; clicked => { root.filter = "system"; } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px;
+                        if root.filter == "all" : SectionHead {
+                            title: L.t("Общие · полезны на любом ПК", "Common · useful on any PC");
+                            note: L.t("Приватность и мусор: телеметрия, лишнее в Edge и Windows. «Включить общие» отмечает их все.",
+                                      "Privacy and junk: telemetry, Edge and Windows clutter. \"Turn on common\" marks all of them.");
+                        }
+                        for t[i] in root.tweaks : VerticalLayout {
+                            if t.common && (root.filter == "all" || t.category == root.filter) : VerticalLayout {
+                                padding-bottom: 10px;
+                                TweakCard { tw: t; toggle => { root.toggle(i); } }
+                            }
+                        }
+                        if root.filter == "all" : SectionHead {
+                            title: L.t("Под твоё устройство и задачи", "For your device and use");
+                            note: L.t("Польза зависит от железа и того, как ты пользуешься ПК. Читай описание и выбирай сам.",
+                                      "Whether these help depends on your hardware and how you use the PC. Read and pick yourself.");
+                        }
+                        for t[i] in root.tweaks : VerticalLayout {
+                            if !t.common && (root.filter == "all" || t.category == root.filter) : VerticalLayout {
+                                padding-bottom: 10px;
+                                TweakCard { tw: t; toggle => { root.toggle(i); } }
+                            }
+                        }
+                    }
+                }
+                if root.risky-ask : Rectangle {
+                    border-radius: 12px; background: C.bad.with-alpha(0.08);
+                    border-width: 1px; border-color: C.bad.with-alpha(0.6);
+                    HorizontalLayout {
+                        padding: 14px; spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1; spacing: 4px;
+                            Text { text: L.t("Ты выбрал опасные твики: ", "You picked risky tweaks: ") + root.risky-names; color: C.bad; font-size: 13px; font-weight: 700; wrap: word-wrap; }
+                            Text {
+                                text: L.t("Они специально снимают защиту Windows ради производительности. Прочитай их описание. Откатить можно, но пока они включены, ПК защищён слабее.",
+                                          "They remove Windows protection on purpose, for performance. Read their descriptions. They can be undone, but while on, the PC is less protected.");
+                                color: C.text; font-size: 12px; wrap: word-wrap;
+                            }
+                        }
+                        Btn { y: (parent.height - self.height) / 2; text: L.t("Понимаю, применить", "I understand, apply"); primary: true; clicked => { root.risky-confirmed = true; root.apply-selected(); } }
+                        Btn { y: (parent.height - self.height) / 2; text: L.t("Отмена", "Cancel"); clicked => { root.risky-ask = false; } }
+                    }
+                }
+                Rectangle {
+                    height: 60px; border-radius: 12px; background: C.panel;
+                    border-width: 1px; border-color: C.line;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        Btn { text: L.t("Включить общие", "Turn on common"); enabled: !root.busy; clicked => { root.select-common(); } }
+                        if root.selected-count > 0 : Btn { text: L.t("Сбросить", "Reset"); enabled: !root.busy; clicked => { root.clear-selection(); } }
+                        SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
+                        Text { text: root.status-text; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Btn {
+                            text: L.t("Применить изменения", "Apply changes") + (root.selected-count > 0 ? " (" + root.selected-count + ")" : "");
+                            primary: true;
+                            enabled: !root.busy && root.elevated && root.selected-count > 0;
+                            clicked => { root.apply-selected(); }
+                        }
+                    }
+                }
+            }
+
+            // Interrupts / MSI
+            if root.page == 4 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 14px;
+                Text { text: L.t("Прерывания / MSI", "Interrupts / MSI"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Режим MSI, приоритет и ядро для прерываний каждого устройства. Видно, какие USB-устройства на каком контроллере: например, мышь можно вынести на отдельное ядро. Меняется после перезагрузки.",
+                              "MSI mode, priority and CPU for each device's interrupts. You can see which USB devices sit on which controller, so e.g. the mouse can get its own core. Takes effect after a reboot.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Chip { text: L.t("Важные устройства", "Key devices"); active: !root.irq-all; clicked => { root.irq-all = false; root.irq-show-all(false); } }
+                    Chip { text: L.t("Все устройства", "All devices"); active: root.irq-all; clicked => { root.irq-all = true; root.irq-show-all(true); } }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 10px;
+                        for d[i] in root.irq-rows : IrqCard {
+                            d: d;
+                            threads: root.irq-threads;
+                            set-msi(v) => { root.irq-set-msi(i, v); }
+                            set-priority(p) => { root.irq-set-priority(i, p); }
+                            toggle-cpu(c) => { root.irq-toggle-cpu(i, c); }
+                            reset => { root.irq-reset(i); }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 60px; border-radius: 12px; background: C.panel;
+                    border-width: 1px; border-color: C.line;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
+                        Text { text: root.irq-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Btn { text: L.t("Отменить правки", "Discard"); enabled: !root.irq-busy && root.irq-dirty > 0; clicked => { root.irq-discard(); } }
+                        Btn {
+                            text: L.t("Применить", "Apply") + (root.irq-dirty > 0 ? " (" + root.irq-dirty + ")" : "");
+                            primary: true;
+                            enabled: !root.irq-busy && root.elevated && root.irq-dirty > 0;
+                            clicked => { root.irq-apply(); }
+                        }
+                    }
+                }
+            }
+
+            // CPU undervolt (CoTuner)
+            if root.page == 2 : ScrollView {
+              Timer { interval: 4s; running: true; triggered => { root.co-refresh(); } }
+              VerticalLayout {
+                padding: 32px; padding-right: 44px; spacing: 16px; alignment: start;
+                Text { text: L.t("Андервольт CPU", "CPU undervolt"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Внутри работает CoTuner: сам подбирает Curve Optimizer для каждого ядра. Стресс-тестирует, ловит ошибки вычислений и вылеты, в конце даёт таблицу значений для BIOS. Подбор идёт в отдельном окне, его можно оставить на несколько часов.",
+                              "CoTuner runs inside: it finds a Curve Optimizer value for every core by itself. It stress-tests, catches calculation errors and crashes, and gives you a table of values for BIOS at the end. Tuning runs in its own window and can be left alone for hours.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                Text { text: root.co-cpu; color: root.co-supported ? C.accent2 : C.warn; font-size: 13px; font-weight: 600; }
+                if !root.co-supported : Card {
+                    border-color: C.warn.with-alpha(0.5);
+                    VerticalLayout {
+                        padding: 16px;
+                        Text {
+                            text: L.t("Этот процессор пока не поддерживается: команды SMU проверены только на Ryzen 7000 (Raphael). Intel и другие Ryzen будут позже.",
+                                      "This CPU is not supported yet: the SMU commands are verified on Ryzen 7000 (Raphael) only. Intel and other Ryzens will come later.");
+                            color: C.warn; font-size: 13px; wrap: word-wrap;
+                        }
+                    }
+                }
+                // Result
+                if root.co-reco.length > 0 : Card {
+                    border-color: root.co-done ? C.ok.with-alpha(0.45) : C.line;
+                    VerticalLayout {
+                        padding: 18px; spacing: 8px;
+                        Text { text: root.co-done ? L.t("Результат подбора", "Tuning result") : L.t("Предварительный результат", "Preliminary result"); color: C.text; font-size: 15px; font-weight: 700; }
+                        Text { text: root.co-stage-text; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                        Rectangle { height: 4px; }
+                        HorizontalLayout {
+                            Text { text: L.t("Ядро", "Core"); color: C.dim; font-size: 12px; width: 120px; }
+                            for v[i] in root.co-reco : Text { text: i; color: C.dim; font-size: 12px; width: 52px; horizontal-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        CoRow { label: L.t("РЕКОМЕНД.", "RECOMMEND"); values: root.co-reco; fg: C.ok; bold: true; }
+                        CoRow { label: "SAFE"; values: root.co-safe; fg: C.accent2; }
+                        CoRow { label: "MAX"; values: root.co-max; fg: C.dim; }
+                        if root.co-gains-text != "" : Text { text: root.co-gains-text; color: C.text; font-size: 13px; wrap: word-wrap; }
+                        Text {
+                            text: L.t("РЕКОМЕНД. проверены всеми ядрами вместе: их и вписывай в BIOS (PBO → Curve Optimizer → Per Core). Осторожнее: сначала SAFE и проверка, неделю пожить, потом РЕКОМЕНД. MAX без запаса.",
+                                      "RECOMMEND was verified with all cores together: enter it in BIOS (PBO → Curve Optimizer → Per Core). Careful path: SAFE plus a check first, live with it for a week, then RECOMMEND. MAX has no margin.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Btn { text: L.t("Проверка после BIOS", "Check after BIOS"); primary: root.co-done; enabled: root.co-supported; clicked => { root.co-run("verify"); } }
+                            Btn { text: L.t("Полный отчёт", "Full report"); clicked => { root.co-run("status"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                // Tune
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        Text { text: L.t("Подбор", "Tuning"); color: C.text; font-size: 15px; font-weight: 700; }
+                        if root.co-has-state && !root.co-done && root.co-reco.length == 0 : Text { text: root.co-stage-text; color: C.accent2; font-size: 12px; wrap: word-wrap; }
+                        Text {
+                            text: L.t("Перед запуском: в BIOS поставь Curve Optimizer = 0 (или Disabled), сохрани работу и закрой тяжёлые программы. Во время подбора ПК может перезагрузиться или показать синий экран: так CoTuner находит предел ядра. После входа в Windows он продолжит сам.",
+                                      "Before you start: set Curve Optimizer = 0 (or Disabled) in BIOS, save your work and close heavy programs. During tuning the PC may reboot or show a blue screen: that is how CoTuner finds a core's limit. After you sign in to Windows it continues by itself.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: L.t("Пресет", "Preset"); color: C.text; font-size: 12px; vertical-alignment: center; width: 60px; }
+                            Seg { text: "Quick " + (root.co-estimates.length > 0 ? root.co-estimates[0] : ""); active: root.co-preset == 0; clicked => { root.co-preset = 0; } }
+                            Seg { text: "Normal " + (root.co-estimates.length > 1 ? root.co-estimates[1] : ""); active: root.co-preset == 1; clicked => { root.co-preset = 1; } }
+                            Seg { text: "Thorough " + (root.co-estimates.length > 2 ? root.co-estimates[2] : ""); active: root.co-preset == 2; clicked => { root.co-preset = 2; } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Btn { text: L.t("Начать подбор", "Start tuning"); primary: !root.co-done && !root.co-has-state; enabled: root.co-supported; clicked => { root.co-run("tune"); } }
+                            if root.co-has-state && !root.co-done : Btn { text: L.t("Продолжить", "Continue"); primary: true; enabled: root.co-supported; clicked => { root.co-run("resume"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                // Tools
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        Text { text: L.t("Инструменты", "Tools"); color: C.text; font-size: 15px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Btn { text: L.t("Стресс-тест по ядрам", "Per-core stress test"); enabled: root.co-supported; clicked => { root.co-run("stress"); } }
+                            Btn { text: L.t("Ядра и текущие CO", "Cores and current CO"); enabled: root.co-supported; clicked => { root.co-run("info"); } }
+                            Btn { text: L.t("Сброс", "Reset"); enabled: root.co-supported; clicked => { root.co-run("reset"); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Text {
+                            text: L.t("Стресс-тест: Prime95 и y-cruncher по очереди на каждом ядре, CO не меняет. Сброс: вернуть CO как в BIOS, удалить автозапуск и прогресс подбора.",
+                                      "Stress test: Prime95 and y-cruncher on each core in turn, CO unchanged. Reset: restore BIOS CO, remove autostart and tuning progress.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                    }
+                }
+                if root.co-msg != "" : Text { text: root.co-msg; color: C.accent2; font-size: 12px; wrap: word-wrap; }
+              }
+            }
+
+            // NVIDIA driver
+            if root.page == 5 && !root.gpu-amd : VerticalLayout {
+              padding-bottom: 16px; padding-left: 32px; padding-right: 32px;
+              HorizontalLayout {
+                spacing: 20px; vertical-stretch: 1;
+                // Every driver NVIDIA lists for this card: scroll and pick.
+                if root.nv-has-gpu : VerticalLayout {
+                    width: 210px; padding-top: 32px; padding-bottom: 12px; spacing: 10px;
+                    Text { text: L.t("Версии драйвера", "Driver versions"); color: C.text; font-size: 14px; font-weight: 700; font-family: "Unbounded"; }
+                    Text { text: root.nv-drivers-note; color: C.dim; font-size: 11px; wrap: word-wrap; }
+                    Card {
+                        vertical-stretch: 1;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 6px; spacing: 2px; alignment: start;
+                                for d in root.nv-drivers : Rectangle {
+                                    height: 44px; border-radius: 9px;
+                                    background: root.nv-version == d.version ? C.accent2.with-alpha(0.12) : dta2.has-hover ? C.card-hover : transparent;
+                                    border-width: root.nv-version == d.version ? 1px : 0;
+                                    border-color: C.accent2.with-alpha(0.7);
+                                    dta2 := TouchArea { enabled: !root.nv-busy; clicked => { root.nv-version = d.version; root.nv-version-edited(); } }
+                                    HorizontalLayout {
+                                        padding-left: 12px; padding-right: 10px; spacing: 8px;
+                                        VerticalLayout {
+                                            alignment: center; horizontal-stretch: 1;
+                                            Text { text: d.version; color: root.nv-version == d.version ? C.accent2 : C.text; font-size: 14px; font-weight: 700; }
+                                            Text { text: d.date; color: C.dim; font-size: 11px; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center; spacing: 2px;
+                                            if d.installed : Badge { text: L.t("стоит", "installed"); fg: C.blue; }
+                                            if d.recommended : Badge { text: L.t("советуем", "advised"); fg: C.ok; }
+                                            if d.alt && !d.recommended : Badge { text: L.t("запасной", "alternative"); fg: C.blue; }
+                                            if d.newest && !d.recommended : Badge { text: L.t("новейший", "newest"); fg: C.accent2; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+              ScrollView {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding-top: 32px; padding-right: 12px; padding-bottom: 12px; spacing: 16px; alignment: start;
+                    Text { text: L.t("Драйвер NVIDIA", "NVIDIA driver"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                    Text {
+                        text: L.t("Чистый драйвер: только сам драйвер и Панель управления NVIDIA, без NVIDIA App, телеметрии и оверлея. Официальный пакет скачивается прямо с серверов NVIDIA, FerroTune проверяет подпись NVIDIA и распаковывает только нужное. Файлы NVIDIA не изменяются.",
+                                  "A clean driver: just the driver and the NVIDIA Control Panel, without NVIDIA App, telemetry or the overlay. The official package comes straight from NVIDIA's servers; FerroTune checks NVIDIA's signature and extracts only what is needed. NVIDIA's files are not modified.");
+                        color: C.dim; font-size: 13px; wrap: word-wrap;
+                    }
+                    if !root.nv-has-gpu : Card {
+                        border-color: C.warn.with-alpha(0.5);
+                        VerticalLayout { padding: 16px; Text { text: L.t("Видеокарта NVIDIA не найдена.", "No NVIDIA graphics card found."); color: C.warn; font-size: 13px; } }
+                    }
+                    if root.nv-has-gpu : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: root.nv-gpu; color: C.text; font-size: 15px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 24px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Установлен", "Installed"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.nv-installed; color: C.text; font-size: 18px; font-weight: 700; }
+                                }
+                                if root.nv-rec-version != "" : VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Рекомендуемый", "Recommended"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.nv-rec-version; color: C.ok; font-size: 18px; font-weight: 700; }
+                                }
+                                if root.nv-alt-version != "" : VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Запасной", "Alternative"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.nv-alt-version; color: C.blue; font-size: 18px; font-weight: 700; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Text {
+                                text: (root.nv-rec-version != "" && root.nv-installed == root.nv-rec-version
+                                    ? L.t("Рекомендуемая версия уже стоит. ", "The recommended version is already installed. ") : "")
+                                    + root.nv-rec-note;
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            Text { text: L.t("Выбрано: ", "Selected: ") + (root.nv-version == "" ? "—" : root.nv-version) + L.t(". Другую версию выбери в списке слева.", ". Pick another version in the list on the left."); color: C.text; font-size: 12px; }
+                        }
+                    }
+                    if root.nv-has-gpu : HorizontalLayout {
+                        spacing: 12px;
+                        Choice {
+                            active: !root.nv-official;
+                            title: L.t("Оптимизированный", "Optimized");
+                            badge: L.t("рекомендуем", "recommended");
+                            note: L.t("Только драйвер и Панель управления NVIDIA, без телеметрии. Тихая чистая установка с твиками ниже.", "Just the driver and the NVIDIA Control Panel, no telemetry. Silent clean install with the tweaks below.");
+                            clicked => { root.nv-official = false; root.nv-mode-changed(); }
+                        }
+                        Choice {
+                            active: root.nv-official;
+                            title: L.t("Официальный", "Official");
+                            note: L.t("Пакет NVIDIA как есть, со всеми компонентами и NVIDIA App. Ставится через окно установщика NVIDIA.", "NVIDIA's package as is, with every component and NVIDIA App. Installed through NVIDIA's installer window.");
+                            clicked => { root.nv-official = true; root.nv-mode-changed(); }
+                        }
+                    }
+                    if root.nv-has-gpu && !root.nv-official : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Что ставить", "What to install"); color: C.text; font-size: 15px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Check { checked: true; enabled: false; }
+                                VerticalLayout {
+                                    Text { text: L.t("Драйвер и Панель управления NVIDIA", "Driver and NVIDIA Control Panel"); color: C.text; font-size: 13px; }
+                                    Text { text: L.t("Всегда. Без NVIDIA App, телеметрии, оверлея, FrameView и записи экрана.", "Always. No NVIDIA App, telemetry, overlay, FrameView or screen recording."); color: C.dim; font-size: 11px; wrap: word-wrap; }
+                                }
+                            }
+                            for c[i] in root.nv-components : Rectangle {
+                                height: row.preferred-height;
+                                row := HorizontalLayout {
+                                    spacing: 12px;
+                                    Check { checked: c.on; enabled: !root.nv-busy; }
+                                    VerticalLayout {
+                                        Text { text: c.title; color: C.text; font-size: 13px; }
+                                        Text { text: c.desc; color: C.dim; font-size: 11px; wrap: word-wrap; }
+                                    }
+                                }
+                                TouchArea { enabled: !root.nv-busy; clicked => { root.nv-toggle(i); } }
+                            }
+                        }
+                    }
+                    if root.nv-has-gpu && !root.nv-official : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Твики драйвера", "Driver tweaks"); color: C.text; font-size: 15px; font-weight: 700; }
+                            CheckRow {
+                                checked: true; enabled: false;
+                                title: L.t("Без телеметрии установщика и драйвера", "No installer or driver telemetry");
+                                note: L.t("Всегда: компоненты телеметрии и NVIDIA App не распаковываются, плагин RAS не ставится.", "Always: telemetry and NVIDIA App are not extracted, the RAS plugin is not installed.");
+                            }
+                            CheckRow {
+                                checked <=> root.nv-t-mpo;
+                                title: L.t("Отключить Multiplane Overlay (MPO)", "Disable Multiplane Overlay (MPO)");
+                                note: L.t("Лечит мерцание и микрофризы в браузерах и играх.", "Fixes flicker and stutter in browsers and games.");
+                            }
+                            CheckRow {
+                                checked <=> root.nv-t-ansel;
+                                title: L.t("Отключить Ansel", "Disable Ansel");
+                                note: L.t("Фоторежим NVIDIA в играх. Выключается родной утилитой NVIDIA из драйвера.", "NVIDIA's in-game photo mode. Turned off with NVIDIA's own tool from the driver.");
+                            }
+                            CheckRow {
+                                checked <=> root.nv-t-hdcp;
+                                title: L.t("Отключить HDCP", "Disable HDCP");
+                                note: L.t("Защита от копирования на выходе видеокарты. Без неё могут не играть Netflix и другие стриминги в высоком качестве.", "Copy protection on the GPU output. Without it Netflix and other streaming may not play in high quality.");
+                            }
+                            CheckRow {
+                                checked <=> root.nv-t-hda;
+                                title: L.t("HD Audio NVIDIA без сна", "NVIDIA HD Audio never sleeps");
+                                note: L.t("Звук по HDMI/DP не обрезается в начале. Работает, если стоит «Звук через HDMI / DisplayPort».", "HDMI/DP sound does not cut off at the start. Applies if \"HDMI / DisplayPort audio\" is installed.");
+                            }
+                            CheckRow {
+                                checked <=> root.nv-auto-reboot;
+                                title: L.t("Перезагрузить автоматически, если нужно", "Restart automatically if needed");
+                                note: L.t("Через 60 секунд после установки, отменить можно.", "60 seconds after the install, can be cancelled.");
+                            }
+                            Text {
+                                text: L.t("Файлы драйвера не изменяются и подпись NVIDIA остаётся родной: никаких «неподписанных драйверов» и чужих сертификатов, античиты не ругаются. Твики применяются после установки, MPO и HDCP откатываются из журнала.",
+                                          "Driver files are not modified and NVIDIA's signature stays intact: no \"unsigned driver\" warning or foreign certificates, anti-cheats are happy. Tweaks are applied after the install; MPO and HDCP are journaled for undo.");
+                                color: C.dim; font-size: 11px; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if root.nv-has-gpu : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Чистая установка", "Clean install"); color: C.text; font-size: 15px; font-weight: 700; }
+                            CheckRow {
+                                checked <=> root.nv-ddu;
+                                title: L.t("Сначала полностью удалить старый драйвер (DDU)", "Fully remove the old driver first (DDU)");
+                                note: L.t("Display Driver Uninstaller вычищает драйвер NVIDIA целиком и перезагружает ПК. После входа в Windows FerroTune сам ставит новый драйвер. На время Windows запрещается ставить свой драйвер (твик «Windows не ставит драйверы сама», откатывается).",
+                                          "Display Driver Uninstaller wipes the NVIDIA driver completely and restarts the PC. After you sign in, FerroTune installs the new driver by itself. Windows is kept from installing its own driver (tweak \"Windows does not install drivers by itself\", undoable).");
+                            }
+                        }
+                    }
+                    if root.nv-confirm : Card {
+                        border-color: C.warn.with-alpha(0.6);
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Точно начинаем?", "Ready to start?"); color: C.warn; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: L.t("Сохрани работу и закрой игры. Экран погаснет или мигнёт, ПК перезагрузится сам. После входа в Windows откроется окно FerroTune и поставит драйвер, это 5-10 минут. Интернет для этого не нужен: драйвер уже скачан.",
+                                          "Save your work and close games. The screen will go dark or flicker and the PC restarts by itself. After you sign in, a FerroTune window installs the driver, 5-10 minutes. No internet needed: the driver is already downloaded.");
+                                color: C.text; font-size: 12px; wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Btn { text: L.t("Да, удалить и переустановить", "Yes, remove and reinstall"); primary: true; enabled: !root.nv-busy; clicked => { root.nv-install(); } }
+                                Btn { text: L.t("Отмена", "Cancel"); clicked => { root.nv-confirm = false; } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                    }
+                    if root.nv-busy || root.nv-progress > 0 : HeatBar { value: root.nv-progress; busy: root.nv-busy; }
+                    if root.nv-status != "" : Text { text: root.nv-status; color: C.accent2; font-size: 12px; wrap: word-wrap; }
+                }
+              }
+              }
+              Rectangle {
+                height: 60px; border-radius: 12px; background: C.panel;
+                border-width: 1px; border-color: C.line;
+                HorizontalLayout {
+                    padding: 12px; spacing: 10px;
+                    SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
+                    Text { text: root.nv-cache-text; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    if root.nv-cache-text != "" && !root.nv-busy : Btn { text: L.t("Удалить скачанное", "Delete downloads"); enabled: root.elevated; clicked => { root.nv-cleanup(); } }
+                    if root.nv-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.nv-cancel(); } }
+                    Btn {
+                        text: L.t("Скачать и подготовить", "Download and prepare");
+                        primary: !root.nv-ready;
+                        enabled: !root.nv-busy && root.elevated && root.nv-has-gpu;
+                        clicked => { root.nv-prepare(); }
+                    }
+                    Btn {
+                        text: L.t("Установить", "Install");
+                        primary: root.nv-ready;
+                        enabled: !root.nv-busy && root.elevated && root.nv-ready && !root.nv-confirm;
+                        clicked => { root.nv-install(); }
+                    }
+                }
+              }
+            }
+
+            // AMD Radeon driver
+            if root.page == 5 && root.gpu-amd : VerticalLayout {
+              padding-bottom: 16px; padding-left: 32px; padding-right: 32px;
+              HorizontalLayout {
+                spacing: 20px; vertical-stretch: 1;
+                VerticalLayout {
+                    width: 210px; padding-top: 32px; padding-bottom: 12px; spacing: 10px;
+                    Text { text: L.t("Версии драйвера", "Driver versions"); color: C.text; font-size: 14px; font-weight: 700; font-family: "Unbounded"; }
+                    Text { text: L.t("Проверенные версии для твоей карты и новейшая с сайта AMD.", "Tested versions for your card and the newest from AMD's site."); color: C.dim; font-size: 11px; wrap: word-wrap; }
+                    Card {
+                        vertical-stretch: 1;
+                        ScrollView {
+                            VerticalLayout {
+                                padding: 6px; spacing: 2px; alignment: start;
+                                for d in root.am-drivers : Rectangle {
+                                    height: 44px; border-radius: 9px;
+                                    background: root.am-version == d.version ? C.accent2.with-alpha(0.12) : dta3.has-hover ? C.card-hover : transparent;
+                                    border-width: root.am-version == d.version ? 1px : 0;
+                                    border-color: C.accent2.with-alpha(0.7);
+                                    dta3 := TouchArea { enabled: !root.am-busy; clicked => { root.am-version = d.version; } }
+                                    HorizontalLayout {
+                                        padding-left: 12px; padding-right: 10px; spacing: 8px;
+                                        VerticalLayout {
+                                            alignment: center; horizontal-stretch: 1;
+                                            Text { text: d.newest ? L.t("Новейший", "Newest") : d.version; color: root.am-version == d.version ? C.accent2 : C.text; font-size: 14px; font-weight: 700; }
+                                            Text { text: d.date; color: C.dim; font-size: 11px; overflow: elide; }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center; spacing: 2px;
+                                            if d.installed : Badge { text: L.t("стоит", "installed"); fg: C.blue; }
+                                            if d.recommended : Badge { text: L.t("советуем", "advised"); fg: C.ok; }
+                                            if d.alt && !d.recommended : Badge { text: L.t("запасной", "alternative"); fg: C.blue; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+              ScrollView {
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    padding-top: 32px; padding-right: 12px; padding-bottom: 12px; spacing: 16px; alignment: start;
+                    Text { text: L.t("Драйвер AMD Radeon", "AMD Radeon driver"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                    Text {
+                        text: L.t("Проверенная версия AMD Software: Adrenalin Edition под твою видеокарту, а не просто самая новая. Официальный пакет скачивается прямо с серверов AMD, FerroTune проверяет подпись AMD и запускает установщик AMD. Файлы AMD не изменяются.",
+                                  "A tested AMD Software: Adrenalin Edition version for your card, not just the newest one. The official package comes straight from AMD's servers; FerroTune checks AMD's signature and starts AMD's installer. AMD's files are not modified.");
+                        color: C.dim; font-size: 13px; wrap: word-wrap;
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: root.am-gpu; color: C.text; font-size: 15px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 24px;
+                                VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Установлен", "Installed"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.am-installed; color: C.text; font-size: 18px; font-weight: 700; }
+                                }
+                                if root.am-rec-version != "" : VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Рекомендуемый", "Recommended"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.am-rec-version; color: C.ok; font-size: 18px; font-weight: 700; }
+                                }
+                                if root.am-alt-version != "" : VerticalLayout {
+                                    spacing: 2px;
+                                    Text { text: L.t("Запасной", "Alternative"); color: C.dim; font-size: 12px; }
+                                    Text { text: root.am-alt-version; color: C.blue; font-size: 18px; font-weight: 700; }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Text {
+                                text: (root.am-rec-installed ? L.t("Рекомендуемая версия уже стоит. ", "The recommended version is already installed. ") : "") + root.am-rec-note;
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            Text {
+                                text: L.t("Выбрано: ", "Selected: ") + (root.am-version == "newest" ? L.t("новейший с сайта AMD", "the newest from AMD") : root.am-version) + L.t(". Другую версию выбери в списке слева.", ". Pick another version in the list on the left.");
+                                color: C.text; font-size: 12px;
+                            }
+                        }
+                    }
+                    Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Как поставить чисто", "How to install it clean"); color: C.text; font-size: 15px; font-weight: 700; }
+                            Text {
+                                text: L.t("Откроется установщик AMD. В нём отметь «Factory Reset» (сброс к заводским): AMD сама удалит старый драйвер и его настройки, это её официальная чистая установка. Тип установки «Minimal» ставит драйвер и основные настройки Adrenalin без записи видео и прочих лишних функций. ПК перезагрузится, настройки игр в Adrenalin придётся выставить заново.",
+                                          "AMD's installer opens. Tick \"Factory Reset\" there: AMD removes the old driver and its settings itself, its official clean install. The \"Minimal\" install type gives the driver and the core Adrenalin settings without recording and other extras. The PC restarts; per-game Adrenalin settings need setting again.");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            CheckRow {
+                                checked <=> root.am-no-wu;
+                                title: L.t("Не давать Windows подменять драйвер", "Keep Windows from replacing the driver");
+                                note: L.t("Перед установкой включает твик «Windows не ставит драйверы сама»: иначе Windows Update может поставить свою версию поверх выбранной. Откатывается во вкладке «Твики».",
+                                          "Turns on the tweak \"Windows does not install drivers by itself\" first, or Windows Update may put its own version over the chosen one. Undo it on the Tweaks page.");
+                            }
+                        }
+                    }
+                    if root.am-busy || root.am-progress > 0 : HeatBar { value: root.am-progress; busy: root.am-busy; }
+                    if root.am-status != "" : Text { text: root.am-status; color: C.accent2; font-size: 12px; wrap: word-wrap; }
+                }
+              }
+              }
+              Rectangle {
+                height: 60px; border-radius: 12px; background: C.panel;
+                border-width: 1px; border-color: C.line;
+                HorizontalLayout {
+                    padding: 12px; spacing: 10px;
+                    SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
+                    Text { text: root.am-cache-text; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    if root.am-cache-text != "" && !root.am-busy : Btn { text: L.t("Удалить скачанное", "Delete downloads"); enabled: root.elevated; clicked => { root.am-cleanup(); } }
+                    if root.am-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.am-cancel(); } }
+                    Btn {
+                        text: L.t("Скачать и установить", "Download and install");
+                        primary: true;
+                        enabled: !root.am-busy && root.elevated && root.am-version != "";
+                        clicked => { root.am-install(); }
+                    }
+                }
+              }
+            }
+
+            // Coming soon
+            if root.page == 3 : VerticalLayout {
+              padding-bottom: 16px; padding-left: 32px; padding-right: 32px;
+              ScrollView {
+                vertical-stretch: 1;
+                VerticalLayout {
+                    padding-top: 32px; padding-right: 12px; padding-bottom: 12px; spacing: 16px; alignment: start;
+                    Text { text: L.t("Оперативная память", "Memory"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                    Text {
+                        text: L.t("Как работает твоя память прямо сейчас: частота, тайминги и планки. Тайминги читаются из контроллера памяти процессора, только чтение, ничего не меняется.",
+                                  "How your memory runs right now: speed, timings and modules. Timings are read from the CPU's memory controller, read-only, nothing is changed.");
+                        color: C.dim; font-size: 13px; wrap: word-wrap;
+                    }
+                    if root.ram-loading : HeatBar { value: 0.6; busy: true; }
+                    if root.ram-has : Rectangle {
+                        border-radius: 18px; height: 150px;
+                        background: @linear-gradient(120deg, C.card 0%, #231c1a 100%);
+                        border-width: 1px; border-color: C.accent.with-alpha(0.35);
+                        Rectangle { x: parent.width - 260px; y: -60px; width: 340px; height: 340px; border-radius: 170px; background: @radial-gradient(circle, C.accent.with-alpha(0.18) 0%, transparent 70%); }
+                        HorizontalLayout {
+                            padding: 24px; padding-left: 28px; spacing: 28px;
+                            VerticalLayout {
+                                alignment: center; spacing: 6px; horizontal-stretch: 1;
+                                Text { text: root.ram-title; color: C.text; font-size: 34px; font-weight: 800; font-family: "Unbounded"; }
+                                Text { text: root.ram-sub; color: C.dim; font-size: 13px; wrap: word-wrap; min-width: 0; preferred-width: 0; }
+                            }
+                            VerticalLayout {
+                                alignment: center; spacing: 4px;
+                                Text { text: L.t("Основные тайминги", "Primary timings"); color: C.dim; font-size: 12px; horizontal-alignment: right; }
+                                Text { text: root.ram-main; color: C.accent2; font-size: 40px; font-weight: 800; font-family: "Unbounded"; horizontal-alignment: right; }
+                            }
+                        }
+                    }
+                    if root.ram-warn != "" : Rectangle {
+                        border-radius: 12px; background: C.warn.with-alpha(0.08); border-width: 1px; border-color: C.warn.with-alpha(0.45);
+                        HorizontalLayout { padding: 14px; Text { text: root.ram-warn; color: C.warn; font-size: 13px; wrap: word-wrap; } }
+                    }
+                    if root.ram-has : VerticalLayout {
+                        spacing: 10px;
+                        if root.ram-clk.length > 0 : Text { text: L.t("Частоты и напряжения", "Clocks and voltages"); color: C.text; font-size: 14px; font-weight: 700; }
+                        if root.ram-clk.length > 0 : RamGrid { cells: root.ram-clk; cols: 6; }
+                        Text { text: L.t("Основные тайминги", "Primary timings"); color: C.text; font-size: 14px; font-weight: 700; }
+                        RamGrid { cells: root.ram-prim; cols: 6; big: true; }
+                        Text { text: L.t("Вторичные тайминги", "Secondary timings"); color: C.text; font-size: 14px; font-weight: 700; }
+                        RamGrid { cells: root.ram-sec; cols: 5; }
+                        Text { text: L.t("Третичные тайминги", "Tertiary timings"); color: C.text; font-size: 14px; font-weight: 700; }
+                        RamGrid { cells: root.ram-ter; cols: 5; }
+                    }
+                    if root.ram-note != "" : Text { text: root.ram-note; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                    if root.ram-need-pawnio : HorizontalLayout {
+                        spacing: 10px;
+                        Btn { text: L.t("Установить PawnIO", "Install PawnIO"); primary: true; enabled: root.elevated && !root.ram-loading; clicked => { root.ram-install-pawnio(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.ram-mods.length > 0 : VerticalLayout {
+                        spacing: 10px;
+                        Text { text: L.t("Планки", "Modules"); color: C.text; font-size: 14px; font-weight: 700; }
+                        for m in root.ram-mods : Rectangle {
+                            border-radius: 12px; background: C.card; border-width: 1px; border-color: C.line;
+                            HorizontalLayout {
+                                padding: 14px; padding-left: 16px; spacing: 12px;
+                                Text { text: m.title; color: C.text; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                                Text { text: m.sub; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            }
+                        }
+                    }
+                    if root.tm-presets.length > 0 : VerticalLayout {
+                        spacing: 10px;
+                        Text { text: L.t("Проверка стабильности", "Stability test"); color: C.text; font-size: 14px; font-weight: 700; }
+                        Text {
+                            text: L.t("TestMem5 с готовыми пресетами от anta777 и 1usmus, по ним проверяют разгон и EXPO/XMP. Тест только гоняет память, ничего не меняет. При первом запуске FerroTune скачает официальный TestMem5 с GitHub и сверит его хэш. Пока идёт тест, закрой игры и браузер.",
+                                      "TestMem5 with the proven presets by anta777 and 1usmus, the standard check for an overclock and EXPO/XMP. It only exercises memory and changes nothing. On first use FerroTune downloads the official TestMem5 from GitHub and checks its hash. Close games and the browser while it runs.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        for p[i] in root.tm-presets : Rectangle {
+                            border-radius: 12px; background: tma.has-hover && tma.enabled ? C.card.brighter(0.25) : C.card;
+                            border-width: 1px; border-color: tma.has-hover && tma.enabled ? C.accent.with-alpha(0.6) : C.line;
+                            animate background, border-color { duration: 120ms; }
+                            tma := TouchArea { enabled: !root.tm-busy && root.elevated; clicked => { root.tm-run(i); } }
+                            HorizontalLayout {
+                                padding: 14px; padding-left: 16px; spacing: 14px;
+                                VerticalLayout {
+                                    spacing: 3px; horizontal-stretch: 1;
+                                    Text { text: p.name; color: C.text; font-size: 14px; font-weight: 700; }
+                                    Text { text: p.hint; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                                }
+                                Text { text: p.value; color: tma.enabled ? C.accent2 : C.dim; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                            }
+                        }
+                        if root.tm-busy : HeatBar { value: root.tm-progress; busy: true; }
+                        if root.tm-status != "" : Text { text: root.tm-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                    }
+                    if root.ram-ryzen : HorizontalLayout {
+                        spacing: 10px;
+                        Btn { text: L.t("Обновить", "Refresh"); enabled: !root.ram-loading; clicked => { root.ram-refresh(); } }
+                        Text { text: root.ram-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                    }
+                }
+              }
+            }
+            if false : VerticalLayout {
+                padding: 32px; spacing: 12px; alignment: center;
+                Text {
+                    horizontal-alignment: center;
+                    text: root.page == 2 ? L.t("Андервольт CPU", "CPU undervolt")
+                        : root.page == 3 ? L.t("Тайминги RAM", "RAM timings")
+                        : root.page == 4 ? L.t("Прерывания / MSI", "Interrupts / MSI")
+                        : L.t("Драйвер NVIDIA", "NVIDIA driver");
+                    color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded";
+                }
+                Text {
+                    horizontal-alignment: center; wrap: word-wrap;
+                    text: root.page == 2 ? L.t("Сюда переедет CoTuner: автоматический поядерный Curve Optimizer для Ryzen.", "CoTuner moves here: automatic per-core Curve Optimizer for Ryzen.")
+                        : root.page == 3 ? L.t("Просмотр таймингов памяти, как в ZenTimings.", "Memory timings viewer, like ZenTimings.")
+                        : root.page == 4 ? L.t("MSI mode, распределение прерываний по ядрам, какое устройство на каком USB-контроллере.", "MSI mode, interrupt affinity, which device sits on which USB controller.")
+                        : L.t("Подбор лучшей версии драйвера и чистая установка без телеметрии.", "Best driver version pick and a clean install without telemetry.");
+                    color: C.dim; font-size: 14px;
+                }
+                Text { horizontal-alignment: center; text: L.t("В разработке", "In development"); color: C.accent2; font-size: 13px; }
+            }
+
+            // Startup
+            if root.page == 7 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 14px;
+                Text { text: L.t("Автозагрузка", "Startup"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Всё, что запускается само: программы при входе, задачи по расписанию, службы, драйверы, расширения Проводника и надстройки Internet Explorer. Выключение ничего не удаляет и всегда возвращается обратно. Записи самой Windows скрыты: их здесь не выключить, чтобы случайно не сломать систему.",
+                              "Everything that starts by itself: sign-in programs, scheduled tasks, services, drivers and Explorer extensions. Switching off deletes nothing and can always be undone. Windows' own entries are hidden: they cannot be switched off here, so nothing breaks by accident.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Chip { text: L.t("Вход в Windows", "Sign-in") + "  " + root.auto-counts[0]; active: root.auto-tab == 0; clicked => { root.auto-tab = 0; root.auto-filter(); } }
+                    Chip { text: L.t("Планировщик", "Scheduled tasks") + "  " + root.auto-counts[1]; active: root.auto-tab == 1; clicked => { root.auto-tab = 1; root.auto-filter(); } }
+                    Chip { text: L.t("Службы", "Services") + "  " + root.auto-counts[2]; active: root.auto-tab == 2; clicked => { root.auto-tab = 2; root.auto-filter(); } }
+                    Chip { text: L.t("Драйверы", "Drivers") + "  " + root.auto-counts[3]; active: root.auto-tab == 3; clicked => { root.auto-tab = 3; root.auto-filter(); } }
+                    Chip { text: L.t("Проводник", "Explorer") + "  " + root.auto-counts[4]; active: root.auto-tab == 4; clicked => { root.auto-tab = 4; root.auto-filter(); } }
+                    Chip {
+                        text: L.t("Проверка на подмену", "Hijack check") + (root.auto-counts[5] > 0 ? "  ⚠ " + root.auto-counts[5] : "  ✓");
+                        active: root.auto-tab == 5; clicked => { root.auto-tab = 5; root.auto-filter(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        horizontal-stretch: 1; wrap: word-wrap; color: C.dim; font-size: 12px; vertical-alignment: center;
+                        text: root.auto-tab == 0 ? L.t("Программы, которые стартуют при входе. Выключаются так же, как в Диспетчере задач; выключенное в Autoruns тоже видно и включается обратно.", "Programs that start at sign-in. Switched off the same way Task Manager does it; entries switched off in Autoruns show up too and can be switched back on.")
+                            : root.auto-tab == 1 ? L.t("Задачи Планировщика: обновлялки, «помощники», твики вроде SetTimerResolution. Выключенная задача просто не запускается.", "Task Scheduler tasks: updaters, helpers, tweaks like SetTimerResolution. A disabled task simply does not run.")
+                            : root.auto-tab == 2 ? L.t("Службы программ, которые работают в фоне всегда. Выключение ставит тип запуска «Отключена», включение возвращает прежний.", "Background services of your programs. Switching off sets the startup type to Disabled; switching on puts the old one back.")
+                            : root.auto-tab == 3 ? L.t("Драйверы не от Microsoft. Только просмотр: выключенный драйвер диска или чипсета может не дать Windows загрузиться.", "Drivers not made by Microsoft. View only: a disabled disk or chipset driver can stop Windows from starting.")
+                            : root.auto-tab == 4 ? L.t("Пункты меню по правой кнопке, значки поверх файлов и надстройки Internet Explorer (например, IEToEdge). Тяжёлые расширения тормозят меню. Заработает после перезапуска Проводника.", "Right-click menu items, icon overlays and Internet Explorer add-ons (like IEToEdge). Heavy ones slow the menu down. Takes effect after Explorer restarts.")
+                            : L.t("Места, где прячутся вирусы: подмена оболочки Windows, лишнее при входе, библиотеки в каждой программе, подмена запуска программ.", "Places viruses hide in: a replaced Windows shell, extra sign-in programs, libraries injected into every program, launch redirects.");
+                    }
+                    if root.auto-tab != 5 : HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: L.t("Записи Windows", "Windows entries"); color: C.dim; font-size: 12px; vertical-alignment: center; }
+                        Toggle { y: 0; on: root.auto-show-windows; toggled(v) => { root.auto-show-windows = !root.auto-show-windows; root.auto-filter(); } }
+                    }
+                    LineEdit { width: 200px; placeholder-text: L.t("Поиск", "Search"); text <=> root.auto-search; edited => { root.auto-filter(); } }
+                }
+                if root.auto-loading : HeatBar { value: 0.6; busy: true; }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 8px; alignment: start;
+                        for a in root.auto-rows : Rectangle {
+                            border-radius: 12px; border-width: 1px;
+                            background: arta.has-hover ? C.card-hover : C.card;
+                            border-color: a.flag != "" ? C.bad.with-alpha(0.5) : C.line;
+                            opacity: a.enabled || root.auto-tab == 5 ? 1.0 : 0.62;
+                            arta := TouchArea { }
+                            HorizontalLayout {
+                                padding: 12px; padding-left: 16px; padding-right: 16px; spacing: 14px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: a.name; color: C.text; font-size: 14px; font-weight: 600; vertical-alignment: center; overflow: elide; max-width: 560px; }
+                                        if a.publisher != "" : Badge {
+                                            text: a.publisher;
+                                            fg: !a.signed ? (a.flag != "" ? C.bad : C.warn) : a.windows ? C.blue : C.ok;
+                                        }
+                                        if a.windows : Badge { text: L.t("часть Windows", "part of Windows"); fg: C.dim; }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+                                    if a.desc != "" : Text { text: a.desc; color: C.text.darker(0.25); font-size: 12px; overflow: elide; }
+                                    if a.flag != "" : Text { text: "⚠ " + a.flag; color: C.bad.brighter(0.25); font-size: 12px; wrap: word-wrap; }
+                                    if root.auto-tab == 5 && a.flag == "" : Text { text: L.t("✓ как в чистой Windows", "✓ same as a clean Windows"); color: C.ok; font-size: 12px; }
+                                    Text { text: a.command; color: C.dim; font-size: 11px; overflow: elide; }
+                                    if a.location != "" : Text { text: a.location; color: C.dim.darker(0.2); font-size: 10px; overflow: elide; }
+                                }
+                                if a.can-toggle : VerticalLayout {
+                                    alignment: center;
+                                    Toggle { on: a.enabled; enabled: root.elevated; toggled(v) => { root.auto-toggle(a.idx); } }
+                                }
+                            }
+                        }
+                        if root.auto-rows.length == 0 && !root.auto-loading : Text {
+                            text: root.auto-search != "" ? L.t("Ничего не найдено.", "Nothing found.") : L.t("Здесь пусто: ничего лишнего не запускается.", "Empty: nothing extra starts here.");
+                            color: C.dim; font-size: 13px;
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 56px; border-radius: 12px; background: C.panel; border-width: 1px; border-color: C.line;
+                    HorizontalLayout {
+                        padding: 10px; padding-left: 12px; spacing: 10px;
+                        Btn { text: L.t("Обновить", "Reload"); enabled: !root.auto-loading; clicked => { root.auto-reload(); } }
+                        Text { text: root.auto-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                    }
+                }
+            }
+
+            // Remove bloat
+            if root.page == 8 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 14px;
+                Text { text: L.t("Удаление мусора", "Remove bloat"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Что Windows поставила сама: реклама, заглушки сервисов и приложения, которые почти никто не открывает. Показано только то, что есть у тебя. Удаляется для тебя и для новых пользователей. Любое приложение возвращается из Microsoft Store кнопкой «Вернуть» внизу списка. Xbox Game Bar, «Семейную безопасность» и системные части Windows программа не трогает.",
+                              "What Windows installed by itself: ads, service stubs and apps almost nobody opens. Only what is on this PC is shown. Removed for you and for new users. Any app comes back from the Microsoft Store with the Restore button at the bottom. Xbox Game Bar, Family Safety and core parts of Windows are never touched.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 8px; alignment: start;
+                        if !root.deb-onedrive && !root.deb-busy : Rectangle {
+                            height: 52px; border-radius: 12px; background: C.ok.with-alpha(0.06); border-width: 1px; border-color: C.ok.with-alpha(0.35);
+                            HorizontalLayout {
+                                padding-left: 16px; spacing: 10px;
+                                Text { text: "✓"; color: C.ok; font-size: 15px; font-weight: 800; vertical-alignment: center; }
+                                Text { text: L.t("OneDrive уже удалён", "OneDrive is already removed"); color: C.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                            }
+                        }
+                        if root.deb-onedrive : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                CheckRow {
+                                    checked <=> root.deb-onedrive-on;
+                                    title: "OneDrive";
+                                    note: L.t("Удаляется программа и автозапуск синхронизации. Файлы, уже лежащие на ПК, остаются в папке OneDrive; файлы только в облаке остаются в облаке.",
+                                              "Removes the app and its sync at startup. Files already on this PC stay in the OneDrive folder; cloud-only files stay in the cloud.");
+                                }
+                            }
+                        }
+                        for a[i] in root.deb-rows : VerticalLayout {
+                            spacing: 8px;
+                            if a.head != "" : HorizontalLayout {
+                                padding-top: i == 0 ? 2px : 12px; spacing: 10px;
+                                Text {
+                                    text: a.head; vertical-alignment: center;
+                                    color: a.group == 0 ? C.accent : a.group == 1 ? C.accent2 : C.dim;
+                                    font-size: 13px; font-weight: 700;
+                                }
+                                Rectangle { horizontal-stretch: 1; height: 1px; y: (parent.height - 1px) / 2; background: C.line; }
+                                gsel := TouchArea {
+                                    width: gtx.preferred-width;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.deb-group(a.group); }
+                                    gtx := Text { text: L.t("выбрать / снять все", "select / clear all"); color: gsel.has-hover ? C.text : C.dim; font-size: 12px; vertical-alignment: center; }
+                                }
+                            }
+                            Rectangle {
+                                min-height: 58px; border-radius: 12px; border-width: 1px;
+                                background: dta.has-hover ? C.card-hover : C.card;
+                                border-color: a.on ? (a.group == 0 ? C.accent : C.accent2).with-alpha(0.45) : C.line;
+                                animate border-color, background { duration: 120ms; }
+                                dta := TouchArea { clicked => { root.deb-toggle(i); } }
+                                HorizontalLayout {
+                                    padding: 10px; padding-left: 16px; padding-right: 16px; spacing: 14px;
+                                    Check { y: (parent.height - self.height) / 2; checked: a.on; }
+                                    VerticalLayout {
+                                        alignment: center; spacing: 2px; horizontal-stretch: 1;
+                                        Text { text: a.title; color: C.text; font-size: 14px; font-weight: 600; }
+                                        Text { text: a.desc; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                                    }
+                                    Text { text: a.size; color: a.on ? C.text : C.dim; font-size: 13px; font-weight: 600; vertical-alignment: center; horizontal-alignment: right; min-width: 64px; }
+                                }
+                            }
+                        }
+                        if root.deb-gone.length > 0 : VerticalLayout {
+                            spacing: 8px; padding-top: 12px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Text { text: L.t("Удалено через FerroTune", "Removed with FerroTune"); color: C.dim; font-size: 13px; font-weight: 700; vertical-alignment: center; }
+                                Rectangle { horizontal-stretch: 1; height: 1px; y: (parent.height - 1px) / 2; background: C.line; }
+                            }
+                            for g[gi] in root.deb-gone : Rectangle {
+                                height: 52px; border-radius: 12px; background: C.panel; border-width: 1px; border-color: C.line;
+                                HorizontalLayout {
+                                    padding: 8px; padding-left: 16px; spacing: 12px;
+                                    Text { text: g.title; color: C.dim; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                    Btn { text: L.t("Вернуть", "Restore"); clicked => { root.deb-restore(gi); } }
+                                }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 60px; border-radius: 12px; background: C.panel; border-width: 1px; border-color: C.line;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
+                        VerticalLayout {
+                            alignment: center; spacing: 2px; horizontal-stretch: 1;
+                            if root.deb-summary != "" : Text { text: root.deb-summary; color: C.text; font-size: 13px; font-weight: 700; overflow: elide; }
+                            if root.deb-status != "" : Text { text: root.deb-status; color: C.dim; font-size: 12px; overflow: elide; }
+                        }
+                        Btn { text: L.t("Удалить выбранное", "Remove selected"); primary: true; enabled: !root.deb-busy && root.elevated; clicked => { root.deb-run(); } }
+                    }
+                }
+            }
+
+            // Disk cleanup
+            if root.page == 11 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 14px;
+                Text { text: L.t("Драйверы", "Drivers"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Только под твоё железо и только с официальных сайтов производителей. Каждый установщик проверяется по цифровой подписи производителя, прежде чем запуститься.",
+                              "Only for your hardware and only from the makers' official sites. Every installer's digital signature is checked before it runs.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 10px; alignment: start;
+                        for d in root.drv-rows : Card {
+                            HorizontalLayout {
+                                padding: 18px; spacing: 16px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 5px; alignment: center;
+                                    Text { text: d.title; color: C.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
+                                    Text { text: d.detail; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    Btn { text: d.button; primary: d.kind == 1 || d.kind == 2 || d.kind == 0; enabled: !root.drv-busy && (d.kind == 0 || d.kind == 3 || root.elevated); clicked => { if (d.kind == 0) { root.page = 5; } else { root.drv-run(d.kind); } } }
+                                }
+                            }
+                        }
+                        if root.drv-rows.length == 0 : Text { text: L.t("Подходящих производителей не найдено.", "No matching makers found."); color: C.dim; font-size: 13px; }
+                    }
+                }
+                if root.drv-busy || root.drv-status != "" : Rectangle {
+                    height: 60px; border-radius: 12px; background: C.panel; border-width: 1px; border-color: C.line;
+                    VerticalLayout {
+                        padding: 12px; spacing: 6px;
+                        Text { text: root.drv-status; color: C.dim; font-size: 12px; overflow: elide; }
+                        if root.drv-busy : HeatBar { value: root.drv-progress; busy: true; }
+                    }
+                }
+            }
+
+            if root.page == 9 : VerticalLayout {
+                padding: 32px; padding-bottom: 16px; spacing: 14px;
+                Text { text: L.t("Очистка диска", "Disk cleanup"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Удаляет только кэш и мусор, личные файлы не трогает. Занятые файлы пропускаются, ссылки и связанные папки не открываются.",
+                              "Deletes caches and junk only, never personal files. Files in use are skipped, links and junctions are never followed.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        padding-right: 12px; spacing: 8px; alignment: start;
+                        for c[i] in root.clean-rows : Rectangle {
+                            border-radius: 10px; border-width: 1px;
+                            background: cta.has-hover ? C.card-hover : C.card;
+                            border-color: c.on ? C.accent2.with-alpha(0.38) : C.line;
+                            HorizontalLayout {
+                                padding: 14px; padding-left: 16px; spacing: 12px;
+                                VerticalLayout { alignment: start; padding-top: 2px; Check { checked: c.on; } }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 3px;
+                                    Text { text: c.title; color: C.text; font-size: 14px; font-weight: 600; }
+                                    Text { text: c.desc; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                                }
+                                Text { text: c.size; color: c.mb >= 1024 ? C.accent2 : C.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                            }
+                            cta := TouchArea { clicked => { root.clean-toggle(i); } }
+                        }
+                    }
+                }
+                Rectangle {
+                    height: 60px; border-radius: 12px; background: C.panel; border-width: 1px; border-color: C.line;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 10px;
+                        Btn { text: L.t("Пересчитать", "Rescan"); enabled: !root.clean-busy; clicked => { root.clean-scan(); } }
+                        Text { text: root.clean-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                        Btn { text: L.t("Очистить ", "Clean ") + root.clean-total; primary: true; enabled: !root.clean-busy && root.elevated; clicked => { root.clean-run(); } }
+                    }
+                }
+            }
+
+            // Latency & cores
+            if root.page == 10 : ScrollView {
+              VerticalLayout {
+                padding: 32px; padding-right: 44px; spacing: 16px; alignment: start;
+                Text { text: L.t("Задержки и ядра", "Latency & cores"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Замер показывает, какой драйвер дольше всех занимает процессор (DPC и прерывания, как в LatencyMon). Автоаффинити находит самые быстрые и свободные ядра и отдаёт им прерывания видеокарты, мыши и клавиатуры.",
+                              "The meter shows which driver holds the CPU the longest (DPCs and interrupts, like LatencyMon). AutoAffinity finds the fastest, least busy cores and gives them the GPU's, mouse's and keyboard's interrupts.");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+
+                // ── AutoAffinity
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: L.t("Автоаффинити", "AutoAffinity"); color: C.text; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                            Badge { text: L.t("меньше инпут-лаг", "lower input lag"); fg: C.ok; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Text {
+                            text: L.t("1) каждое ядро проходит один и тот же тест скорости, 3 круга вперемешку; 2) 10 секунд замера, сколько прерываний уже висит на каждом ядре; 3) ядро 0 (CPU 0-1) не берём, там работает сама Windows, а лучшие ядра по рейтингу Windows оставляем игре: её главный поток работает там, и прерывания на том же ядре по нашему тесту стоят 1-3% FPS; 4) только физические ядра: первый поток ядра (CPU 2, 4, 6…), логические потоки SMT не трогаются; 5) видеокарта получает лучшее из остальных ядер, а если второе такое же хорошее, то оба; каждый USB-контроллер с мышью или клавиатурой получает своё следующее ядро. Приоритет высокий, MSI включается. Около 30 секунд, закрой игры. Ничего не меняется до «Применить».",
+                                      "1) every core runs the same speed test, 3 interleaved rounds; 2) 10 seconds measuring the interrupt load each core already has; 3) core 0 (CPU 0-1) is skipped, Windows itself works there, and Windows' best-ranked cores are left to the game: its main thread runs there, and interrupts on the same core cost 1-3% FPS in our test; 4) physical cores only: the core's first thread (CPU 2, 4, 6…), SMT threads are never used; 5) the GPU gets the best of the remaining cores, or the two best when they tie; each USB controller with a mouse or keyboard gets its own next core. High priority, MSI on. About 30 seconds, close games. Nothing changes before Apply.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        if root.aa-busy || root.aa-progress > 0 : HeatBar { value: root.aa-progress; busy: root.aa-busy; }
+                        for c in root.aa-rows : HorizontalLayout {
+                            spacing: 12px; height: 30px;
+                            Text { text: c.title; color: c.skipped ? C.dim : C.text; font-size: 13px; font-weight: 600; width: 64px; vertical-alignment: center; }
+                            Text { text: c.cpus; color: C.dim; font-size: 11px; width: 110px; vertical-alignment: center; }
+                            Rectangle {
+                                width: 160px; height: 8px; y: (parent.height - self.height) / 2; border-radius: 4px; background: C.line;
+                                Rectangle { x: 0; height: parent.height; border-radius: 4px; width: parent.width * c.bar; background: c.role != "" ? C.accent : C.dim; }
+                            }
+                            Text { text: c.score; color: C.text; font-size: 12px; width: 56px; vertical-alignment: center; }
+                            Text { text: L.t("прерывания ", "irq ") + c.load; color: C.dim; font-size: 11px; width: 120px; vertical-alignment: center; }
+                            if c.preferred : Badge { y: (parent.height - self.height) / 2; text: L.t("лучшее по Windows", "Windows' best"); fg: C.accent2; }
+                            if c.skipped : Badge { y: (parent.height - self.height) / 2; text: L.t("системное", "system"); fg: C.dim; }
+                            if c.role != "" : Badge { y: (parent.height - self.height) / 2; text: "→ " + c.role; fg: C.ok; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.aa-ready : VerticalLayout {
+                            spacing: 4px;
+                            Text { text: L.t("Видеокарта: ", "GPU: ") + root.aa-gpu; color: C.text; font-size: 12px; wrap: word-wrap; }
+                            Text { text: L.t("Мышь и клавиатура: ", "Mouse & keyboard: ") + root.aa-mice; color: C.text; font-size: 12px; wrap: word-wrap; }
+                        }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Btn { text: L.t("Подобрать", "Find best cores"); primary: !root.aa-ready; enabled: !root.aa-busy && !root.lat-busy && root.elevated; clicked => { root.aa-run(); } }
+                            Btn { text: L.t("Применить", "Apply"); primary: root.aa-ready; enabled: root.aa-ready && !root.aa-busy && root.elevated; clicked => { root.aa-apply(); } }
+                            Btn { text: L.t("Откатить", "Undo"); enabled: !root.aa-busy && root.elevated; clicked => { root.aa-undo(); } }
+                            if root.aa-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.lat-cancel(); } }
+                            Text { text: root.aa-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                        }
+                    }
+                }
+
+                // ── Precise search (real benchmark)
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: L.t("Точный подбор для видеокарты", "Precise GPU core search"); color: C.text; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                            Badge { text: L.t("по плавности, 1% low", "by smoothness, 1% low"); fg: C.accent2; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        Text {
+                            text: L.t("Прерывания видеокарты по очереди ставятся на каждое физическое ядро (кроме 0), видеодрайвер перезапускается штатно через Windows, и на каждом ядре идёт свой бенчмарк, как в CS: сотни FPS, много вызовов отрисовки, перестрелки и смоки, без V-Sync. Потом проверяется пара из двух лучших ядер: одно или два, решает замер. Побеждает не средний FPS, а плавность: 1% и 0.1% low. Сначала замер с текущей настройкой для сравнения, в конце она возвращается сама. Экран будет мигать при перезапуске драйвера: закрой игры и всё важное. При сбое драйвера настройка откатывается.",
+                                      "The GPU's interrupts go to each physical core in turn (except 0), the graphics driver is restarted through Windows, and each core gets a CS-like benchmark: hundreds of FPS, many draw calls, fights and smokes, no V-Sync. Then the two best cores are tested as a pair: one or two is decided by measurement. The winner is not the average FPS but smoothness: 1% and 0.1% lows. First a run with the current setting for reference; it is restored at the end. The screen blinks on each driver restart: close games and anything important. If the driver fails, the setting is rolled back.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: L.t("На ядро:", "Per core:"); color: C.dim; font-size: 12px; vertical-alignment: center; }
+                            Seg { text: "10 " + L.t("сек", "s"); active: root.pb-secs == 10; clicked => { root.pb-secs = 10; } }
+                            Seg { text: "20 " + L.t("сек", "s"); active: root.pb-secs == 20; clicked => { root.pb-secs = 20; } }
+                            Seg { text: "40 " + L.t("сек", "s"); active: root.pb-secs == 40; clicked => { root.pb-secs = 40; } }
+                            Rectangle { width: 8px; }
+                            Btn { text: L.t("Запустить", "Start"); primary: root.pb-best == ""; enabled: !root.pb-busy && !root.aa-busy && !root.lat-busy && root.elevated; clicked => { root.pb-run(); } }
+                            if root.pb-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.pb-cancel(); } }
+                            if root.pb-best != "" && !root.pb-busy : Btn { text: L.t("Поставить лучшее: CPU ", "Use the best: CPU ") + root.pb-best; primary: true; enabled: root.elevated; clicked => { root.pb-apply(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.pb-busy || root.pb-progress > 0 : HeatBar { value: root.pb-progress; busy: root.pb-busy; }
+                        if root.pb-status != "" : Text { text: root.pb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                        if root.pb-rows.length > 0 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: ""; horizontal-stretch: 1; }
+                            Text { text: "1% low"; color: C.text; font-size: 11px; font-weight: 700; width: 120px; }
+                            Text { text: "0.1% low"; color: C.dim; font-size: 11px; width: 70px; }
+                            Text { text: L.t("разброс", "spread"); color: C.dim; font-size: 11px; width: 80px; }
+                            Text { text: L.t("средний FPS", "avg FPS"); color: C.dim; font-size: 11px; width: 120px; }
+                        }
+                        for b in root.pb-rows : HorizontalLayout {
+                            spacing: 10px; height: 28px;
+                            Text { text: b.label; color: b.best ? C.ok : b.current ? C.dim : C.text; font-size: 13px; font-weight: b.best ? 700 : 400; vertical-alignment: center; horizontal-stretch: 1; }
+                            Text { text: b.low1; color: b.best ? C.ok : C.text; font-size: 13px; font-weight: 700; width: 120px; vertical-alignment: center; }
+                            Text { text: b.low01; color: C.text; font-size: 12px; width: 70px; vertical-alignment: center; }
+                            Text { text: b.stdev; color: C.dim; font-size: 12px; width: 80px; vertical-alignment: center; }
+                            Text { text: b.avg; color: C.dim; font-size: 12px; width: 120px; vertical-alignment: center; }
+                        }
+                    }
+                }
+
+                // ── Latency meter
+                Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 12px;
+                        Text { text: L.t("Замер задержек (DPC / ISR)", "Latency meter (DPC / ISR)"); color: C.text; font-size: 16px; font-weight: 700; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Seg { text: "10 " + L.t("сек", "s"); active: root.lat-secs == 10; clicked => { root.lat-secs = 10; } }
+                            Seg { text: "30 " + L.t("сек", "s"); active: root.lat-secs == 30; clicked => { root.lat-secs = 30; } }
+                            Seg { text: "60 " + L.t("сек", "s"); active: root.lat-secs == 60; clicked => { root.lat-secs = 60; } }
+                            Rectangle { width: 8px; }
+                            Btn { text: L.t("Замерить", "Measure"); primary: true; enabled: !root.lat-busy && !root.aa-busy && root.elevated; clicked => { root.lat-run(); } }
+                            if root.lat-busy : Btn { text: L.t("Стоп", "Stop"); clicked => { root.lat-cancel(); } }
+                            Text { text: root.lat-status; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; wrap: word-wrap; }
+                        }
+                        if root.lat-verdict >= 0 : HorizontalLayout {
+                            spacing: 28px;
+                            VerticalLayout {
+                                Text { text: root.lat-max-dpc; color: C.text; font-size: 24px; font-weight: 800; }
+                                Text { text: L.t("самый долгий DPC", "longest DPC"); color: C.dim; font-size: 11px; }
+                            }
+                            VerticalLayout {
+                                Text { text: root.lat-max-isr; color: C.text; font-size: 24px; font-weight: 800; }
+                                Text { text: L.t("самое долгое прерывание", "longest ISR"); color: C.dim; font-size: 11px; }
+                            }
+                            Text {
+                                text: root.lat-verdict-text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; font-size: 13px;
+                                color: root.lat-verdict == 0 ? C.ok : root.lat-verdict == 1 ? C.warn : C.bad;
+                            }
+                        }
+                        if root.lat-verify != "" : Rectangle {
+                            border-radius: 8px; background: C.bg;
+                            VerticalLayout {
+                                padding: 12px; spacing: 4px;
+                                Text { text: L.t("Проверка аффинити: где реально работали прерывания и DPC", "Affinity check: where interrupts and DPCs really ran"); color: C.text; font-size: 12px; font-weight: 700; }
+                                Text { text: root.lat-verify; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                            }
+                        }
+                        if root.lat-verdict >= 0 : HorizontalLayout {
+                            spacing: 4px; height: 48px;
+                            for v[i] in root.lat-cpu-loads : VerticalLayout {
+                                spacing: 2px; alignment: end;
+                                Rectangle {
+                                    height: max(2px, v * 34px); border-radius: 2px;
+                                    background: v >= 0.999 ? C.accent : C.accent.with-alpha(0.45);
+                                }
+                                Text { text: i; color: C.dim; font-size: 9px; horizontal-alignment: center; }
+                            }
+                        }
+                        if root.lat-verdict >= 0 : Text { text: root.lat-cpu-note; color: C.dim; font-size: 10px; wrap: word-wrap; }
+                        if root.lat-rows.length > 0 : HorizontalLayout {
+                            spacing: 10px;
+                            Text { text: L.t("Драйвер", "Driver"); color: C.dim; font-size: 11px; horizontal-stretch: 1; }
+                            Text { text: "DPC max"; color: C.dim; font-size: 11px; width: 80px; }
+                            Text { text: "ISR max"; color: C.dim; font-size: 11px; width: 80px; }
+                            Text { text: L.t("вызовов", "calls"); color: C.dim; font-size: 11px; width: 70px; }
+                            Text { text: L.t("всего", "total"); color: C.dim; font-size: 11px; width: 70px; }
+                        }
+                        for d in root.lat-rows : HorizontalLayout {
+                            spacing: 10px; height: 26px;
+                            Rectangle { width: 8px; height: 8px; y: (parent.height - self.height) / 2; border-radius: 4px; background: d.level == 0 ? C.ok : d.level == 1 ? C.warn : C.bad; }
+                            Text { text: d.friendly != "" ? d.friendly + "  (" + d.module + ")" : d.module; color: C.text; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            Text { text: d.dpc; color: C.text; font-size: 12px; width: 80px; vertical-alignment: center; }
+                            Text { text: d.isr; color: C.text; font-size: 12px; width: 80px; vertical-alignment: center; }
+                            Text { text: d.count; color: C.dim; font-size: 12px; width: 70px; vertical-alignment: center; }
+                            Text { text: d.total; color: C.dim; font-size: 12px; width: 70px; vertical-alignment: center; }
+                        }
+                    }
+                }
+              }
+            }
+
+            // About
+            if root.page == 6 : VerticalLayout {
+                padding: 32px; spacing: 14px;
+                Text { text: "FerroTune " + root.version; color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                Text {
+                    text: L.t("Оптимизатор ПК с открытым кодом, целиком на Rust. Лицензия MIT.",
+                              "Open source PC optimizer, written entirely in Rust. MIT license.");
+                    color: C.dim; font-size: 14px; wrap: word-wrap;
+                }
+                Text {
+                    text: L.t("Многие твики основаны на Chris Titus Tech WinUtil (MIT). Спасибо!",
+                              "Many tweaks are based on Chris Titus Tech's WinUtil (MIT). Thank you!");
+                    color: C.dim; font-size: 13px; wrap: word-wrap;
+                }
+                AboutSlint { max-height: 180px; }
+                Rectangle { vertical-stretch: 1; }
+            }
+        }
+    }
+
+    // Startup reveal: the ring and bars fill once the window is on screen.
+    property <bool> revealed;
+    property <bool> filling;
+    property <duration> fill-start;
+    // 0 → 1 over 1.6 s with an ease-in-out; animation-tick() is only read while filling.
+    property <float> fill-t: root.filling ? clamp((animation-tick() - root.fill-start) / 1600ms, 0, 1) : (root.revealed ? 1 : 0);
+    property <float> fill: root.fill-t * root.fill-t * (3 - 2 * root.fill-t);
+    Timer {
+        interval: 600ms; running: !root.revealed;
+        triggered => { root.fill-start = animation-tick(); root.revealed = true; root.filling = true; fill-timer.running = true; }
+    }
+    fill-timer := Timer { interval: 1700ms; running: false; triggered => { root.filling = false; self.running = false; } }
+
+    // Motion clock for answers to clicks. Slint's own `animate` is switched off when Windows
+    // "Animation effects" is off (which gamers often do), so the main motion uses animation-tick(),
+    // read only while something moves: an idle window does not redraw.
+    pure function nav-target(p: int) -> length {
+        return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 9 ? 186px :
+               p == 2 ? 258px : p == 3 ? 296px : p == 4 ? 334px : p == 10 ? 372px :
+               p == 5 ? 444px : p == 11 ? 482px : -100px;
+    }
+    property <length> nav-from: -1px;
+    property <length> nav-to;
+    init => { root.nav-to = nav-target(root.page); }
+    property <bool> moving;
+    property <duration> mv-start;
+    property <float> mv-t: root.moving ? clamp((animation-tick() - root.mv-start) / 340ms, 0, 1) : 1;
+    property <float> mv-e: 1 - (1 - root.mv-t) * (1 - root.mv-t) * (1 - root.mv-t);
+    changed page => {
+        root.nav-from = root.nav-to;
+        root.nav-to = nav-target(root.page);
+        root.mv-start = animation-tick();
+        root.moving = true;
+        mv-timer.running = true;
+    }
+    mv-timer := Timer { interval: 360ms; running: false; triggered => { root.moving = false; self.running = false; } }
+    // The new page rises out of the background.
+    Rectangle {
+        x: 236px; y: 0; width: parent.width - 236px; height: parent.height;
+        background: C.bg;
+        opacity: root.moving ? 1 - root.mv-e : 0;
+    }
+}

@@ -1,0 +1,58 @@
+# Recommended AMD Radeon (AMD Software: Adrenalin Edition) driver per GPU family.
+#
+# Table from the FerroTune author, 2026-12-11. Every version is checked against AMD's own release notes
+# (supported series) and its file on drivers.amd.com. FerroTune downloads the official package from AMD's
+# servers at click time and never redistributes drivers.
+#
+# families: rdna4 (RX 9000) | rdna3 (RX 7000) | rdna2 (RX 6000) | rdna1 (RX 5000)
+# recommend.versions: the picks, the first is preselected. alt: second choice, or "newest" (AMD's own
+# auto-detect installer, which always installs the current release).
+
+[[driver]]
+version = "26.11.2"
+month_ru = "ноябрь 2026"
+month_en = "November 2026"
+url = "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.11.2-win11-c.exe"
+families = ["rdna4", "rdna3", "rdna2", "rdna1"]
+
+[[driver]]
+version = "26.9.2"
+month_ru = "сентябрь 2026"
+month_en = "September 2026"
+url = "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-26.9.2-win11-c.exe"
+families = ["rdna4", "rdna3", "rdna2", "rdna1"]
+
+[[driver]]
+version = "25.3.1"
+month_ru = "март 2025"
+month_en = "March 2025"
+url = "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-25.3.1-win10-win11-march-rdna.exe"
+families = ["rdna3", "rdna2", "rdna1"]
+
+[[driver]]
+version = "24.12.1"
+month_ru = "декабрь 2024"
+month_en = "December 2024"
+url = "https://drivers.amd.com/drivers/whql-amd-software-adrenalin-edition-24.12.1-win10-win11-dec-rdna.exe"
+families = ["rdna3", "rdna2", "rdna1"]
+
+[[recommend]]
+families = ["rdna4"]
+versions = ["26.9.2", "26.11.2"]
+alt = "newest"
+note_ru = "26.9.2 и 26.11.2 игроки считают самыми стабильными и плавными для RX 9000. Если новая игра попросит драйвер новее, бери запасной: новейший с сайта AMD."
+note_en = "Players rate 26.9.2 and 26.11.2 as the most stable and smoothest drivers for RX 9000. If a new game asks for a newer driver, take the alternative: the newest from AMD's site."
+
+[[recommend]]
+families = ["rdna3"]
+versions = ["25.3.1"]
+alt = "26.9.2"
+note_ru = "25.3.1 (март 2025) игроки считают лучшей по FPS и плавности на RX 7000. Она старая и без исправлений за 2025–2026. Если новая игра попросит драйвер новее, бери запасной 26.9.2."
+note_en = "Players rate 25.3.1 (March 2025) as the best for FPS and smoothness on RX 7000. It is old and lacks the 2025-2026 fixes; if a new game asks for a newer driver, take the alternative 26.9.2."
+
+[[recommend]]
+families = ["rdna2"]
+versions = ["24.12.1"]
+alt = "25.3.1"
+note_ru = "24.12.1 (декабрь 2024) остаётся лучшей для RX 6000. Ветки 25.x и 26.x сделаны в основном под RX 7000 и 9000: на RX 6000 прироста FPS не дают, а иногда добавляют микрофризы или усиливают писк дросселей. Запасной 25.3.1, если нужен AFMF 2.1 (генерация кадров драйвером)."
+note_en = "24.12.1 (December 2024) is still the best for RX 6000. The 25.x and 26.x branches are made mostly for RX 7000 and 9000: on RX 6000 they add no FPS and sometimes bring microstutter or louder coil whine. The alternative 25.3.1 is for AFMF 2.1 (driver frame generation)."

@@ -1,0 +1,730 @@
+//! Everything that starts by itself, in the spirit of Microsoft's Autoruns, inside FerroTune:
+//! sign-in programs, scheduled tasks, services, drivers, Explorer extensions and the places
+//! viruses like to hide in. Written from scratch (Autoruns is closed source).
+//!
+//! Switching off never deletes anything and is always reversible:
+//! - sign-in programs: Explorer\StartupApproved, the same bytes Task Manager writes;
+//! - scheduled tasks: `schtasks /change /disable`;
+//! - services: startup type "Disabled", the previous type is remembered;
+//! - Explorer extensions: Windows' own "Shell Extensions\Blocked" list.
+//! Windows' own entries and drivers are shown but cannot be switched off here: a wrong click
+//! there can leave Windows unable to start.
+
+use std::path::{Path, PathBuf};
+
+use crate::autostart::{self, expand_env};
+use crate::reg::{Hive, Key, Value};
+use crate::svc::{self, Start};
+use crate::sys::l;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cat {
+    Logon = 0,
+    Tasks = 1,
+    Services = 2,
+    Drivers = 3,
+    Explorer = 4,
+    Checks = 5,
+}
+
+#[derive(Clone, Debug)]
+pub enum Kind {
+    Approved(autostart::Entry),
+    Task(String),
+    Service(String),
+    ShellExt(String),
+    /// Autoruns' way: the value / key lives in `parent` when on and in `parent\AutorunsDisabled` when off.
+    Moved { hive: Hive, parent: String, name: String, key: bool },
+    ReadOnly,
+}
+
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub cat: Cat,
+    pub name: String,
+    /// Command line, image path or what was found.
+    pub detail: String,
+    pub location: String,
+    pub image: Option<PathBuf>,
+    pub enabled: bool,
+    /// Part of Windows itself: hidden unless "show Windows entries" is on, never switchable.
+    pub windows: bool,
+    /// What it is: the task's or service's own description, else the file's description.
+    pub desc: String,
+    /// Shown publisher: the company in the file's version info, else the signer; "" = not checked yet.
+    pub publisher: String,
+    pub signed: bool,
+    /// Something to look at: file missing, unsigned, a changed system value.
+    pub flag: String,
+    pub kind: Kind,
+}
+
+impl Item {
+    fn new(cat: Cat, name: String, detail: String, location: &str, image: Option<PathBuf>, enabled: bool, kind: Kind) -> Item {
+        Item {
+            cat,
+            name,
+            detail,
+            location: location.to_string(),
+            image,
+            enabled,
+            windows: false,
+            desc: String::new(),
+            publisher: String::new(),
+            signed: false,
+            flag: String::new(),
+            kind,
+        }
+    }
+
+    pub fn can_toggle(&self) -> bool {
+        !self.windows && !matches!(self.kind, Kind::ReadOnly)
+    }
+}
+
+fn win_dir() -> PathBuf {
+    PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
+}
+
+/// Program or driver file from a command line / ImagePath:
+/// `"C:\x\a.exe" -arg`, `C:\x\a.exe -arg`, `\SystemRoot\System32\drivers\x.sys`, `\??\C:\x.sys`, `system32\x.sys`.
+pub fn image_of(raw: &str) -> Option<PathBuf> {
+    let s = expand_env(raw.trim());
+    let s = s.strip_prefix(r"\??\").unwrap_or(&s).to_string();
+    let path = if let Some(r) = s.strip_prefix('"') {
+        r.split('"').next()?.to_string()
+    } else {
+        let low = s.to_lowercase();
+        let end = [".exe", ".sys", ".dll", ".com", ".scr"].iter().filter_map(|e| low.find(e).map(|i| i + e.len())).min().unwrap_or(s.len());
+        s[..end].trim().to_string()
+    };
+    if path.is_empty() {
+        return None;
+    }
+    let low = path.to_lowercase();
+    let p = if let Some(r) = low.strip_prefix(r"\systemroot\") {
+        win_dir().join(&path[path.len() - r.len()..])
+    } else if low.starts_with(r"system32\") || low.starts_with(r"syswow64\") {
+        win_dir().join(&path)
+    } else {
+        PathBuf::from(&path)
+    };
+    if p.is_absolute() {
+        Some(p)
+    } else {
+        Some(win_dir().join("System32").join(p))
+    }
+}
+
+/// "@%SystemRoot%\system32\x.dll,-100" → the real text.
+/// (CompanyName, FileDescription) from a file's version resource.
+pub fn version_info(p: &Path) -> (String, String) {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
+    let w = crate::sys::wide(&p.to_string_lossy());
+    unsafe {
+        let size = GetFileVersionInfoSizeW(w.as_ptr(), std::ptr::null_mut());
+        if size == 0 {
+            return Default::default();
+        }
+        let mut buf = vec![0u8; size as usize];
+        if GetFileVersionInfoW(w.as_ptr(), 0, size, buf.as_mut_ptr() as *mut _) == 0 {
+            return Default::default();
+        }
+        let mut langs: Vec<(u16, u16)> = Vec::new();
+        let (mut ptr, mut len) = (std::ptr::null_mut(), 0u32);
+        if VerQueryValueW(buf.as_ptr() as *const _, crate::sys::wide(r"\VarFileInfo\Translation").as_ptr(), &mut ptr, &mut len) != 0 && len >= 4 {
+            let pairs = std::slice::from_raw_parts(ptr as *const u16, len as usize / 2);
+            langs.extend(pairs.chunks_exact(2).map(|c| (c[0], c[1])));
+        }
+        langs.extend([(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)]);
+        let get = |name: &str| -> String {
+            for (lang, cp) in &langs {
+                let q = crate::sys::wide(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\{name}"));
+                let (mut p, mut n) = (std::ptr::null_mut(), 0u32);
+                if VerQueryValueW(buf.as_ptr() as *const _, q.as_ptr(), &mut p, &mut n) != 0 && n > 1 {
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(p as *const u16, n as usize)).trim_end_matches('\0').trim().to_string();
+                    if !s.is_empty() {
+                        return s;
+                    }
+                }
+            }
+            String::new()
+        };
+        (get("CompanyName"), get("FileDescription"))
+    }
+}
+
+/// Signed by Windows itself (not a WHQL driver vendor, not another Microsoft product).
+fn is_os_signer(who: &str) -> bool {
+    who == "Microsoft Windows" || who == "Microsoft Windows Publisher"
+}
+
+fn indirect(s: &str) -> String {
+    // Task XML wraps resource strings as $(@file,-id).
+    let s = s.strip_prefix("$(").and_then(|r| r.strip_suffix(')')).unwrap_or(s);
+    if !s.starts_with('@') {
+        return s.to_string();
+    }
+    let src = crate::sys::wide(s);
+    let mut buf = [0u16; 512];
+    let hr = unsafe { windows_sys::Win32::UI::Shell::SHLoadIndirectString(src.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, std::ptr::null()) };
+    if hr >= 0 {
+        crate::sys::from_wide(&buf)
+    } else {
+        String::new()
+    }
+}
+
+fn read_str(k: &Key, name: &str) -> Option<String> {
+    match k.get(name) {
+        Ok(Some(Value::Sz(s))) | Ok(Some(Value::ExpandSz(s))) => Some(s),
+        _ => None,
+    }
+}
+
+fn read_dword(k: &Key, name: &str) -> Option<u32> {
+    match k.get(name) {
+        Ok(Some(Value::Dword(v))) => Some(v),
+        _ => None,
+    }
+}
+
+// ───────────────────────────── sign-in ─────────────────────────────
+
+const AR_OFF: &str = "AutorunsDisabled";
+
+fn logon() -> Vec<Item> {
+    let mut out: Vec<Item> = autostart::list()
+        .into_iter()
+        .map(|e| {
+            let image = e.target.clone();
+            Item::new(Cat::Logon, e.name.clone(), e.command.clone(), &e.location.clone(), image, e.enabled, Kind::Approved(e))
+        })
+        .collect();
+    // Run entries switched off in Sysinternals Autoruns (moved to Run\AutorunsDisabled).
+    for (hive, path, loc) in [
+        (Hive::Hkcu, r"Software\Microsoft\Windows\CurrentVersion\Run", l("Реестр · пользователь · выключено в Autoruns", "Registry · user · off in Autoruns")),
+        (Hive::Hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", l("Реестр · все пользователи · выключено в Autoruns", "Registry · all users · off in Autoruns")),
+        (Hive::Hklm, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run", l("Реестр · 32-бит · выключено в Autoruns", "Registry · 32-bit · off in Autoruns")),
+    ] {
+        let Ok(Some(k)) = Key::open(hive, &format!(r"{path}\{AR_OFF}"), false) else { continue };
+        for name in k.value_names() {
+            let cmd = read_str(&k, &name).unwrap_or_default();
+            let image = image_of(&expand_env(&cmd));
+            out.push(Item::new(Cat::Logon, name.clone(), cmd, loc, image, false, Kind::Moved { hive, parent: path.into(), name, key: false }));
+        }
+    }
+    // Active Setup: runs once for every new user at sign-in. View only.
+    for base in [r"SOFTWARE\Microsoft\Active Setup\Installed Components", r"SOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components"] {
+        let Ok(Some(root)) = Key::open(Hive::Hklm, base, false) else { continue };
+        for id in root.subkeys() {
+            let Ok(Some(k)) = Key::open(Hive::Hklm, &format!(r"{base}\{id}"), false) else { continue };
+            let Some(stub) = read_str(&k, "StubPath").filter(|s| !s.trim().is_empty()) else { continue };
+            if read_dword(&k, "IsInstalled") == Some(0) {
+                continue;
+            }
+            // Legacy entries hold just switches ("/UserInstall", "U"): they start no file of their own.
+            if !stub.contains('\\') {
+                continue;
+            }
+            let name = read_str(&k, "").map(|d| indirect(&d)).filter(|d| !d.is_empty()).unwrap_or(id.clone());
+            let image = image_of(&expand_env(&stub));
+            out.push(Item::new(
+                Cat::Logon,
+                name,
+                stub,
+                l("Active Setup · один раз для каждого нового пользователя", "Active Setup · once for every new user"),
+                image,
+                true,
+                Kind::ReadOnly,
+            ));
+        }
+    }
+    out
+}
+
+fn set_moved(hive: Hive, parent: &str, name: &str, key: bool, on: bool) -> Result<(), String> {
+    let off = format!(r"{parent}\{AR_OFF}");
+    let (from, to) = if on { (off.as_str(), parent) } else { (parent, off.as_str()) };
+    if key {
+        crate::reg::move_key(hive, &format!(r"{from}\{name}"), &format!(r"{to}\{name}"))
+    } else {
+        let src = Key::open(hive, from, true)?.ok_or_else(|| format!("{from}: not found"))?;
+        let v = src.get(name)?.ok_or_else(|| format!("{name}: not found"))?;
+        Key::create(hive, to)?.set(name, &v)?;
+        src.delete_value(name)
+    }
+}
+
+// ───────────────────────────── Internet Explorer add-ons ─────────────────────────────
+
+/// Browser Helper Objects: DLLs Internet Explorer (and IE mode) loads, e.g. Microsoft's IEToEdge.
+fn bhos() -> Vec<Item> {
+    let mut out = Vec::new();
+    for (base, wow) in [
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects", false),
+        (r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects", true),
+    ] {
+        for (parent, enabled) in [(base.to_string(), true), (format!(r"{base}\{AR_OFF}"), false)] {
+            let Ok(Some(root)) = Key::open(Hive::Hklm, &parent, false) else { continue };
+            for id in root.subkeys().into_iter().filter(|s| s != AR_OFF) {
+                let title = Key::open(Hive::Hklm, &format!(r"{parent}\{id}"), false)
+                    .ok()
+                    .flatten()
+                    .and_then(|k| read_str(&k, ""))
+                    .or_else(|| Key::open(Hive::Hklm, &format!(r"SOFTWARE\Classes\CLSID\{id}"), false).ok().flatten().and_then(|k| read_str(&k, "")))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(id.clone());
+                let dll = if wow { clsid_dll_wow(&id).or_else(|| clsid_dll(&id)) } else { clsid_dll(&id) };
+                let loc = if wow { l("Надстройка Internet Explorer · 32-бит", "Internet Explorer add-on · 32-bit") } else { l("Надстройка Internet Explorer", "Internet Explorer add-on") };
+                let detail = dll.as_ref().map(|d| d.display().to_string()).unwrap_or(id.clone());
+                out.push(Item::new(Cat::Explorer, title, detail, loc, dll, enabled, Kind::Moved { hive: Hive::Hklm, parent: base.into(), name: id, key: true }));
+            }
+        }
+    }
+    out
+}
+
+fn clsid_dll_wow(clsid: &str) -> Option<PathBuf> {
+    let k = Key::open(Hive::Hklm, &format!(r"SOFTWARE\WOW6432Node\Classes\CLSID\{clsid}\InprocServer32"), false).ok().flatten()?;
+    read_str(&k, "").and_then(|d| image_of(&format!("\"{}\"", expand_env(d.trim_matches('"')))))
+}
+
+// ───────────────────────────── scheduled tasks ─────────────────────────────
+
+fn tag<'a>(xml: &'a str, t: &str) -> Option<&'a str> {
+    let open = format!("<{t}>");
+    let i = xml.find(&open)? + open.len();
+    let j = xml[i..].find(&format!("</{t}>"))?;
+    Some(&xml[i..i + j])
+}
+
+fn unescape(s: &str) -> String {
+    s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+fn read_xml(p: &Path) -> Option<String> {
+    let b = std::fs::read(p).ok()?;
+    if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
+        let w: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        Some(String::from_utf16_lossy(&w))
+    } else {
+        Some(String::from_utf8_lossy(&b).trim_start_matches('\u{feff}').to_string())
+    }
+}
+
+fn trigger_text(xml: &str) -> String {
+    let mut t = Vec::new();
+    for (k, ru, en) in [
+        ("<LogonTrigger", "при входе", "at sign-in"),
+        ("<BootTrigger", "при запуске Windows", "at boot"),
+        ("<CalendarTrigger", "по расписанию", "on a schedule"),
+        ("<TimeTrigger", "в заданное время", "at a set time"),
+        ("<IdleTrigger", "при простое", "when idle"),
+        ("<EventTrigger", "по событию", "on an event"),
+        ("<SessionStateChangeTrigger", "при входе/разблокировке", "on unlock/connect"),
+        ("<RegistrationTrigger", "при создании", "when created"),
+    ] {
+        if xml.contains(k) {
+            t.push(l(ru, en));
+        }
+    }
+    if t.is_empty() {
+        l("вручную", "manually").to_string()
+    } else {
+        t.join(", ")
+    }
+}
+
+fn tasks() -> Vec<Item> {
+    let root = win_dir().join(r"System32\Tasks");
+    let mut out = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let Some(xml) = read_xml(&p) else { continue };
+            let rel = p.strip_prefix(&root).map(|r| format!(r"\{}", r.display())).unwrap_or_default();
+            let enabled = tag(xml.split("<Settings>").nth(1).unwrap_or(""), "Enabled").is_none_or(|v| v.trim() != "false");
+            let (detail, image) = match tag(&xml, "Exec") {
+                Some(exec) => {
+                    let cmd = unescape(tag(exec, "Command").unwrap_or("").trim());
+                    let args = unescape(tag(exec, "Arguments").unwrap_or("").trim());
+                    let quoted = if cmd.starts_with('"') { cmd.clone() } else { format!("\"{cmd}\"") };
+                    (format!("{cmd} {args}").trim().to_string(), image_of(&quoted))
+                }
+                None if xml.contains("<ComHandler>") => {
+                    let id = tag(&xml, "ClassId").unwrap_or("").trim().to_string();
+                    let dll = clsid_dll(&id);
+                    match (&dll, packaged_com(&id)) {
+                        (Some(d), _) => (d.display().to_string(), dll.clone()),
+                        (None, Some(pkg)) => (pkg, None),
+                        (None, None) => (id, None),
+                    }
+                }
+                None => (String::new(), None),
+            };
+            let short = rel.rsplit('\\').next().unwrap_or(&rel).to_string();
+            let folder = rel[..rel.len() - short.len()].trim_end_matches('\\');
+            let loc = if folder.is_empty() { trigger_text(&xml) } else { format!("{} · {folder}", trigger_text(&xml)) };
+            let lower = rel.to_lowercase();
+            // Handlers without a file of their own: Windows' when they live in a system package or Windows' task folders.
+            let windows = image.is_none()
+                && (lower.starts_with(r"\microsoft\windows\") || lower.starts_with(r"\softlanding\") || detail.starts_with("MicrosoftWindows.") || detail.starts_with("Microsoft.Windows."));
+            let mut it = Item::new(Cat::Tasks, short, detail, &loc, image, enabled, Kind::Task(rel.clone()));
+            it.windows = windows;
+            it.desc = tag(&xml, "Description").map(|d| indirect(&unescape(d.trim()))).unwrap_or_default();
+            out.push(it);
+        }
+    }
+    out.sort_by_key(|i| i.name.to_lowercase());
+    out
+}
+
+fn set_task(path: &str, on: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(crate::nvidia::system_tool("schtasks.exe"))
+        .args(["/change", "/tn", path, if on { "/enable" } else { "/disable" }])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(format!("schtasks: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    }
+}
+
+// ───────────────────────────── services and drivers ─────────────────────────────
+
+const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
+const SVC_NOTE: &str = r"SOFTWARE\FerroTune\StartupServices";
+
+fn services_and_drivers() -> Vec<Item> {
+    let mut out = Vec::new();
+    let Ok(Some(root)) = Key::open(Hive::Hklm, SERVICES, false) else { return out };
+    for name in root.subkeys() {
+        let Ok(Some(k)) = Key::open(Hive::Hklm, &format!(r"{SERVICES}\{name}"), false) else { continue };
+        let (Some(ty), Some(start)) = (read_dword(&k, "Type"), read_dword(&k, "Start")) else { continue };
+        let display = read_str(&k, "DisplayName").map(|d| indirect(&d)).filter(|d| !d.is_empty()).unwrap_or_else(|| name.clone());
+        let image_path = read_str(&k, "ImagePath").unwrap_or_default();
+        if ty & 0x30 != 0 && ty & 0x40 == 0 {
+            // Win32 services (not per-user templates): automatic ones, plus ones someone switched off.
+            let delayed = read_dword(&k, "DelayedAutostart") == Some(1);
+            if start < 2 {
+                continue;
+            }
+            let dll = Key::open(Hive::Hklm, &format!(r"{SERVICES}\{name}\Parameters"), false)
+                .ok()
+                .flatten()
+                .and_then(|p| read_str(&p, "ServiceDll"))
+                .or_else(|| read_str(&k, "ServiceDll"));
+            let image = dll.as_deref().map(|d| image_of(&format!("\"{}\"", expand_env(d)))).unwrap_or_else(|| image_of(&image_path));
+            let loc = if start == 4 {
+                l("служба · выключена", "service · disabled")
+            } else if start == 3 {
+                l("служба · вручную (запускается по требованию)", "service · manual (starts on demand)")
+            } else if delayed {
+                l("служба · автоматически (отложенный запуск)", "service · automatic (delayed)")
+            } else {
+                l("служба · автоматически", "service · automatic")
+            };
+            let mut it = Item::new(Cat::Services, display, image_path.clone(), &format!("{loc} · {name}"), image, start != 4, Kind::Service(name.clone()));
+            it.desc = read_str(&k, "Description").map(|d| indirect(&d)).unwrap_or_default();
+            // Disabled Windows services are someone's tweak, not interesting here unless shown with Windows entries.
+            it.windows = image_path.to_lowercase().contains(r"\system32\svchost.exe") && dll.is_some();
+            out.push(it);
+        } else if ty & 0x3 != 0 {
+            let raw = if image_path.is_empty() { format!(r"System32\drivers\{name}.sys") } else { image_path.clone() };
+            let when = match start {
+                0 => l("драйвер · при загрузке", "driver · boot"),
+                1 => l("драйвер · системный", "driver · system"),
+                2 => l("драйвер · автоматически", "driver · automatic"),
+                3 => l("драйвер · по требованию", "driver · on demand"),
+                _ => l("драйвер · выключен", "driver · disabled"),
+            };
+            let mut it = Item::new(Cat::Drivers, display, raw.clone(), &format!("{when} · {name}"), image_of(&raw), start != 4, Kind::ReadOnly);
+            it.desc = read_str(&k, "Description").map(|d| indirect(&d)).unwrap_or_default();
+            out.push(it);
+        }
+    }
+    out.sort_by_key(|i| i.name.to_lowercase());
+    out
+}
+
+fn set_service(name: &str, on: bool) -> Result<(), String> {
+    if on {
+        let prev = crate::reg::read_string(Hive::Hklm, SVC_NOTE, name);
+        let start = match prev.as_deref() {
+            Some("AutomaticDelayed") => Start::AutomaticDelayed,
+            Some("Manual") => Start::Manual,
+            _ => Start::Automatic,
+        };
+        svc::set(name, start)?;
+        crate::reg::write(Hive::Hklm, SVC_NOTE, name, None)
+    } else {
+        let cur = svc::get(name)?.ok_or_else(|| format!("{name}: not installed"))?;
+        let word = match cur {
+            Start::AutomaticDelayed => "AutomaticDelayed",
+            Start::Manual => "Manual",
+            _ => "Automatic",
+        };
+        crate::reg::write(Hive::Hklm, SVC_NOTE, name, Some(&Value::Sz(word.into())))?;
+        svc::set(name, Start::Disabled)
+    }
+}
+
+// ───────────────────────────── Explorer extensions ─────────────────────────────
+
+const BLOCKED: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
+
+fn clsid_dll(clsid: &str) -> Option<PathBuf> {
+    for server in ["InprocServer32", "LocalServer32"] {
+        let Ok(Some(k)) = Key::open(Hive::Hklm, &format!(r"SOFTWARE\Classes\CLSID\{clsid}\{server}"), false) else { continue };
+        if let Some(p) = read_str(&k, "").and_then(|d| image_of(&format!("\"{}\"", expand_env(d.trim_matches('"'))))) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// The package that serves a packaged COM class (Windows 11 shell parts live in such packages).
+fn packaged_com(clsid: &str) -> Option<String> {
+    let k = Key::open(Hive::Hklm, &format!(r"SOFTWARE\Classes\PackagedCom\ClassIndex\{clsid}"), false).ok().flatten()?;
+    k.subkeys().into_iter().next().map(|full| full.split('_').next().unwrap_or(&full).to_string())
+}
+
+fn explorer() -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::new();
+    let blocked: Vec<String> = Key::open(Hive::Hklm, BLOCKED, false).ok().flatten().map(|k| k.value_names()).unwrap_or_default();
+    let spots = [
+        (r"SOFTWARE\Classes\*\shellex\ContextMenuHandlers", l("меню по правой кнопке · файлы", "right-click menu · files")),
+        (r"SOFTWARE\Classes\AllFilesystemObjects\shellex\ContextMenuHandlers", l("меню по правой кнопке · всё", "right-click menu · everything")),
+        (r"SOFTWARE\Classes\Directory\shellex\ContextMenuHandlers", l("меню по правой кнопке · папки", "right-click menu · folders")),
+        (r"SOFTWARE\Classes\Directory\Background\shellex\ContextMenuHandlers", l("меню по правой кнопке · фон папки", "right-click menu · folder background")),
+        (r"SOFTWARE\Classes\Folder\shellex\ContextMenuHandlers", l("меню по правой кнопке · папки", "right-click menu · folders")),
+        (r"SOFTWARE\Classes\Drive\shellex\ContextMenuHandlers", l("меню по правой кнопке · диски", "right-click menu · drives")),
+        (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers", l("значки поверх файлов", "icon overlays")),
+    ];
+    for (path, loc) in spots {
+        let Ok(Some(k)) = Key::open(Hive::Hklm, path, false) else { continue };
+        for sub in k.subkeys() {
+            let clsid = if sub.starts_with('{') {
+                sub.clone()
+            } else {
+                match Key::open(Hive::Hklm, &format!(r"{path}\{sub}"), false).ok().flatten().and_then(|s| read_str(&s, "")) {
+                    Some(c) if c.starts_with('{') => c,
+                    _ => continue,
+                }
+            };
+            if out.iter().any(|i| matches!(&i.kind, Kind::ShellExt(c) if c.eq_ignore_ascii_case(&clsid))) {
+                continue;
+            }
+            let Some(dll) = clsid_dll(&clsid) else { continue };
+            let enabled = !blocked.iter().any(|b| b.eq_ignore_ascii_case(&clsid));
+            let name = sub.trim().trim_start_matches(' ').to_string();
+            out.push(Item::new(Cat::Explorer, name, dll.display().to_string(), loc, Some(dll), enabled, Kind::ShellExt(clsid)));
+        }
+    }
+    out.sort_by_key(|i| i.name.to_lowercase());
+    out
+}
+
+fn set_shell_ext(clsid: &str, on: bool) -> Result<(), String> {
+    crate::reg::write(Hive::Hklm, BLOCKED, clsid, if on { None } else { Some(Value::Sz(String::new())) }.as_ref())
+}
+
+// ───────────────────────────── places viruses use ─────────────────────────────
+
+fn checks() -> Vec<Item> {
+    let mut out = Vec::new();
+    let ok = |name: &str, detail: String, flag: Option<&str>| {
+        let mut it = Item::new(Cat::Checks, name.to_string(), detail, "", None, true, Kind::ReadOnly);
+        it.flag = flag.unwrap_or("").to_string();
+        it
+    };
+    const WL: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon";
+    let shell = crate::reg::read_string(Hive::Hklm, WL, "Shell").unwrap_or_default();
+    let bad_shell = !shell.trim().eq_ignore_ascii_case("explorer.exe");
+    out.push(ok(
+        l("Оболочка Windows (Winlogon Shell)", "Windows shell (Winlogon Shell)"),
+        shell.clone(),
+        bad_shell.then_some(l("ожидалось explorer.exe: проверь, что запускается вместо Проводника", "expected explorer.exe: check what starts instead of Explorer")),
+    ));
+    let user_shell = crate::reg::read_string(Hive::Hkcu, WL, "Shell");
+    if let Some(s) = user_shell.filter(|s| !s.trim().is_empty()) {
+        out.push(ok(l("Оболочка для пользователя", "Per-user shell"), s, Some(l("здесь обычно пусто", "this is normally empty"))));
+    }
+    let userinit = crate::reg::read_string(Hive::Hklm, WL, "Userinit").unwrap_or_default();
+    let parts: Vec<&str> = userinit.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let bad_ui = parts.len() != 1 || !parts[0].to_lowercase().ends_with(r"\system32\userinit.exe");
+    out.push(ok(
+        "Userinit",
+        userinit.clone(),
+        bad_ui.then_some(l("ожидался только userinit.exe: лишняя программа стартует при каждом входе", "expected only userinit.exe: an extra program starts at every sign-in")),
+    ));
+    const AI: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows";
+    let dlls = crate::reg::read_string(Hive::Hklm, AI, "AppInit_DLLs").unwrap_or_default();
+    let load = crate::reg::read(Hive::Hklm, AI, "LoadAppInit_DLLs") == Some(Value::Dword(1));
+    out.push(ok(
+        "AppInit_DLLs",
+        if dlls.trim().is_empty() { l("пусто", "empty").to_string() } else { dlls.clone() },
+        (load && !dlls.trim().is_empty()).then_some(l("эти библиотеки грузятся в каждую программу", "these libraries load into every program")),
+    ));
+    const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
+    if let Ok(Some(k)) = Key::open(Hive::Hklm, IFEO, false) {
+        for exe in k.subkeys() {
+            let Ok(Some(s)) = Key::open(Hive::Hklm, &format!(r"{IFEO}\{exe}"), false) else { continue };
+            if let Some(dbg) = read_str(&s, "Debugger").filter(|d| !d.trim().is_empty()) {
+                out.push(ok(
+                    &format!("{} {exe}", l("Подмена запуска:", "Launch redirect:")),
+                    dbg,
+                    Some(l("вместо этой программы запускается другая", "another program runs instead of this one")),
+                ));
+            }
+        }
+    }
+    out
+}
+
+// ───────────────────────────── all together ─────────────────────────────
+
+/// Everything, without signature checks (fast).
+pub fn scan() -> Vec<Item> {
+    let mut v = logon();
+    v.extend(tasks());
+    v.extend(services_and_drivers());
+    v.extend(explorer());
+    v.extend(bhos());
+    v.extend(checks());
+    v
+}
+
+/// Check the signature of the item's file and decide whether it belongs to Windows itself.
+pub fn verify(it: &mut Item) {
+    let Some(img) = it.image.clone() else {
+        if it.cat == Cat::Tasks && it.detail.is_empty() {
+            it.publisher = String::new();
+        }
+        return;
+    };
+    if !img.exists() {
+        it.publisher = l("файл не найден", "file not found").into();
+        it.signed = false;
+        if it.flag.is_empty() && it.enabled {
+            it.flag = l("файла нет на диске: запись ничего не запускает, скорее всего осталась от удалённой программы", "the file is not on disk: the entry starts nothing, most likely left from a removed program").into();
+        }
+        return;
+    }
+    let (company, file_desc) = version_info(&img);
+    if it.desc.is_empty() || it.desc == it.name {
+        it.desc = file_desc;
+    }
+    match crate::trust::signer_any(&img) {
+        Ok(who) => {
+            // OS files are signed "Microsoft Windows" (or "Microsoft Windows Publisher"). WHQL drivers are
+            // signed "Microsoft Windows Hardware Compatibility Publisher" but belong to their vendor.
+            // Inbox drivers Microsoft ships through its other Windows certificates (ELAM, WHQL) count as Windows too.
+            let os = is_os_signer(&who) || (who.starts_with("Microsoft Windows") && company.starts_with("Microsoft"));
+            it.windows = match it.cat {
+                Cat::Checks => false,
+                Cat::Services => it.windows || os,
+                _ => os,
+            };
+            it.publisher = if !company.is_empty() && !(company.starts_with("Microsoft") && !who.starts_with("Microsoft")) {
+                company
+            } else if who.starts_with("Microsoft Windows Hardware") {
+                l("драйвер с подписью Microsoft (WHQL)", "Microsoft-signed driver (WHQL)").into()
+            } else {
+                who
+            };
+            it.signed = true;
+        }
+        Err(_) => {
+            it.windows = false;
+            it.publisher = if company.is_empty() { l("без подписи", "unsigned").into() } else { format!("{company} · {}", l("без подписи", "unsigned")) };
+            it.signed = false;
+        }
+    }
+}
+
+pub fn set_enabled(it: &Item, on: bool) -> Result<(), String> {
+    if it.windows {
+        return Err(l("это часть Windows: здесь её не выключить", "this is part of Windows: it cannot be switched off here").into());
+    }
+    match &it.kind {
+        Kind::Approved(e) => autostart::set_enabled(e, on),
+        Kind::Task(p) => set_task(p, on),
+        Kind::Service(n) => set_service(n, on),
+        Kind::ShellExt(c) => set_shell_ext(c, on),
+        Kind::Moved { hive, parent, name, key } => set_moved(*hive, parent, name, *key, on),
+        Kind::ReadOnly => Err(l("эту запись можно только посмотреть", "this entry is view-only").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn images() {
+        let w = win_dir();
+        assert_eq!(image_of(r"\SystemRoot\System32\drivers\acpi.sys"), Some(w.join(r"System32\drivers\acpi.sys")));
+        assert_eq!(image_of(r"System32\drivers\x.sys"), Some(w.join(r"System32\drivers\x.sys")));
+        assert_eq!(image_of(r"\??\C:\Tools\d.sys"), Some(PathBuf::from(r"C:\Tools\d.sys")));
+        assert_eq!(image_of(r#""C:\A B\x.exe" -k"#), Some(PathBuf::from(r"C:\A B\x.exe")));
+        assert_eq!(image_of(r"C:\Windows\system32\svchost.exe -k netsvcs -p"), Some(PathBuf::from(r"C:\Windows\system32\svchost.exe")));
+    }
+
+    #[test]
+    fn scan_finds_things() {
+        let v = scan();
+        assert!(v.iter().any(|i| i.cat == Cat::Services));
+        assert!(v.iter().any(|i| i.cat == Cat::Drivers));
+        assert!(v.iter().any(|i| i.cat == Cat::Checks));
+    }
+
+    /// `FERROTUNE_AUTORUNS_DUMP=1 cargo test autoruns_dump -- --nocapture`: what the page shows (read-only).
+    #[test]
+    fn autoruns_dump() {
+        if std::env::var("FERROTUNE_AUTORUNS_DUMP").is_err() {
+            return;
+        }
+        let mut v = scan();
+        v.iter_mut().for_each(verify);
+        for it in v.iter().filter(|i| !i.windows && i.cat != Cat::Checks) {
+            eprintln!("{:?} | {} | {} | {} | on={} | {}", it.cat, it.name, it.desc, it.publisher, it.enabled, it.flag);
+        }
+        eprintln!("total {} windows {}", v.len(), v.iter().filter(|i| i.windows).count());
+    }
+
+    /// Moving keys / values to AutorunsDisabled and back, on a scratch key of our own (HKCU\Software\FerroTuneTest).
+    #[test]
+    fn moved_roundtrip() {
+        if std::env::var("FERROTUNE_REG_TEST").is_err() {
+            return;
+        }
+        let base = r"Software\FerroTuneTest";
+        Key::create(Hive::Hkcu, &format!(r"{base}\{{1111}}")).unwrap().set("", &Value::Sz("bho".into())).unwrap();
+        Key::create(Hive::Hkcu, base).unwrap().set("Prog", &Value::Sz(r"C:\x.exe".into())).unwrap();
+        let r = (|| -> Result<(), String> {
+            set_moved(Hive::Hkcu, base, "{1111}", true, false)?;
+            assert!(Key::open(Hive::Hkcu, &format!(r"{base}\AutorunsDisabled\{{1111}}"), false)?.is_some());
+            assert!(Key::open(Hive::Hkcu, &format!(r"{base}\{{1111}}"), false)?.is_none());
+            set_moved(Hive::Hkcu, base, "{1111}", true, true)?;
+            assert!(Key::open(Hive::Hkcu, &format!(r"{base}\{{1111}}"), false)?.unwrap().get("")?.is_some());
+            set_moved(Hive::Hkcu, base, "Prog", false, false)?;
+            assert!(Key::open(Hive::Hkcu, base, false)?.unwrap().get("Prog")?.is_none());
+            set_moved(Hive::Hkcu, base, "Prog", false, true)?;
+            assert!(Key::open(Hive::Hkcu, base, false)?.unwrap().get("Prog")?.is_some());
+            Ok(())
+        })();
+        crate::reg::delete_tree(Hive::Hkcu, base).unwrap();
+        r.unwrap();
+    }
+}

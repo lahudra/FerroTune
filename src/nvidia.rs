@@ -1,0 +1,446 @@
+//! Clean NVIDIA driver install (an NVCleanstall-like tool).
+//!
+//! Rules: the official package is downloaded from NVIDIA's servers on the user's PC and is
+//! never redistributed. Nothing inside NVIDIA's files is modified (the display driver is
+//! catalog-signed): FerroTune only *extracts* the parts the user wants. Components that are
+//! not extracted (NVIDIA App, telemetry, overlay, FrameView...) have no manifest in the
+//! folder, so NVIDIA's own installer simply does not see them.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::sys::l;
+use crate::trust;
+
+pub const SIGNER: &str = "NVIDIA Corporation";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Family {
+    Blackwell,
+    Ada,
+    Ampere,
+    Turing,
+    Pascal,
+    Maxwell,
+    Unknown,
+}
+
+impl Family {
+    pub fn key(self) -> &'static str {
+        match self {
+            Family::Blackwell => "blackwell",
+            Family::Ada => "ada",
+            Family::Ampere => "ampere",
+            Family::Turing => "turing",
+            Family::Pascal => "pascal",
+            Family::Maxwell => "maxwell",
+            Family::Unknown => "unknown",
+        }
+    }
+}
+
+/// GPU family from the marketing name ("NVIDIA GeForce RTX 5060 Laptop GPU").
+pub fn family(name: &str) -> Family {
+    let n = name.to_ascii_uppercase();
+    let model = |prefix: &str| -> Option<u32> {
+        let i = n.find(prefix)? + prefix.len();
+        let digits: String = n[i..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().ok()
+    };
+    if let Some(m) = model("RTX") {
+        return match m / 1000 {
+            5 => Family::Blackwell,
+            4 => Family::Ada,
+            3 => Family::Ampere,
+            2 => Family::Turing,
+            _ => Family::Unknown,
+        };
+    }
+    if let Some(m) = model("GTX") {
+        return match m {
+            1600..=1699 => Family::Turing,
+            1000..=1099 => Family::Pascal,
+            900..=999 | 750 | 745 => Family::Maxwell,
+            _ => Family::Unknown,
+        };
+    }
+    Family::Unknown
+}
+
+#[derive(Deserialize, Clone)]
+pub struct Recommend {
+    pub families: Vec<String>,
+    pub version: String,
+    /// The pick for new games (a newer driver), or "newest".
+    #[serde(default)]
+    pub alt: Option<String>,
+    pub note_en: String,
+    pub note_ru: String,
+}
+
+#[derive(Deserialize)]
+struct List {
+    recommend: Vec<Recommend>,
+}
+
+static LIST_TOML: &str = include_str!("../catalog/nvidia.toml");
+
+pub fn recommend(f: Family) -> Option<Recommend> {
+    let list: List = toml::from_str(LIST_TOML).expect("built-in nvidia.toml is invalid");
+    list.recommend.into_iter().find(|r| r.families.iter().any(|x| x == f.key()))
+}
+
+/// One driver release from NVIDIA's own driver search.
+#[derive(Clone, Debug)]
+pub struct DriverEntry {
+    pub version: String,
+    /// "Dec 01, 2026"
+    pub date: String,
+}
+
+/// Every Game Ready driver NVIDIA lists for this card, newest first, down to the first one that
+/// supported it. The same lookup the driver search on nvidia.com uses: card name → product ids → list.
+/// "NVIDIA GeForce RTX 4060 Laptop GPU" and "GeForce RTX 4060" both become "geforce rtx 4060".
+fn norm_name(n: &str) -> String {
+    let n = n.trim().to_ascii_lowercase();
+    let n = n.strip_prefix("nvidia ").unwrap_or(&n);
+    n.trim_end_matches(" laptop gpu").trim().to_string()
+}
+
+/// (ParentID, Name, Value) entries of NVIDIA's lookup XML.
+fn lookup(type_id: u32) -> Result<Vec<(String, String, String)>, String> {
+    let url = format!("https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID={type_id}");
+    let xml = crate::net::get_text_h(&url, &format!("{}\r\n", crate::net::BROWSER_UA))?;
+    let mut out = Vec::new();
+    for chunk in xml.split("<LookupValue ").skip(1) {
+        let attr = |a: &str| chunk.split(&format!("{a}=\"")).nth(1).and_then(|r| r.split('"').next()).map(str::to_string);
+        let tag = |t: &str| chunk.split(&format!("<{t}>")).nth(1).and_then(|r| r.split(&format!("</{t}>")).next()).map(|v| v.trim().to_string());
+        if let (Some(name), Some(value)) = (tag("Name"), tag("Value")) {
+            out.push((attr("ParentID").unwrap_or_default(), name, value));
+        }
+    }
+    Ok(out)
+}
+
+/// Official download link per version, from the last driver list (old drivers use other file names).
+static URLS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn driver_list(gpu_name: &str, laptop: bool) -> Result<Vec<DriverEntry>, String> {
+    let want = norm_name(gpu_name);
+    let laptop = laptop || gpu_name.to_ascii_lowercase().contains("laptop");
+    // Series names say which ids are notebook series ("GeForce 10 Series (Notebooks)").
+    let notebook: Vec<String> =
+        lookup(2)?.into_iter().filter(|(_, n, _)| n.to_ascii_lowercase().contains("notebook")).map(|(_, _, v)| v).collect();
+    let matches: Vec<(String, String)> =
+        lookup(3)?.into_iter().filter(|(_, n, _)| norm_name(n) == want).map(|(p, _, v)| (p, v)).collect();
+    let ids = matches.iter().find(|(p, _)| notebook.contains(p) == laptop).or(matches.first()).cloned();
+    let (psid, pfid) = ids.ok_or_else(|| format!("{gpu_name}: {}", crate::sys::l("нет в справочнике NVIDIA", "not in NVIDIA's product list")))?;
+    let url = format!(
+        "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup&psid={psid}&pfid={pfid}&osID=57&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=100"
+    );
+    let text = crate::net::get_text_h(&url, &format!("{}\r\n", crate::net::BROWSER_UA))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let list: Vec<DriverEntry> = v["IDS"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let i = &x["downloadInfo"];
+                    let version = i["Version"].as_str()?.to_string();
+                    let date = i["ReleaseDateTime"].as_str().unwrap_or("").splitn(2, ' ').nth(1).unwrap_or("").to_string();
+                    if let Some(u) = i["DownloadURL"].as_str().filter(|u| official_url(u, &version)) {
+                        let mut m = URLS.lock().unwrap();
+                        m.retain(|(v, _)| v != &version);
+                        m.push((version.clone(), u.to_string()));
+                    }
+                    valid_version(&version).then_some(DriverEntry { version, date })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if list.is_empty() {
+        return Err(crate::sys::l("NVIDIA не вернула ни одного драйвера.", "NVIDIA returned no drivers.").into());
+    }
+    Ok(list)
+}
+
+/// "617.42": three digits, dot, two digits.
+pub fn valid_version(v: &str) -> bool {
+    let b = v.as_bytes();
+    b.len() == 6 && b[3] == b'.' && b.iter().enumerate().all(|(i, c)| i == 3 || c.is_ascii_digit())
+}
+
+/// Only NVIDIA's own download server, and a file for exactly this version.
+fn official_url(u: &str, version: &str) -> bool {
+    u.starts_with(&format!("https://us.download.nvidia.com/Windows/{version}/{version}-")) && u.ends_with(".exe") && !u.contains("..")
+}
+
+pub fn package_url(version: &str, laptop: bool) -> String {
+    if let Some((_, u)) = URLS.lock().unwrap().iter().find(|(v, _)| v == version) {
+        let ok = if laptop { u.contains("-notebook-") } else { !u.contains("-notebook-") };
+        if ok {
+            return u.clone();
+        }
+    }
+    let kind = if laptop { "notebook" } else { "desktop" };
+    format!("https://us.download.nvidia.com/Windows/{version}/{version}-{kind}-win10-win11-64bit-international-dch-whql.exe")
+}
+
+/// Optional parts of the package. Everything not listed here and not in [`ALWAYS`] is never extracted.
+pub struct Component {
+    /// Folder name inside the package.
+    pub dir: &'static str,
+    pub title_ru: &'static str,
+    pub title_en: &'static str,
+    pub desc_ru: &'static str,
+    pub desc_en: &'static str,
+    pub default_desktop: bool,
+    pub default_laptop: bool,
+    pub laptop_only: bool,
+}
+
+pub const OPTIONAL: &[Component] = &[
+    Component {
+        dir: "HDAudio",
+        title_ru: "Звук через HDMI / DisplayPort",
+        title_en: "HDMI / DisplayPort audio",
+        desc_ru: "Нужен, если звук идёт в монитор или телевизор по кабелю видеокарты.",
+        desc_en: "Needed if sound goes to a monitor or TV through the graphics card cable.",
+        default_desktop: false,
+        default_laptop: false,
+        laptop_only: false,
+    },
+    Component {
+        dir: "PhysX",
+        title_ru: "PhysX",
+        title_en: "PhysX",
+        desc_ru: "Физика в некоторых старых играх (Batman: Arkham, Borderlands 2, Mirror's Edge). Новым играм не нужен.",
+        desc_en: "Physics in some older games (Batman: Arkham, Borderlands 2, Mirror's Edge). New games don't need it.",
+        default_desktop: false,
+        default_laptop: false,
+        laptop_only: false,
+    },
+    Component {
+        dir: "NvDLISR",
+        title_ru: "DLDSR и RTX Video",
+        title_en: "DLDSR and RTX Video",
+        desc_ru: "ИИ-масштабирование: DLDSR в панели NVIDIA и улучшение видео в браузере.",
+        desc_en: "AI scaling: DLDSR in the NVIDIA Control Panel and video enhancement in the browser.",
+        default_desktop: false,
+        default_laptop: false,
+        laptop_only: false,
+    },
+    Component {
+        dir: "NVPCF",
+        title_ru: "Dynamic Boost (ноутбуки)",
+        title_en: "Dynamic Boost (laptops)",
+        desc_ru: "Перераспределяет питание между CPU и видеокартой. На ноутбуке без него видеокарта может работать медленнее.",
+        desc_en: "Shares power between the CPU and GPU. Without it a laptop GPU may run slower.",
+        default_desktop: false,
+        default_laptop: true,
+        laptop_only: true,
+    },
+];
+
+/// Always extracted: the display driver (with the NVIDIA Control Panel inside), the installer,
+/// and the license texts setup.cfg points to (they live in the NvApp folder, but without
+/// NvApp.nvi the NVIDIA App itself is not installed).
+const ALWAYS: &[&str] = &[
+    "Display.Driver",
+    "NVI2",
+    "setup.exe",
+    "setup.cfg",
+    "EULA.txt",
+    "ListDevices.txt",
+    "NvApp/Unified_EULA",
+    "NvApp/PrivacyPolicy",
+    "NvApp/FunctionalConsent_*",
+];
+
+/// %ProgramData%\FerroTune\nvidia, writable only by administrators.
+pub fn work_root() -> Result<PathBuf, String> {
+    let pd = std::env::var("ProgramData").map_err(|_| "ProgramData is not set".to_string())?;
+    let root = PathBuf::from(pd).join("FerroTune");
+    std::fs::create_dir_all(root.join("nvidia")).map_err(|e| format!("{}: {e}", root.display()))?;
+    trust::admin_only(&root)?;
+    Ok(root.join("nvidia"))
+}
+
+pub fn system_tool(name: &str) -> PathBuf {
+    let mut buf = [0u16; 260];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(name)
+}
+
+/// Downloaded package for this version, if it is there and signed by NVIDIA.
+pub fn cached_package(root: &Path, version: &str) -> Option<PathBuf> {
+    let p = root.join(format!("{version}.exe"));
+    (p.exists() && trust::admin_only(&p).is_ok() && trust::require_signer(&p, SIGNER).is_ok()).then_some(p)
+}
+
+/// Download the official package (about 1 GB). Checks the NVIDIA signature before returning.
+pub fn download(root: &Path, version: &str, laptop: bool, progress: impl FnMut(u64, u64) -> bool) -> Result<PathBuf, String> {
+    if !valid_version(version) {
+        return Err(format!("{} {version}", l("Неверный номер версии:", "Invalid version number:")));
+    }
+    let dest = root.join(format!("{version}.exe"));
+    crate::net::download(&package_url(version, laptop), &dest, progress).map_err(|e| {
+        if e.contains("HTTP 404") {
+            format!("{} {version} {}", l("Версии", "Version"), l("нет на серверах NVIDIA", "is not on NVIDIA's servers"))
+        } else {
+            e
+        }
+    })?;
+    trust::admin_only(&dest)?;
+    if let Err(e) = trust::require_signer(&dest, SIGNER) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
+    }
+    Ok(dest)
+}
+
+/// Where a prepared driver lives.
+pub fn prepared_dir(root: &Path, version: &str, official: bool) -> PathBuf {
+    root.join(format!("{version}-{}", if official { "official" } else { "optimized" }))
+}
+
+/// Extract `pkg` into `out` (recreated from scratch). Official: the whole package, as NVIDIA
+/// ships it. Optimized: only the wanted parts; `extras` are [`Component::dir`] names the user
+/// ticked. Returns the folder size in bytes.
+pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Result<u64, String> {
+    trust::require_signer(pkg, SIGNER)?;
+    if out.exists() {
+        std::fs::remove_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let mut members: Vec<&str> = if official { vec![] } else { ALWAYS.to_vec() };
+    for e in extras.iter().filter(|_| !official) {
+        if OPTIONAL.iter().any(|c| c.dir == *e) {
+            members.push(e);
+        }
+    }
+    if !official && extras.contains(&"PhysX") {
+        members.push("MSVCRT"); // the PhysX installer wants the VC++ runtime
+    }
+    // Windows' own tar (libarchive) reads NVIDIA's 7-Zip self-extracting package.
+    let st = std::process::Command::new(system_tool("tar.exe"))
+        .arg("-xf")
+        .arg(pkg)
+        .arg("-C")
+        .arg(out)
+        .args(&members)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("tar: {e}"))?;
+    if !st.status.success() {
+        return Err(format!("tar: {}", String::from_utf8_lossy(&st.stderr).trim()));
+    }
+    for must in ["setup.exe", "setup.cfg", "Display.Driver/DisplayDriver.nvi", "NVI2"] {
+        if !out.join(must).exists() {
+            return Err(format!("{} {must}", l("В пакете нет", "The package has no")));
+        }
+    }
+    // Never ship a manifest for NVIDIA App or telemetry, whatever tar did.
+    for bad in ["NvApp/NvApp.nvi", "NvTelemetry"].iter().filter(|_| !official) {
+        if out.join(bad).exists() {
+            return Err(format!("unexpected {bad} in the prepared folder"));
+        }
+    }
+    trust::require_signer(&out.join("setup.exe"), SIGNER)?;
+    Ok(dir_size(out))
+}
+
+fn dir_size(p: &Path) -> u64 {
+    std::fs::read_dir(p)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| match e.file_type() {
+                    Ok(t) if t.is_dir() => dir_size(&e.path()),
+                    _ => e.metadata().map(|m| m.len()).unwrap_or(0),
+                })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Delete everything downloaded and prepared.
+pub fn cleanup(root: &Path) -> Result<(), String> {
+    for e in std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
+        let p = e.path();
+        let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        r.map_err(|err| format!("{}: {err}", p.display()))?;
+    }
+    Ok(())
+}
+
+pub fn used_bytes(root: &Path) -> u64 {
+    dir_size(root)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Network test, only with FERROTUNE_NET_TEST=1.
+    #[test]
+    fn driver_list_for_rtx_5060() {
+        if std::env::var("FERROTUNE_NET_TEST").is_err() {
+            return;
+        }
+        let l = super::driver_list("NVIDIA GeForce RTX 5060", false).unwrap();
+        assert!(l.len() > 10, "{}", l.len());
+        assert!(super::valid_version(&l[0].version));
+        // Older cards are listed without the "NVIDIA" prefix; old drivers have other file names.
+        let p = super::driver_list("NVIDIA GeForce GTX 1050 Ti", false).unwrap();
+        assert!(p[0].version.starts_with("58"), "{}", p[0].version);
+        let last = &p[p.len() - 1].version;
+        assert!(!super::package_url(last, false).contains("win11"), "{}", super::package_url(last, false));
+    }
+
+    use super::*;
+
+    #[test]
+    fn families() {
+        assert_eq!(family("NVIDIA GeForce RTX 5060"), Family::Blackwell);
+        assert_eq!(family("NVIDIA GeForce RTX 4090 Laptop GPU"), Family::Ada);
+        assert_eq!(family("NVIDIA GeForce RTX 3060 Ti"), Family::Ampere);
+        assert_eq!(family("NVIDIA GeForce RTX 2080 SUPER"), Family::Turing);
+        assert_eq!(family("NVIDIA GeForce GTX 1660 SUPER"), Family::Turing);
+        assert_eq!(family("NVIDIA GeForce GTX 1080 Ti"), Family::Pascal);
+        assert_eq!(family("NVIDIA GeForce GTX 970"), Family::Maxwell);
+        assert_eq!(family("NVIDIA Quadro P2000"), Family::Unknown);
+    }
+
+    #[test]
+    fn versions_and_urls() {
+        assert!(valid_version("617.42"));
+        assert!(!valid_version("617.4"));
+        assert!(!valid_version("61a.42"));
+        assert!(!valid_version("617.42/../x"));
+        assert!(package_url("617.42", false).ends_with("617.42-desktop-win10-win11-64bit-international-dch-whql.exe"));
+        assert!(valid_version(&recommend(Family::Blackwell).unwrap().version));
+        assert_eq!(recommend(Family::Pascal).unwrap().version, "537.58");
+        for f in [Family::Blackwell, Family::Ada, Family::Ampere, Family::Turing, Family::Pascal, Family::Maxwell] {
+            let r = recommend(f).unwrap();
+            assert!(valid_version(&r.version), "{}", r.version);
+            assert!(r.alt.as_deref().is_none_or(|a| a == "newest" || valid_version(a)));
+        }
+        assert_eq!(norm_name("NVIDIA GeForce RTX 4060 Laptop GPU"), "geforce rtx 4060");
+        assert!(official_url("https://us.download.nvidia.com/Windows/466.47/466.47-desktop-win10-64bit-international-dch-whql.exe", "466.47"));
+        assert!(!official_url("https://evil.com/Windows/466.47/466.47-x.exe", "466.47"));
+    }
+
+    /// Runs only when a real package is given: FERROTUNE_NV_PKG=path\to\617.42.exe
+    #[test]
+    fn prepare_real_package() {
+        let Ok(pkg) = std::env::var("FERROTUNE_NV_PKG") else { return };
+        let out = std::env::temp_dir().join("ferrotune-nv-test");
+        let size = prepare(Path::new(&pkg), &out, &["HDAudio"], false).unwrap();
+        assert!(out.join("HDAudio/HDAudio.nvi").exists());
+        assert!(!out.join("PhysX").exists());
+        assert!(!out.join("NvApp/NvApp.nvi").exists());
+        assert!(out.join("NvApp/Unified_EULA").exists());
+        assert!(size > 1 << 30);
+        std::fs::remove_dir_all(&out).unwrap();
+    }
+}

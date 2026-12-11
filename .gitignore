@@ -1,0 +1,5 @@
+/target
+*.tmp
+/*.exe
+# Internal development notes, kept local
+/PLAN.md

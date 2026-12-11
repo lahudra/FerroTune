@@ -1,0 +1,37 @@
+# Recommended NVIDIA driver per GPU family.
+#
+# Picked from what players report, not from NVIDIA's "latest" (the newest drivers are often the buggiest).
+# Table from the FerroTune author, 2026-12-11: 617.42 only for RTX 50; older cards run best on older drivers.
+# Every version is checked against NVIDIA's own driver list for each series.
+# FerroTune always downloads the official package from NVIDIA's own servers and never redistributes drivers.
+#
+# version: the pick. alt: optional second choice, or "newest".
+# families: blackwell (RTX 50) | ada (RTX 40) | ampere (RTX 30) | turing (RTX 20, GTX 16)
+#           pascal (GTX 10) | maxwell (GTX 900, GTX 750)
+
+[[recommend]]
+families = ["blackwell"]
+version = "617.42"
+note_en = "617.42 is the most stable and smoothest driver for RTX 50 right now, the FerroTune author runs it too (CS2, RTX 5060). The newer 621 drivers have a lot of bugs: don't chase the newest. If a DisplayPort monitor goes black on 617.42, pick 610.88 on the left."
+note_ru = "617.42 сейчас самая стабильная и плавная для RTX 50, автор FerroTune тоже на ней (CS2, RTX 5060). В более новых 621 очень много багов: за новейшей не гонись. Если монитор по DisplayPort гаснет на 617.42, выбери слева 610.88."
+
+[[recommend]]
+families = ["ada", "ampere"]
+version = "566.36"
+alt = "617.42"
+note_en = "566.36 (December 2024) is the players' favourite for FPS and smoothness on RTX 30/40. It is old and lacks the security fixes of 2025-2026; if a new game asks for a newer driver, take the alternative 617.42."
+note_ru = "566.36 (декабрь 2024) игроки считают лучшей по FPS и плавности на RTX 30/40. Она старая и без исправлений безопасности за 2025–2026. Если новая игра попросит драйвер новее, бери запасной 617.42."
+
+[[recommend]]
+families = ["turing"]
+version = "537.58"
+alt = "566.36"
+note_en = "537.58 (October 2023) is the players' pick for FPS on RTX 20 and GTX 16. It is old and lacks the newer security fixes; if a new game asks for a newer driver, take the alternative 566.36."
+note_ru = "537.58 (октябрь 2023) игроки выбирают для FPS на RTX 20 и GTX 16. Она старая и без новых исправлений безопасности. Если новая игра попросит драйвер новее, бери запасной 566.36."
+
+[[recommend]]
+families = ["pascal", "maxwell"]
+version = "537.58"
+alt = "newest"
+note_en = "537.58 (October 2023) is the players' pick for FPS on GTX 10 and 900. NVIDIA ended Game Ready drivers for these cards with 581.80; the newest is a security-only update, the alternative if safety matters more."
+note_ru = "537.58 (октябрь 2023) игроки выбирают для FPS на GTX 10 и 900. Игровые драйверы для этих карт NVIDIA закончила на 581.80. Новейший — это только обновление безопасности, запасной вариант, если важнее защита."
