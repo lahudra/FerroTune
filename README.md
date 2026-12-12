@@ -15,9 +15,11 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   in the background, mouse acceleration, Game DVR, power plan, timer resolution, shader cache scanning and more.
   Optionally spreads GPU and USB interrupts over the best CPU cores (AutoAffinity).
 - **Undo everything.** One button on the Overview puts back every change FerroTune made, from its journal.
-- **Windows tweaks.** 32 tweaks in levels (safe, advanced, risky), each with an honest description of what it
+- **Windows tweaks.** 35 tweaks in levels (safe, advanced, risky), each with an honest description of what it
   gives and what it costs. The status reads the real state, including what was set by group policy, the BIOS
   (WPBT) or the graphics driver (HAGS).
+- **Timer check.** Old "FPS boost" guides leave Windows on a slow motherboard timer (`useplatformclock`). FerroTune
+  checks for it at start and offers the repair only when it is really needed.
 - **Safety score.** Before tweaking, FerroTune checks that System Protection is on and that there is a fresh restore
   point. It never creates one behind your back; it tells you how.
 - **FPS benchmark.** A 3-minute DirectX 11 load modelled on a CS2 frame (game logic over memory, engine threads,

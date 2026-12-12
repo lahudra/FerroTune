@@ -155,6 +155,8 @@ impl Tweak {
                 "laptop" => (hw.laptop, l("только для ноутбуков", "laptops only")),
                 "nvidia" => (hw.has_gpu(Vendor::Nvidia), l("нужна видеокарта NVIDIA", "needs an NVIDIA GPU")),
                 "amd_cpu" => (hw.cpu_vendor == Vendor::Amd, l("нужен процессор AMD", "needs an AMD CPU")),
+                // Someone may have switched it on by other means: leave the way to switch it off.
+                "cores6" => (hw.cores > 4 || status(self) == Status::Applied, l("на 4 ядрах и меньше Windows может подвисать при скачивании", "with 4 cores or fewer Windows may freeze during downloads")),
                 "intel_cpu" => (hw.cpu_vendor == Vendor::Intel, l("нужен процессор Intel", "needs an Intel CPU")),
                 other => (false, other),
             };
@@ -340,7 +342,26 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_apply(t)?;
     // Re-applying keeps the original snapshot, so undo still returns to the real "before".
     let entry = match j.load(&t.id) {
-        Some(e) => e,
+        Some(mut e) => {
+            // The tweak may have more to change than last time (a new FerroTune version, another
+            // network card): remember the "before" of those values too, or undo would miss them.
+            let now = snapshot(t)?;
+            let (regs, svcs) = (e.reg.len(), e.svc.len());
+            for p in now.reg {
+                if !e.reg.iter().any(|x| x.hive == p.hive && x.path == p.path && x.name == p.name) {
+                    e.reg.push(p);
+                }
+            }
+            for p in now.svc {
+                if !e.svc.iter().any(|x| x.name == p.name) {
+                    e.svc.push(p);
+                }
+            }
+            if (regs, svcs) != (e.reg.len(), e.svc.len()) {
+                j.save(&t.id, &e)?;
+            }
+            e
+        }
         None => {
             let e = snapshot(t)?;
             j.save(&t.id, &e)?;
@@ -464,6 +485,75 @@ mod tests {
         assert_eq!(reg::read(Hive::Hkcu, &path, "A"), Some(Value::Dword(7)));
         reg::write(Hive::Hkcu, &path, "A", None).unwrap();
         let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
+    }
+
+    /// Applied by an older version with fewer values, applied again, undone: the new values go back too.
+    #[test]
+    fn undo_covers_values_added_later() {
+        let j = test_journal("Grow");
+        let path = format!(r"{P}Grow");
+        let mut t = fake("grow");
+        t.reg.iter_mut().for_each(|o| o.path = path.clone());
+        let mut old = t.clone();
+        old.reg.truncate(1);
+        reg::write(Hive::Hkcu, &path, "A", Some(&Value::Dword(7))).unwrap();
+        reg::write(Hive::Hkcu, &path, "B", Some(&Value::Sz("mine".into()))).unwrap();
+        apply(&old, &j).unwrap();
+        apply(&t, &j).unwrap();
+        assert_eq!(status(&t), Status::Applied);
+        undo(&t, &j).unwrap();
+        assert_eq!(reg::read(Hive::Hkcu, &path, "A"), Some(Value::Dword(7)));
+        assert_eq!(reg::read(Hive::Hkcu, &path, "B"), Some(Value::Sz("mine".into())));
+        for n in ["A", "B"] {
+            reg::write(Hive::Hkcu, &path, n, None).unwrap();
+        }
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
+    }
+
+    /// The network tweaks on test keys: on, then off gives back exactly what was there
+    /// (a value that was missing is missing again). No adapter is touched or restarted.
+    #[test]
+    fn network_tweak_round_trip() {
+        let j = test_journal("Nic");
+        let path = format!(r"{P}Nic");
+        let op = |name: &str| RegOp {
+            hive: Hive::Hkcu,
+            path: path.clone(),
+            name: name.into(),
+            value: Some(Value::Sz("0".into())),
+            undo: Some(Value::Sz("1".into())),
+            extra: false,
+            absent_ok: false,
+            same_as: Vec::new(),
+        };
+        let mut t = fake("nic_test");
+        t.special = Some("nicpower".into());
+        t.svc.clear();
+        t.reg = vec![op("*EEE"), op("PowerSavingMode")];
+        reg::write(Hive::Hkcu, &path, "*EEE", Some(&Value::Sz("1".into()))).unwrap();
+        assert_eq!(status(&t), Status::NotApplied);
+        apply(&t, &j).unwrap();
+        assert_eq!(status(&t), Status::Applied);
+        undo(&t, &j).unwrap();
+        assert_eq!(reg::read(Hive::Hkcu, &path, "*EEE"), Some(Value::Sz("1".into())));
+        assert_eq!(reg::read(Hive::Hkcu, &path, "PowerSavingMode"), None);
+        assert!(!j.has(&t.id));
+        reg::write(Hive::Hkcu, &path, "*EEE", None).unwrap();
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
+    }
+
+    /// 4 cores: interrupt moderation stays on. 6 cores: allowed.
+    #[test]
+    fn moderation_needs_cores() {
+        let mut hw = crate::hw::detect();
+        let mut t = fake("cores");
+        t.requires = vec!["cores6".into()];
+        t.special = None;
+        hw.cores = 4;
+        assert!(t.unavailable(&hw).is_some());
+        hw.cores = 6;
+        assert!(t.unavailable(&hw).is_none());
+        assert!(catalog().iter().any(|t| t.id == "nic_moderation" && t.requires.iter().any(|r| r == "cores6") && !t.oneclick));
     }
 
     #[test]

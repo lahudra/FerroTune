@@ -7,10 +7,10 @@
 #
 # Many entries are based on Chris Titus Tech's WinUtil (MIT), see THIRD_PARTY_NOTICES.md.
 #
-# requires: desktop | laptop | win11 | nvidia | amd_cpu | intel_cpu
+# requires: desktop | laptop | win11 | nvidia | amd_cpu | intel_cpu | cores6 (more than 4 physical cores)
 # restart:  none | explorer | logoff | reboot
 # level:    safe | advanced | risky (lowers protection on purpose: red, asks first)
-# special:  power | timer | hibernate | defender | dxprefs | shadercache (extra work in src/special.rs)
+# special:  power | timer | hibernate | defender | dxprefs | shadercache | nicpower | nicmod | clock | xbox (extra work in src/special.rs)
 # extra:    (on a registry op or a service) written on apply, not required to count as applied
 # absent_ok: (on a registry op) a missing value already means the wanted state (Windows' default)
 # same_as:  (on a registry op) other places where Windows or a policy keeps the same switch
@@ -61,10 +61,10 @@ common = true
 category = "privacy"
 level = "safe"
 restart = "none"
-title_en = "Debloat Microsoft Edge"
-title_ru = "Вычистить Microsoft Edge"
-desc_en = "Edge no longer keeps running in the background after you close it and is not preloaded at startup. Turns off Edge telemetry, recommendations, shopping assistant, Rewards, Collections, sidebar widgets, the first-run setup and the \"make Edge default\" nagging; stops Edge updates from putting a desktop shortcut. Edge will show \"managed by your organization\": that is how these settings work. Restart Edge to see it."
-desc_ru = "Edge больше не висит в фоне после закрытия и не запускается заранее вместе с Windows. Выключает телеметрию Edge, рекомендации, помощника покупок, Rewards, «Коллекции», виджеты, мастер первого запуска и уговоры сделать Edge браузером по умолчанию; обновления Edge больше не кладут ярлык на рабочий стол. Edge будет писать «управляется организацией»: так работают эти настройки. Заработает после перезапуска Edge."
+title_en = "Remove the clutter from Microsoft Edge"
+title_ru = "Убрать лишнее из Microsoft Edge"
+desc_en = "Edge no longer keeps running in the background after you close it and is not preloaded at startup. Turns off Edge telemetry, recommendations, shopping assistant, Rewards, Collections, sidebar widgets, the first-run setup and the \"make Edge default\" nagging; stops Edge updates from putting a desktop shortcut. Edge will show \"managed by your organization\": that is how these settings work. Edge itself stays. If it is open, close it and open it again."
+desc_ru = "Edge больше не висит в фоне после закрытия и не запускается заранее вместе с Windows. Выключает телеметрию Edge, рекомендации, помощника покупок, Rewards, «Коллекции», виджеты, мастер первого запуска и уговоры сделать Edge браузером по умолчанию; обновления Edge больше не кладут ярлык на рабочий стол. Edge будет писать «управляется организацией»: так работают эти настройки. Сам Edge остаётся. Если он открыт, закрой и открой заново."
 reg = [
   { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\EdgeUpdate', name = "CreateDesktopShortcutDefault", value = { type = "Dword", data = 0 } },
   { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Edge', name = "PersonalizationReportingEnabled", value = { type = "Dword", data = 0 } },
@@ -277,6 +277,7 @@ tags = ["background"]
 category = "gaming"
 level = "advanced"
 restart = "reboot"
+special = "xbox"
 title_en = "Turn off Xbox services"
 title_ru = "Выключить службы Xbox"
 desc_en = "Disables Xbox Live sign-in, cloud saves, Xbox networking and the Xbox accessory service. Game Bar itself keeps working (overlay, FPS counter, screenshots). Games from Game Pass and the Xbox app, Minecraft Bedrock sign-in and Xbox cloud saves stop working; Xbox Wireless Adapter pads may need the service back."
@@ -305,6 +306,46 @@ reg = [
   { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\Session Manager\kernel', name = "GlobalTimerResolutionRequests", value = { type = "Dword", data = 1 } },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Run', name = "FerroTune Timer", value = { type = "Sz", data = '"{exe}" --timer' } },
 ]
+
+# Offered only when an old "FPS guide" left Windows on the motherboard's slow timer (src/clock.rs).
+[[tweak]]
+id = "clock_repair"
+oneclick = true
+tags = ["fps", "smooth"]
+category = "gaming"
+level = "safe"
+restart = "reboot"
+special = "clock"
+title_en = "Repair the Windows timer"
+title_ru = "Починить таймер Windows"
+desc_en = "Old \"FPS boost\" guides switch Windows to a slow timer on the motherboard (the useplatformclock command). Games check the time thousands of times per second, so FPS drops and stutters appear. FerroTune checks this itself and brings back Windows' normal fast timer."
+desc_ru = "Старые гайды «как поднять FPS» переключают Windows на медленный таймер материнской платы (команда useplatformclock). Игра сверяет время тысячи раз в секунду, поэтому падает FPS и появляются микрофризы. FerroTune сама это проверяет и возвращает обычный быстрый таймер Windows."
+
+# The values of the next two come from the adapter's own driver (src/nic.rs).
+[[tweak]]
+id = "nic_power"
+tags = ["stable"]
+category = "system"
+level = "safe"
+restart = "none"
+special = "nicpower"
+title_en = "Network adapter: no power saving"
+title_ru = "Сетевая карта без энергосбережения"
+desc_en = "The wired network adapter no longer dozes off between packets (Energy-Efficient Ethernet, Green Ethernet and similar), so it does not need time to wake up and the link is steadier. Adds no FPS. Slightly more power use. The internet drops for a few seconds when switching: not in the middle of a match."
+desc_ru = "Проводная сетевая карта больше не дремлет между пакетами (Energy-Efficient Ethernet, Green Ethernet и похожее): ей не нужно время на пробуждение, связь ровнее. FPS не добавляет. Расход энергии чуть выше. При переключении интернет пропадёт на несколько секунд: не включай посреди матча."
+
+[[tweak]]
+id = "nic_moderation"
+tags = ["input"]
+category = "gaming"
+level = "advanced"
+restart = "none"
+requires = ["cores6"]
+special = "nicmod"
+title_en = "Network adapter: no interrupt moderation"
+title_ru = "Сетевая карта без модерации прерываний"
+desc_en = "The wired adapter reports every packet at once instead of collecting a batch. Network delay gets lower by fractions of a millisecond, the CPU gets more work. Careful: on weak CPUs (4 cores or fewer) a fast download can fill a whole core and Windows starts to freeze, so FerroTune does not allow it there. It does not damage the CPU: switch the tweak off and everything is as before. If games stutter while something downloads, switch it off. The internet drops for a few seconds when switching."
+desc_ru = "Проводная сетевая карта сообщает о каждом пакете сразу, а не копит их пачкой. Задержка сети меньше на доли миллисекунды, но процессору больше работы. Осторожно: на слабых процессорах (4 ядра и меньше) быстрое скачивание может забить целое ядро, и Windows начнёт подвисать, поэтому там FerroTune включить его не даст. Процессор от этого не портится: выключил твик, и всё как было. Если игра дёргается, когда что-то качается, выключи. При переключении интернет пропадёт на несколько секунд."
 
 [[tweak]]
 id = "shader_cache_av"

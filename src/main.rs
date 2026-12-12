@@ -7,6 +7,7 @@ mod autostart;
 mod autoruns;
 mod bench;
 mod cleanup;
+mod clock;
 mod cotuner_page;
 mod debloat;
 mod drivers;
@@ -19,6 +20,7 @@ mod irq_page;
 mod latency;
 mod latency_page;
 mod net;
+mod nic;
 mod ram;
 mod nvidia;
 mod nv_job;
@@ -146,6 +148,11 @@ fn update_counts(ui: &AppWindow, model: &VecModel<TweakRow>) {
     ui.set_applied_count(rows.iter().filter(|r| r.status == 2).count() as i32);
     ui.set_selected_count(rows.iter().filter(|r| r.selected).count() as i32);
     ui.set_undo_count(rows.iter().filter(|r| r.selected && r.can_undo).count() as i32);
+    let bad = rows.iter().any(|r| r.id.as_str() == "clock_repair" && r.available && r.status == 0);
+    if bad && !ui.get_ck_bad() {
+        ui.set_ck_status(SharedString::new()); // undone: "the normal timer is back" is no longer true
+    }
+    ui.set_ck_bad(bad);
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -647,6 +654,30 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
+    // Windows was forced onto a slow timer: repair it from the Overview.
+    {
+        let weak = ui.as_weak();
+        ui.on_ck_fix(move || {
+            let ui = weak.unwrap();
+            ui.set_ck_busy(true);
+            ui.set_ck_status(SharedString::new());
+            let weak = weak.clone();
+            std::thread::spawn(move || {
+                let r = match tweaks::catalog().iter().find(|t| t.id == "clock_repair") {
+                    Some(t) => tweaks::apply(t, &Journal::default()),
+                    None => Ok(()),
+                };
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_ck_busy(false);
+                    ui.set_ck_status(match r {
+                        Ok(()) => l("✓ Обычный таймер возвращён. Заработает после перезагрузки.", "✓ The normal timer is back. Takes effect after a restart.").into(),
+                        Err(e) => e.into(),
+                    });
+                    reload_rows(&ui);
+                });
+            });
+        });
+    }
     // Undo everything FerroTune changed, straight from the journal (tweaks, interrupts, driver tweaks).
     let ua_count = |ui: &AppWindow| ui.set_ua_count(Journal::default().ids().len() as i32);
     ua_count(&ui);

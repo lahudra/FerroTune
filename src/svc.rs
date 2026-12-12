@@ -47,6 +47,24 @@ fn open(name: &str, write: bool) -> Result<Option<(Handle, Handle)>, String> {
     }
 }
 
+/// Is the service running right now?
+pub fn running(name: &str) -> bool {
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let scm = Handle(scm);
+        let h = OpenServiceW(scm.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS);
+        if h.is_null() {
+            return false;
+        }
+        let h = Handle(h);
+        let mut st: SERVICE_STATUS = std::mem::zeroed();
+        QueryServiceStatus(h.0, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED
+    }
+}
+
 /// Current startup type, or `None` if the service is not installed.
 pub fn get(name: &str) -> Result<Option<Start>, String> {
     let Some((_scm, h)) = open(name, false)? else { return Ok(None) };

@@ -694,6 +694,11 @@ export component AppWindow inherits Window {
     in property <bool> oc-done;
     callback oc-run();
     callback oc-refresh();
+    // Windows forced onto a slow timer by an old guide: offer the repair
+    in property <bool> ck-bad;
+    in property <bool> ck-busy;
+    in property <string> ck-status;
+    callback ck-fix();
     // Undo everything from the journal
     in property <int> ua-count;
     in-out property <bool> ua-confirm;
@@ -979,6 +984,25 @@ export component AppWindow inherits Window {
                     text: L.t("Всё, что меняет FerroTune, записывается в журнал и откатывается одной кнопкой. Сама программа ничего не меняет без твоего нажатия.",
                               "Everything FerroTune changes is journaled and can be undone with one click. It changes nothing unless you press a button.");
                     color: C.dim; font-size: 14px; wrap: word-wrap;
+                }
+                if root.ck-bad || root.ck-status != "" : Card {
+                    border-color: root.ck-bad ? C.warn.with-alpha(0.7) : C.line;
+                    HorizontalLayout {
+                        padding: 18px; spacing: 16px;
+                        VerticalLayout {
+                            spacing: 4px; horizontal-stretch: 1; alignment: center;
+                            Text { text: root.ck-bad ? L.t("Таймер Windows испорчен", "The Windows timer is broken") : L.t("Таймер Windows", "Windows timer"); color: root.ck-bad ? C.warn : C.text; font-size: 15px; font-weight: 700; }
+                            if root.ck-bad : Text {
+                                text: L.t("Какой-то гайд или программа переключили Windows на медленный таймер материнской платы. Из-за этого в играх ниже FPS и бывают микрофризы. FerroTune вернёт обычный таймер. Понадобится перезагрузка.", "Some guide or program switched Windows to a slow timer on the motherboard. Games get lower FPS and may stutter because of it. FerroTune can bring the normal timer back. A restart is needed.");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            if root.ck-status != "" : Text { text: root.ck-status; color: root.ck-bad ? C.warn : C.ok; font-size: 12px; wrap: word-wrap; }
+                        }
+                        if root.ck-bad : VerticalLayout {
+                            alignment: center;
+                            Btn { text: root.ck-busy ? L.t("Чиню…", "Repairing…") : L.t("Починить", "Repair"); primary: true; enabled: root.elevated && !root.ck-busy && !root.oc-busy && !root.ua-busy; clicked => { root.ck-fix(); } }
+                        }
+                    }
                 }
                 // One click: the thing most people came for.
                 Rectangle {

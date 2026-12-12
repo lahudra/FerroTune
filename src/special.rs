@@ -7,6 +7,9 @@
 //! - `defender`: refuses to start while Tamper Protection is on (Windows would block it).
 //! - `dxprefs`: windowed games optimization inside DirectX's shared settings string.
 //! - `shadercache`: shader cache folders added to (and removed from) Defender exclusions.
+//! - `nicpower`, `nicmod`: options of the wired network adapter's driver, then an adapter restart (`nic.rs`).
+//! - `xbox`: plain services, the description says whether they run now.
+//! - `clock`: Windows forced onto the motherboard's slow timer by an old guide (`clock.rs`).
 //! - `wpbt`, `hags`, `vbs`: plain registry values, but the status also looks at the hardware: a BIOS
 //!   without a WPBT table, a driver with HAGS on by default, a PC without a hypervisor.
 
@@ -64,6 +67,26 @@ pub fn adjust(t: &mut Tweak) {
             if !names.is_empty() {
                 t.desc_ru.push_str(&format!(" Папки на этом ПК: {}.", names.join(", ")));
                 t.desc_en.push_str(&format!(" Folders on this PC: {}.", names.join(", ")));
+            }
+        }
+        "nicpower" | "nicmod" => {
+            t.reg = crate::nic::off_ops(if kind(t) == "nicpower" { crate::nic::POWER } else { crate::nic::MODERATION });
+            let names = crate::nic::names(t);
+            if !names.is_empty() {
+                t.desc_ru.push_str(&format!(" На этом ПК: {names}."));
+                t.desc_en.push_str(&format!(" On this PC: {names}."));
+            }
+        }
+        // Stopped is not the same as off: people see nothing running and wonder why the switch is off.
+        "xbox" if crate::tweaks::status(t) != Status::Applied && !t.svc.iter().any(|s| crate::svc::running(&s.name)) => {
+            t.desc_ru.push_str(" Сейчас: службы не работают, но Windows может их запустить. Твик запретит это совсем.");
+            t.desc_en.push_str(" Now: the services are not running, but Windows may start them. The tweak forbids that completely.");
+        }
+        "clock" => {
+            let on = crate::clock::forced();
+            if !on.is_empty() {
+                t.desc_ru.push_str(&format!(" Сейчас таймер испорчен: включено {}.", on.join(", ")));
+                t.desc_en.push_str(&format!(" The timer is broken now: {} is on.", on.join(", ")));
             }
         }
         "wpbt" if !firmware_has_wpbt() => {
@@ -126,6 +149,8 @@ fn other_holder_only() -> Option<String> {
 
 pub fn status(t: &Tweak) -> Option<Status> {
     match kind(t) {
+        "nicpower" | "nicmod" if t.reg.is_empty() => Some(Status::NotApplied),
+        "clock" => Some(if crate::clock::readable() && crate::clock::forced().is_empty() { Status::Applied } else { Status::NotApplied }),
         // SetTimerResolution and the like count: the timer really is at 0.5 ms for every program.
         "timer" if other_holder_only().is_some() => Some(Status::Applied),
         // The autostart entry is there but switched off in Task Manager: after a reboot nothing holds the timer.
@@ -167,6 +192,9 @@ const TIMER_RUN: &str = "FerroTune Timer";
 /// Why a tweak has nothing to do on this PC right now.
 pub fn unavailable(t: &Tweak) -> Option<String> {
     match kind(t) {
+        "nicpower" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
+        "clock" if !crate::clock::readable() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),
+        "clock" if crate::clock::forced().is_empty() && !crate::clock::repaired() => Some(l("таймер Windows в порядке, чинить нечего", "the Windows timer is fine, nothing to repair").into()),
         "shadercache" if !defender_running() => Some(l("Microsoft Defender не работает: исключения не нужны", "Microsoft Defender is not running: no exclusions needed").into()),
         _ => None,
     }
@@ -271,6 +299,10 @@ pub fn hags_runtime() -> Option<bool> {
 
 pub fn before_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        "nicpower" | "nicmod" => {
+            crate::nic::before(t);
+            Ok(())
+        }
         "shadercache" if !defender_running() => Err(l(
             "Microsoft Defender не работает (выключен или стоит другой антивирус): исключения не нужны.",
             "Microsoft Defender is not running (turned off, or another antivirus is installed): no exclusions needed.",
@@ -290,6 +322,10 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
 
 pub fn before_undo(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        "nicpower" | "nicmod" => {
+            crate::nic::before(t);
+            Ok(())
+        }
         // Switching off would only remove GlobalTimerResolutionRequests and break the other tool.
         "timer" => match other_holder_only() {
             Some(who) => Err(format!(
@@ -309,6 +345,8 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
 pub fn after_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "power" => power_apply(),
+        "nicpower" | "nicmod" => crate::nic::restart_changed(t),
+        "clock" => crate::clock::repair(),
         "timer" => {
             if crate::autostart::user_run_off(TIMER_RUN) {
                 crate::autostart::user_run_allow(TIMER_RUN)?;
@@ -339,6 +377,8 @@ pub fn after_apply(t: &Tweak) -> Result<(), String> {
 pub fn after_undo(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "power" => power_undo(),
+        "nicpower" | "nicmod" => crate::nic::restart_changed(t),
+        "clock" => crate::clock::unrepair(),
         "timer" => {
             crate::timer::stop();
             Ok(())
