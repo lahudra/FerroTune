@@ -247,12 +247,30 @@ fn setup_drivers(ui: &AppWindow, hw: &crate::hw::HwInfo) {
         })
         .collect();
     ui.set_drv_rows(slint::ModelRc::new(slint::VecModel::from(rows)));
-    let board = hw.board.clone();
+    let (board, cpu) = (hw.board.clone(), hw.cpu_vendor);
+    let opened = std::cell::Cell::new(false);
     let weak = ui.as_weak();
     ui.on_drv_run(move |kind| {
         let ui = weak.unwrap();
         if kind == 3 {
-            crate::sys::open_url(&drivers::board_url(&board));
+            // First press: the board's own page. Second: the maker's download page, to pick the board by hand.
+            let fallback = drivers::board_fallback(&board);
+            match fallback.filter(|_| opened.get()) {
+                Some(u) => {
+                    opened.set(false);
+                    crate::sys::open_url(u);
+                    ui.set_drv_status(crate::sys::l("Открыл страницу загрузок производителя: впиши там модель платы.", "Opened the maker's download page: enter your board's model there.").into());
+                }
+                None => {
+                    opened.set(true);
+                    crate::sys::open_url(&drivers::board_url(&board, cpu));
+                    if fallback.is_some() {
+                        ui.set_drv_status(
+                            crate::sys::l("Открыл страницу твоей платы. Если она не нашлась, нажми ещё раз: откроется поиск по модели.", "Opened your board's page. If it was not found, press again: you can look the model up by hand.").into(),
+                        );
+                    }
+                }
+            }
             return;
         }
         let kind = if kind == 1 { Kind::Amd } else { Kind::Intel };

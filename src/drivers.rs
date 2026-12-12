@@ -111,22 +111,66 @@ pub fn offers(hw: &HwInfo) -> Vec<Offer> {
     v
 }
 
-/// Official support search for the board on its maker's site.
-pub fn board_url(board: &str) -> String {
-    let lower = board.to_ascii_lowercase();
-    let model = board.split_once(' ').map(|(_, m)| m).unwrap_or(board).trim();
-    let q: String = model.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_string() } else { "%20".into() }).collect();
-    if lower.starts_with("gigabyte") {
-        format!("https://www.gigabyte.com/Search?kw={q}")
-    } else if lower.starts_with("asus") {
-        format!("https://www.asus.com/searchresult?searchType=support&searchKey={q}")
-    } else if lower.starts_with("msi") {
-        format!("https://www.msi.com/search/{q}")
-    } else if lower.starts_with("asrock") {
-        format!("https://www.asrock.com/search/index.asp?Model={q}")
-    } else {
-        format!("https://www.bing.com/search?q={}%20support%20drivers", q)
+/// URL path form of a board name: runs of anything but letters and digits become one `sep`.
+fn slug(model: &str, sep: &str) -> String {
+    model.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join(sep)
+}
+
+fn percent(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// Gigabyte's page address for a board. Their site search is no use: opened from outside it answers
+/// "under maintenance". Firmware does not tell the revision, but the site redirects "rev-10" to the
+/// closest one it has. Boards of the 800 series often have no revision at all, and the ones up to
+/// the 200 series (and AMD 300) carry a "GA-" the firmware leaves out.
+fn gigabyte_path(model: &str) -> String {
+    let m = slug(model, "-");
+    let m = m.strip_suffix("-CF").unwrap_or(&m);
+    let chipset = m.strip_prefix("GA-").unwrap_or(m);
+    let letters: String = chipset.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let digits: String = chipset[letters.len()..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3 && digits.starts_with('8') {
+        return format!("{m}/support");
     }
+    let old = match digits.as_str() {
+        "110" | "150" | "170" | "250" | "270" | "320" | "350" => true,
+        "370" => letters != "Z",
+        d => d.len() == 2 && d != "99",
+    };
+    let ga = if old && !m.starts_with("GA-") { "GA-" } else { "" };
+    format!("{ga}{m}-rev-10/support")
+}
+
+/// The board's own page on its maker's site (drivers, BIOS).
+pub fn board_url(board: &str, cpu: Vendor) -> String {
+    let (maker, model) = board.split_once(' ').unwrap_or(("", board));
+    // MSI's firmware adds the internal number: "MAG B550 TOMAHAWK (MS-7C91)".
+    let model = model.split(" (MS-").next().unwrap_or(model).trim();
+    match maker.to_ascii_lowercase().as_str() {
+        "gigabyte" => format!("https://www.gigabyte.com/Motherboard/{}", gigabyte_path(model)),
+        "asus" => format!("https://www.asus.com/searchresult?searchType=support&searchKey={}", percent(model)),
+        "msi" => format!("https://www.msi.com/search/{}", percent(model)),
+        // "B650M-HDV/M.2" is at ".../B650M-HDVM.2/": the slash is dropped.
+        "asrock" => format!(
+            "https://www.asrock.com/mb/{}/{}/index.asp#Download",
+            if cpu == Vendor::Intel { "Intel" } else { "AMD" },
+            percent(&model.replace('/', ""))
+        ),
+        _ => format!("https://www.bing.com/search?q={}%20support%20drivers", percent(board)),
+    }
+}
+
+/// Where to pick the board by hand when its own page is not found.
+pub fn board_fallback(board: &str) -> Option<&'static str> {
+    let maker = board.split(' ').next().unwrap_or_default().to_ascii_lowercase();
+    Some(match maker.as_str() {
+        "gigabyte" => "https://www.gigabyte.com/Support/Consumer/Download",
+        "asus" => "https://www.asus.com/support/download-center/",
+        "msi" => "https://www.msi.com/support/download",
+        "asrock" => "https://www.asrock.com/support/index.asp",
+        _ => return None,
+    })
 }
 
 fn work_dir() -> Result<PathBuf, String> {
@@ -175,8 +219,25 @@ mod tests {
 
     #[test]
     fn board_urls() {
-        assert_eq!(board_url("Gigabyte B650M GAMING WIFI"), "https://www.gigabyte.com/Search?kw=B650M%20GAMING%20WIFI");
-        assert!(board_url("MSI MAG B550 TOMAHAWK").starts_with("https://www.msi.com/search/MAG%20B550"));
+        // Every address here was opened in a browser (2026-12-12) and shows the board's page.
+        let amd = |b: &str| board_url(b, Vendor::Amd);
+        let gb = |m: &str| amd(&format!("Gigabyte {m}")).replace("https://www.gigabyte.com/Motherboard/", "");
+        assert_eq!(gb("B650M GAMING WIFI"), "B650M-GAMING-WIFI-rev-10/support");
+        assert_eq!(gb("B450M DS3H"), "B450M-DS3H-rev-10/support");
+        assert_eq!(gb("B550M AORUS PRO-P"), "B550M-AORUS-PRO-P-rev-10/support");
+        assert_eq!(gb("Z370 HD3"), "Z370-HD3-rev-10/support");
+        assert_eq!(gb("X870E AORUS MASTER"), "X870E-AORUS-MASTER/support");
+        assert_eq!(gb("B860M GAMING X"), "B860M-GAMING-X/support");
+        assert_eq!(gb("AB350-Gaming 3"), "GA-AB350-Gaming-3-rev-10/support");
+        assert_eq!(gb("AX370-Gaming K7"), "GA-AX370-Gaming-K7-rev-10/support");
+        assert_eq!(gb("A320M-S2H-CF"), "GA-A320M-S2H-rev-10/support");
+        assert_eq!(gb("H81M-S2PV"), "GA-H81M-S2PV-rev-10/support");
+        assert_eq!(gb("GA-Z97X-Gaming 5"), "GA-Z97X-Gaming-5-rev-10/support");
+        assert_eq!(amd("MSI MAG B550 TOMAHAWK (MS-7C91)"), "https://www.msi.com/search/MAG%20B550%20TOMAHAWK");
+        assert_eq!(amd("ASUS TUF GAMING B650-PLUS WIFI"), "https://www.asus.com/searchresult?searchType=support&searchKey=TUF%20GAMING%20B650-PLUS%20WIFI");
+        assert_eq!(amd("ASRock B650M-HDV/M.2"), "https://www.asrock.com/mb/AMD/B650M-HDVM.2/index.asp#Download");
+        assert_eq!(board_url("ASRock B760M Pro RS/D4", Vendor::Intel), "https://www.asrock.com/mb/Intel/B760M%20Pro%20RSD4/index.asp#Download");
+        assert!(amd("").starts_with("https://www.bing.com/") && board_fallback("Biostar B450MH").is_none());
     }
 
     /// Network test, only with FERROTUNE_NET_TEST=1.
