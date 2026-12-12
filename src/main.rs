@@ -523,23 +523,7 @@ fn main() -> Result<(), slint::PlatformError> {
             catalog.iter().filter(|t| t.oneclick && t.unavailable(&hw).is_none() && tweaks::status(t) != Status::Applied).cloned().collect()
         }
     };
-    // Interrupts already pinned (by the precise search or by hand) are a measured choice: one click keeps them.
-    let pinned = autoaffinity::gpu_pinned();
-    ui.set_oc_aa(pinned.is_none());
-    ui.set_oc_aa_note(
-        pinned
-            .as_ref()
-            .map(|c| {
-                format!(
-                    "{} {}: {}",
-                    l("Прерывания уже настроены, видеокарта на CPU", "Interrupts are already set, GPU on CPU"),
-                    c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "),
-                    l("кнопка их не трогает. Поставь галочку, только если хочешь перемерить быстрым способом.", "the button leaves them alone. Tick this only to re-measure the quick way.")
-                )
-            })
-            .unwrap_or_default()
-            .into(),
-    );
+    irq_page::show_pinned(&ui);
     let oc_describe = {
         let oc_list = oc_list.clone();
         move |ui: &AppWindow| {

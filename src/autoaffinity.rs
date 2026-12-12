@@ -4,7 +4,8 @@
 //!    interleaved rounds (so heat and boost drift hit every core equally). With a per-core
 //!    Curve Optimizer (CoTuner) the cores really do differ.
 //! 2. The latency meter measures how much DPC/ISR work each core already carries.
-//! 3. Score = speed, minus a penalty for existing interrupt load. Core 0 is skipped:
+//! 3. Score = speed, minus a penalty for existing interrupt load; differences within the noise are
+//!    ignored, so repeated runs agree. Core 0 is skipped:
 //!    Windows does most of its own work there.
 //! 4. Only physical cores are used: the first thread of each core (CPU 2, 4, 6...), never the
 //!    SMT sibling. GPU → best core; if the second best is just as good (a tie), the GPU gets
@@ -155,6 +156,30 @@ fn pick_gpu(devs: &[Device]) -> Option<Device> {
     gpus.iter().copied().find(|d| discrete(d)).or(gpus.first().copied()).cloned()
 }
 
+/// Speed gaps below this (percent) are measurement noise.
+const SPEED_NOISE: f64 = 2.0;
+/// DPC/ISR load below this (percent of a core) is background noise.
+const LOAD_NOISE: f64 = 0.5;
+
+/// Rank the measured cores. The same PC must get the same answer every time, also when the devices
+/// already sit on their new cores, so only differences above the noise count.
+fn rank(cores: &mut [Core], latency: &Report) {
+    let top = cores.iter().map(|c| c.score).fold(0.0, f64::max).max(1e-9);
+    for c in cores.iter_mut() {
+        let first = c.logical[0] as usize;
+        // Load from the devices being moved does not count: it leaves with them.
+        c.irq_load = c.logical.iter().map(|&cpu| latency.cpu_percent_without(cpu as usize, MOVED)).sum();
+        // Their interrupts also cut into the speed test on the core they sit on now: give that time back,
+        // but no more than the fastest core has (the two measurements are not taken at the same moment).
+        let moved = (latency.cpu_percent(first) - latency.cpu_percent_without(first, MOVED)).clamp(0.0, 20.0);
+        c.score = (c.score / (1.0 - moved / 100.0)).min(top);
+        let slower = ((1.0 - c.score / top) * 100.0 - SPEED_NOISE).max(0.0);
+        // Equal cores: Windows' own preferred-core ranking (CPPC, the factory per-core quality)
+        // decides, 0.5 per class step. Every 1% of existing DPC/ISR load above the noise costs 2.
+        c.rank = 100.0 - slower + c.sched_class as f64 * 0.5 - (c.irq_load - LOAD_NOISE).max(0.0) * 2.0;
+    }
+}
+
 /// Measure and decide. `progress(text, 0..1)`. Does not change anything.
 pub fn plan(latency_secs: u64, cancel: &AtomicBool, mut progress: impl FnMut(String, f32)) -> Result<Plan, String> {
     let mut cores = topology();
@@ -188,15 +213,7 @@ pub fn plan(latency_secs: u64, cancel: &AtomicBool, mut progress: impl FnMut(Str
             Report::default()
         }
     };
-    let top = cores.iter().map(|c| c.score).fold(0.0, f64::max).max(1e-9);
-    for c in &mut cores {
-        // Load from the devices being moved does not count: it leaves with them.
-        c.irq_load = c.logical.iter().map(|&cpu| latency.cpu_percent_without(cpu as usize, MOVED)).sum();
-        // Speed differences between cores are small (1-3%), so Windows' own preferred-core
-        // ranking (CPPC, from the factory per-core quality) breaks ties: +0.5% per class step.
-        // Every 1% of existing DPC/ISR load costs 2%.
-        c.rank = c.score / top * 100.0 + c.sched_class as f64 * 0.5 - c.irq_load * 2.0;
-    }
+    rank(&mut cores, &latency);
     let mut order: Vec<usize> = (0..cores.len()).filter(|&i| cores[i].index != cores[0].index).collect();
     // Hybrid Intel: only performance cores (highest efficiency class) are candidates.
     let pclass = cores.iter().map(|c| c.efficiency).max().unwrap_or(0);
@@ -238,7 +255,7 @@ pub fn is_input(d: &Device) -> bool {
 }
 
 /// Drivers of the devices AutoAffinity moves (GPU, USB input), lower-case prefixes.
-const MOVED: &[&str] = &["nvlddmkm", "amdkmdag", "atikmdag", "igdkmd", "dxgkrnl", "usbxhci", "ucx01000", "usbport", "hidclass", "hidusb", "mouclass", "kbdclass"];
+const MOVED: &[&str] = &["nvlddmkm", "amdkmdag", "atikmdag", "igdkmd", "dxgkrnl", "usbxhci", "ucx01000", "wdf01000", "usbport", "hidclass", "hidusb", "mouclass", "kbdclass"];
 
 /// Rank points within which two cores count as equally good.
 const TIE: f64 = 1.0;
@@ -629,11 +646,7 @@ fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(
         Err(_) if cancel.load(Ordering::SeqCst) => return Err(l("Отменено", "Cancelled").into()),
         Err(_) => Report::default(),
     };
-    let top = cores.iter().map(|c| c.score).fold(0.0, f64::max).max(1e-9);
-    for c in &mut cores {
-        c.irq_load = c.logical.iter().map(|&cpu| latency.cpu_percent_without(cpu as usize, MOVED)).sum();
-        c.rank = c.score / top * 100.0 + c.sched_class as f64 * 0.5 - c.irq_load * 2.0;
-    }
+    rank(&mut cores, &latency);
     Ok((cores, latency))
 }
 
@@ -800,5 +813,50 @@ mod tests {
             eprintln!("mouse on: {} ({:?})", d.name, d.usb_children);
         }
     }
-}
 
+    /// Noise and the place where the GPU sits now must not change the ranking.
+    #[test]
+    fn rank_is_stable() {
+        // (first CPU, class, speed, GPU load %, other load %): numbers from real runs.
+        let order = |v: &[(u32, u8, f64, f64, f64)]| -> Vec<u32> {
+            let mut cores: Vec<Core> = v
+                .iter()
+                .enumerate()
+                .map(|(i, &(cpu, class, speed, _, _))| Core { index: i, logical: vec![cpu], sched_class: class, efficiency: 0, score: speed, irq_load: 0.0, rank: 0.0 })
+                .collect();
+            let n = v.iter().map(|x| x.0).max().unwrap() as usize + 1;
+            let mut r = Report { secs: 10.0, cpus: vec![Default::default(); n], cpu_modules: vec![Default::default(); n], ..Default::default() };
+            for &(cpu, _, _, gpu, other) in v {
+                r.cpus[cpu as usize].dpc_ms = (gpu + other) * 100.0;
+                r.cpu_modules[cpu as usize].insert("nvlddmkm.sys".into(), gpu * 100.0);
+                r.cpu_modules[cpu as usize].insert("storport.sys".into(), other * 100.0);
+            }
+            rank(&mut cores, &r);
+            cores.sort_by(|a, b| b.rank.total_cmp(&a.rank));
+            cores.iter().map(|c| c.logical[0]).collect()
+        };
+        let on6 = order(&[(6, 3, 155.8, 2.2, 0.04), (8, 0, 158.9, 0.0, 0.0), (10, 2, 158.9, 0.0, 0.01)]);
+        let on10 = order(&[(6, 3, 158.9, 0.0, 0.04), (8, 0, 158.8, 0.0, 0.0), (10, 2, 155.4, 2.4, 0.02)]);
+        assert_eq!(on6, [6, 10, 8]);
+        assert_eq!(on6, on10);
+        // A really slower or really busy core still loses.
+        assert_eq!(order(&[(2, 1, 150.0, 0.0, 0.0), (4, 1, 158.0, 0.0, 0.0)]), [4, 2]);
+        assert_eq!(order(&[(2, 1, 158.0, 0.0, 3.0), (4, 1, 157.0, 0.0, 0.0)]), [4, 2]);
+    }
+
+    /// Read-only: how much the quick plan changes from run to run. `cargo test plan_repeat -- --ignored --nocapture` as administrator.
+    #[test]
+    #[ignore]
+    fn plan_repeat() {
+        for n in 0..5 {
+            let p = plan(10, &AtomicBool::new(false), |_, _| {}).unwrap();
+            eprintln!("run {n}: gpu {:?} usb {:?} game {:?}", p.gpu.as_ref().map(|g| &g.1), p.mice.iter().map(|m| &m.1).collect::<Vec<_>>(), p.game);
+            for c in &p.cores {
+                let mut m: Vec<(String, f64)> = c.logical.iter().flat_map(|&i| p.latency.cpu_modules.get(i as usize).into_iter().flatten()).map(|(k, v)| (k.clone(), *v)).collect();
+                m.sort_by(|a, b| b.1.total_cmp(&a.1));
+                m.truncate(5);
+                eprintln!("  cpu {:>2} class {} speed {:.1} irq {:.3}% rank {:.2} {m:.1?}", c.target(), c.sched_class, c.score, c.irq_load, c.rank);
+            }
+        }
+    }
+}

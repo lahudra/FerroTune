@@ -207,7 +207,33 @@ pub fn setup(ui: &AppWindow, threads: usize) {
         ui.on_irq_reload(move || {
             let mut s = st.borrow_mut();
             reload(&mut s);
-            rebuild(&weak.unwrap(), &mut s);
+            let ui = weak.unwrap();
+            rebuild(&ui, &mut s);
+            show_pinned(&ui);
         });
     }
+}
+
+/// One click's interrupts checkbox. Interrupts already pinned (by AutoAffinity, the precise search or
+/// by hand) are a choice: one click keeps them. Called after every change, not only at start.
+pub fn show_pinned(ui: &AppWindow) {
+    let pinned = crate::autoaffinity::gpu_pinned();
+    let note: slint::SharedString = pinned
+        .as_ref()
+        .map(|c| {
+            format!(
+                "{} {}: {}",
+                l("Прерывания уже настроены, видеокарта на CPU", "Interrupts are already set, GPU on CPU"),
+                c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "),
+                l("кнопка их не трогает. Поставь галочку, только если хочешь перемерить быстрым способом.", "the button leaves them alone. Tick this only to re-measure the quick way.")
+            )
+        })
+        .unwrap_or_default()
+        .into();
+    // Same state as before: the user's own tick stays.
+    if ui.get_oc_aa_note() == note {
+        return;
+    }
+    ui.set_oc_aa(pinned.is_none());
+    ui.set_oc_aa_note(note);
 }
