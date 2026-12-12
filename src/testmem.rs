@@ -98,6 +98,7 @@ pub fn ensure(mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
         true
     })?;
     use sha2::Digest;
+    use std::os::windows::process::CommandExt;
     let hash: String = sha2::Sha256::digest(std::fs::read(&archive).map_err(|e| e.to_string())?).iter().map(|b| format!("{b:02x}")).collect();
     if hash != SHA256 {
         let _ = std::fs::remove_file(&archive);
@@ -111,6 +112,7 @@ pub fn ensure(mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
         .arg(&archive)
         .arg("-C")
         .arg(&dir)
+        .creation_flags(0x0800_0000) // no console window over FerroTune
         .output()
         .map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&archive);

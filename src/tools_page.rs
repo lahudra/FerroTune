@@ -72,8 +72,8 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
                         let maker = s.map(|x| x.module_maker.clone()).unwrap_or_else(|| if m.maker == "Unknown" { String::new() } else { m.maker.clone() });
                         let chip = s.map(|x| format!("{} {} · ", l("чипы", "chips"), x.chip_maker)).unwrap_or_default();
                         RamMod {
+                            sub: format!("{chip}{}{} · {} MT/s", if maker.is_empty() { String::new() } else { format!("{} · ", m.part) }, m.slot, m.running).into(),
                             title: format!("{} {} {}", if maker.is_empty() { m.part.clone() } else { maker }, m.gb, l("ГБ", "GB")).into(),
-                            sub: format!("{chip}{} · {} · {} MT/s", m.part, m.slot, m.running).into(),
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -92,7 +92,7 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
                             total,
                             l("ГБ", "GB"),
                             t.channels,
-                            l("канала", "channels"),
+                            crate::sys::plural(t.channels, ["канал", "канала", "каналов"], ["channel", "channels"]),
                             if t.cmd2t { "2T" } else { "1T" },
                             if t.gdm { l("вкл", "on") } else { l("выкл", "off") }
                         )
@@ -126,7 +126,7 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
                     }
                     ui.set_ram_clk(ModelRc::new(VecModel::from(clk)));
                     // EXPO / XMP check by the speed in the kit's part number.
-                    let rated = mods.iter().filter_map(|m| crate::ram::rated_from_part(&m.part)).max();
+                    let rated = mods.iter().filter_map(|m| crate::ram::rated_from_part(&m.part, t.ddr5)).max();
                     ui.set_ram_warn(match rated {
                         Some(r) if t.rate + 100 < r => format!(
                             "{} {} MT/s, {} {r}. {}",
@@ -400,10 +400,11 @@ fn deb_summary(ui: &AppWindow) {
     );
 }
 
-fn deb_scan(weak: slint::Weak<AppWindow>) {
+/// List what is installed; `done` is the status text shown afterwards (the result of a removal).
+fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
     if let Some(ui) = weak.upgrade() {
         ui.set_deb_busy(true);
-        ui.set_deb_status(l("Ищу установленные приложения…", "Looking for installed apps…").into());
+        ui.set_deb_status(if done.is_empty() { l("Ищу установленные приложения…", "Looking for installed apps…").into() } else { done.as_str().into() });
     }
     std::thread::spawn(move || {
         let found = debloat::installed();
@@ -431,11 +432,15 @@ fn deb_scan(weak: slint::Weak<AppWindow>) {
                             AppRow {
                                 idx: f.idx as i32,
                                 title: l(a.title_ru, a.title_en).into(),
-                                desc: l(a.desc_ru, a.desc_en).into(),
+                                desc: if f.used {
+                                    format!("{} {}", l("Похоже, ты им пользуешься, поэтому галочка снята.", "Looks like you use it, so it is not ticked."), l(a.desc_ru, a.desc_en)).into()
+                                } else {
+                                    l(a.desc_ru, a.desc_en).into()
+                                },
                                 size: human_size(f.bytes).into(),
                                 group: g,
                                 head: head.into(),
-                                on: a.default_on(),
+                                on: a.default_on() && !f.used,
                             }
                         })
                         .collect();
@@ -454,7 +459,7 @@ fn deb_scan(weak: slint::Weak<AppWindow>) {
                     )));
                     DEB_GONE.with(|g| *g.borrow_mut() = gone.into_iter().map(|(_, p)| p).collect());
                     deb_summary(&ui);
-                    ui.set_deb_status(if n == 0 && !onedrive { l("Мусора не найдено ✓", "No bloat found ✓").into() } else { SharedString::new() });
+                    ui.set_deb_status(if !done.is_empty() { done.into() } else if n == 0 && !onedrive { l("Мусора не найдено ✓", "No bloat found ✓").into() } else { SharedString::new() });
                 }
                 Err(e) => ui.set_deb_status(e.into()),
             }
@@ -551,10 +556,7 @@ fn setup_debloat(ui: &AppWindow) {
                     format!("{} {done}/{total} · {}", l("Удалено", "Removed"), errors.join(" | "))
                 };
                 let w2 = weak.clone();
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    deb_scan(w2);
-                    ui.set_deb_status(msg.into());
-                });
+                let _ = weak.upgrade_in_event_loop(move |_| deb_scan(w2, msg));
             });
         });
     }
@@ -562,7 +564,7 @@ fn setup_debloat(ui: &AppWindow) {
         let weak = ui.as_weak();
         ui.on_deb_onedrive_changed(move || deb_summary(&weak.unwrap()));
     }
-    deb_scan(ui.as_weak());
+    deb_scan(ui.as_weak(), String::new());
 }
 
 // ───────────────────────────── autostart (our own Autoruns) ─────────────────────────────
@@ -630,7 +632,9 @@ fn auto_load(weak: slint::Weak<AppWindow>, full: AutoList) {
     // Items are not sent through the event loop closure (Rc lives on the UI thread): poll the channel.
     AUTO_TIMER.with(|timer| timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
         if let Ok(v) = rx.try_recv() {
-            let flagged = v.iter().filter(|i| !i.flag.is_empty()).count();
+            // Only what the user can actually see in the lists.
+            let names: Vec<String> = v.iter().filter(|i| !i.flag.is_empty() && !i.windows).map(|i| i.name.clone()).collect();
+            let flagged = names.len();
             let hidden = v.iter().filter(|i| i.windows).count();
             *full2.borrow_mut() = v;
             if let Some(ui) = weak2.upgrade() {
@@ -642,7 +646,7 @@ fn auto_load(weak: slint::Weak<AppWindow>, full: AutoList) {
                         l("Записей:", "Entries:"),
                         full2.borrow().len(),
                         l("из них Windows:", "Windows' own:"),
-                        if flagged > 0 { format!(". {} {flagged}", l("Стоит посмотреть:", "Worth a look:")) } else { String::new() }
+                        if flagged > 0 { format!(". {} {flagged} ({}{})", l("Стоит посмотреть:", "Worth a look:"), names[..flagged.min(3)].join(", "), if flagged > 3 { "…" } else { "" }) } else { String::new() }
                     )
                     .into(),
                 );

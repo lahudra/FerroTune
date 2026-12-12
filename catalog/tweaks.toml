@@ -11,7 +11,9 @@
 # restart:  none | explorer | logoff | reboot
 # level:    safe | advanced | risky (lowers protection on purpose: red, asks first)
 # special:  power | timer | hibernate | defender | dxprefs | shadercache (extra work in src/special.rs)
-# extra:    (on a registry op) written on apply, not required to count as applied
+# extra:    (on a registry op or a service) written on apply, not required to count as applied
+# absent_ok: (on a registry op) a missing value already means the wanted state (Windows' default)
+# same_as:  (on a registry op) other places where Windows or a policy keeps the same switch
 # oneclick: true = part of "Optimize in one click" (safe for everyone, no feature people may need is lost)
 # with:     ids of tweaks applied together with this one
 # tags:     what it does for the user: fps | input | smooth | aim | privacy | background | look | comfort | junk | stable | disk
@@ -33,10 +35,12 @@ title_ru = "Отключить телеметрию"
 desc_en = "Turns off Connected User Experiences (DiagTrack), the advertising ID, tailored experiences, inking/typing data collection and feedback prompts."
 desc_ru = "Выключает службу телеметрии DiagTrack, рекламный ID, «персональные рекомендации», сбор данных ввода и рукописного текста, запросы отзывов."
 reg = [
-  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 } },
+  # The group policy; the second place is the one older FerroTune versions and other tools write.
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 }, same_as = [{ hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 } }] },
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 }, extra = true },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo', name = "Enabled", value = { type = "Dword", data = 0 } },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Privacy', name = "TailoredExperiencesWithDiagnosticDataEnabled", value = { type = "Dword", data = 0 } },
-  { hive = "HKCU", path = 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy', name = "HasAccepted", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy', name = "HasAccepted", value = { type = "Dword", data = 0 }, absent_ok = true },
   { hive = "HKCU", path = 'Software\Microsoft\Input\TIPC', name = "Enabled", value = { type = "Dword", data = 0 } },
   { hive = "HKCU", path = 'Software\Microsoft\InputPersonalization', name = "RestrictImplicitInkCollection", value = { type = "Dword", data = 1 } },
   { hive = "HKCU", path = 'Software\Microsoft\InputPersonalization', name = "RestrictImplicitTextCollection", value = { type = "Dword", data = 1 } },
@@ -111,15 +115,17 @@ desc_en = "Denies location access to apps and stops the geolocation service. Wea
 desc_ru = "Запрещает приложениям доступ к местоположению и выключает службу геолокации. Погода и «Поиск устройства» не будут знать, где ты."
 reg = [
   { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location', name = "Value", value = { type = "Sz", data = "Deny" }, undo = { type = "Sz", data = "Allow" } },
-  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}', name = "SensorPermissionState", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
-  { hive = "HKLM", path = 'SYSTEM\Maps', name = "AutoUpdateEnabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  # The value above is the switch in Settings: with it off no app gets a location. The rest comes along.
+  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}', name = "SensorPermissionState", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 }, extra = true },
+  { hive = "HKLM", path = 'SYSTEM\Maps', name = "AutoUpdateEnabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 }, extra = true },
 ]
 svc = [
-  { name = "lfsvc", start = "Disabled", undo = "Manual" },
+  { name = "lfsvc", start = "Disabled", undo = "Manual", extra = true },
 ]
 
 [[tweak]]
 id = "delivery_optimization"
+special = "delivery"
 oneclick = true
 tags = ["background"]
 common = true
@@ -147,7 +153,7 @@ title_ru = "Не ставить «фирменные» приложения ус
 desc_en = "Windows stops downloading extra apps and ads when you plug in a new device (for example a monitor or mouse)."
 desc_ru = "Windows перестаёт сама скачивать дополнительные приложения и рекламу, когда подключаешь новое устройство, например монитор или мышь."
 reg = [
-  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\Device Metadata', name = "PreventDeviceMetadataFromNetwork", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\Device Metadata', name = "PreventDeviceMetadataFromNetwork", value = { type = "Dword", data = 1 }, same_as = [{ hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata', name = "PreventDeviceMetadataFromNetwork", value = { type = "Dword", data = 1 } }] },
 ]
 
 [[tweak]]
@@ -180,8 +186,8 @@ desc_en = "Turns off \"Enhance pointer precision\": the cursor moves exactly as 
 desc_ru = "Выключает «Повышенную точность установки указателя»: курсор двигается ровно настолько, насколько двигается рука. Прицел в играх становится стабильнее."
 reg = [
   { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseSpeed", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "1" } },
-  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold1", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "6" } },
-  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold2", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "10" } },
+  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold1", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "6" }, extra = true },
+  { hive = "HKCU", path = 'Control Panel\Mouse', name = "MouseThreshold2", value = { type = "Sz", data = "0" }, undo = { type = "Sz", data = "10" }, extra = true },
 ]
 
 [[tweak]]
@@ -196,7 +202,7 @@ title_ru = "Отключить фоновую запись игр"
 desc_en = "Stops Xbox Game Bar from recording gameplay in the background, which costs some FPS. Screenshots with Win+Alt+PrtScn still work."
 desc_ru = "Xbox Game Bar перестаёт записывать игру в фоне, а эта запись отнимает немного FPS. Скриншоты через Win+Alt+PrtScn работают."
 reg = [
-  { hive = "HKCU", path = 'System\GameConfigStore', name = "GameDVR_Enabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'System\GameConfigStore', name = "GameDVR_Enabled", value = { type = "Dword", data = 0 }, undo = { type = "Dword", data = 1 }, same_as = [{ hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\GameDVR', name = "AllowGameDVR", value = { type = "Dword", data = 0 } }] },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\GameDVR', name = "AppCaptureEnabled", value = { type = "Dword", data = 0 }, extra = true },
 ]
 
@@ -212,12 +218,13 @@ title_ru = "Включить игровой режим"
 desc_en = "Windows Game Mode pauses updates and background work while a game runs. It is on by default, this turns it back on if something disabled it."
 desc_ru = "Игровой режим Windows притормаживает обновления и фоновые задачи, пока идёт игра. По умолчанию он включён, твик возвращает его, если что-то его выключило."
 reg = [
-  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AllowAutoGameMode", value = { type = "Dword", data = 1 } },
-  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AutoGameModeEnabled", value = { type = "Dword", data = 1 } },
+  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AllowAutoGameMode", value = { type = "Dword", data = 1 }, absent_ok = true },
+  { hive = "HKCU", path = 'Software\Microsoft\GameBar', name = "AutoGameModeEnabled", value = { type = "Dword", data = 1 }, absent_ok = true },
 ]
 
 [[tweak]]
 id = "sticky_keys"
+special = "sticky"
 oneclick = true
 tags = ["comfort"]
 category = "gaming"
@@ -362,6 +369,7 @@ reg = [
 
 [[tweak]]
 id = "animations_off"
+special = "animations"
 tags = ["look"]
 category = "interface"
 level = "safe"
@@ -460,7 +468,7 @@ desc_en = "Maps updates and Storage Service no longer start with Windows. They s
 desc_ru = "Службы обновления карт и хранилища больше не стартуют вместе с Windows. Если они понадобятся, Windows запустит их сама."
 svc = [
   { name = "MapsBroker", start = "Manual", undo = "AutomaticDelayed" },
-  { name = "StorSvc", start = "Manual", undo = "Automatic" },
+  { name = "StorSvc", start = "Manual", undo = "AutomaticDelayed" },
 ]
 
 [[tweak]]
@@ -535,8 +543,8 @@ svc = [
   { name = "WSearch", start = "Disabled", undo = "AutomaticDelayed" },
 ]
 reg = [
-  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Search', name = "SearchboxTaskbarMode", value = { type = "Dword", data = 0 } },
-  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\SearchSettings', name = "IsDynamicSearchBoxEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Search', name = "SearchboxTaskbarMode", value = { type = "Dword", data = 0 }, extra = true },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\SearchSettings', name = "IsDynamicSearchBoxEnabled", value = { type = "Dword", data = 0 }, extra = true },
 ]
 
 [[tweak]]
@@ -584,8 +592,9 @@ reg = [
   { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Services\Sense', name = "Start", value = { type = "Dword", data = 4 }, undo = { type = "Dword", data = 3 } },
 ]
 svc = [
-  { name = "WSearch", start = "Disabled", undo = "AutomaticDelayed" },
-  { name = "SysMain", start = "Disabled", undo = "Automatic" },
+  # extra: the state of this tweak is the state of Defender, the two services have tweaks of their own.
+  { name = "WSearch", start = "Disabled", undo = "AutomaticDelayed", extra = true },
+  { name = "SysMain", start = "Disabled", undo = "Automatic", extra = true },
 ]
 
 [[tweak]]

@@ -55,6 +55,7 @@ pub struct Device {
 const DEVPKEY_NAME: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
 const DEVPKEY_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
 const DEVPKEY_CLASS: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 9 };
+const DEVPKEY_DRIVER: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 11 };
 const DEVPKEY_BUS_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x540b947e_8b40_45bc_a8a2_6a0b894cbda2), pid: 4 };
 const DEVPKEY_INT_SUPPORT: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 14 };
 const DEVPKEY_INT_MAX: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 15 };
@@ -85,6 +86,64 @@ fn prop_string(dev: u32, key: &DEVPROPKEY) -> Option<String> {
 fn prop_u32(dev: u32, key: &DEVPROPKEY) -> Option<u32> {
     let b = prop_bytes(dev, key)?;
     Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+}
+
+/// A device that is in the PC right now (removed cards and boards leave entries in the registry).
+pub struct Node {
+    pub instance: String,
+    pub name: String,
+    pub class: String,
+    /// Driver key under Control\Class: "{4d36e968-...}\0000".
+    pub driver: String,
+}
+
+pub fn present() -> Vec<Node> {
+    let mut root = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut root, std::ptr::null(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    walk(root, &mut |dev| {
+        out.push(Node {
+            instance: instance_id(dev),
+            name: prop_string(dev, &DEVPKEY_NAME).or_else(|| prop_string(dev, &DEVPKEY_DESC)).unwrap_or_default(),
+            class: prop_string(dev, &DEVPKEY_CLASS).unwrap_or_default(),
+            driver: prop_string(dev, &DEVPKEY_DRIVER).unwrap_or_default(),
+        })
+    });
+    out
+}
+
+/// Class subkeys ("0000") of the graphics cards in the PC right now.
+pub fn display_keys() -> Vec<String> {
+    present()
+        .into_iter()
+        .filter(|n| n.class.eq_ignore_ascii_case("display"))
+        .filter_map(|n| n.driver.rsplit_once('\\').map(|(_, k)| k.to_string()))
+        .collect()
+}
+
+/// The interrupt tweak of a device that is not connected any more, to put its values back.
+/// None when Windows has no trace of it: nothing to restore.
+pub fn gone_tweak(instance: &str) -> Option<Tweak> {
+    if !reg::key_exists(Hive::Hklm, &format!(r"SYSTEM\CurrentControlSet\Enum\{instance}")) {
+        return None;
+    }
+    let dev = Device {
+        instance: instance.to_string(),
+        name: instance.to_string(),
+        kind: Kind::Other,
+        msi_capable: false,
+        msix_capable: false,
+        max_messages: 0,
+        msi_active: false,
+        irq_count: 0,
+        usb_children: vec![],
+        has_mouse: false,
+        has_keyboard: false,
+        settings: Settings::default(),
+    };
+    Some(as_tweak(&dev, &Settings::default()))
 }
 
 fn instance_id(dev: u32) -> String {
@@ -235,7 +294,7 @@ pub fn restart_device(instance: &str) -> Result<(), String> {
             return Ok(());
         }
     }
-    Err(format!("{instance}: {} ({})", crate::sys::l("устройство не запустилось после перезапуска", "device did not start again after the restart"), String::from_utf8_lossy(&out.stdout).trim()))
+    Err(format!("{instance}: {} ({})", crate::sys::l("устройство не запустилось после перезапуска", "device did not start again after the restart"), crate::sys::console_text(&out.stdout).trim()))
 }
 
 /// All PCI devices that use interrupts, plus the USB devices under each controller.
@@ -324,6 +383,8 @@ pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
         value,
         undo: None,
         extra: false,
+        absent_ok: false,
+        same_as: Vec::new(),
     };
     Tweak {
         id: format!("irq:{}", dev.instance),
@@ -353,6 +414,13 @@ pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_cards() {
+        let keys = display_keys();
+        assert!(!keys.is_empty() && keys.iter().all(|k| k.len() == 4), "{keys:?}");
+        assert!(gone_tweak(r"PCI\VEN_DEAD&DEV_BEEF\0").is_none());
+    }
 
     #[test]
     fn list_devices() {

@@ -137,6 +137,8 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                     ui.set_am_progress(if ok { 1.0 } else { 0.0 });
                     ui.set_am_status(msg.into());
                     update_cache(&ui);
+                    // "Windows does not install drivers" may have been switched on: show it on the Tweaks page.
+                    crate::reload_rows(&ui);
                 });
             });
         });

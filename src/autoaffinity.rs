@@ -13,8 +13,11 @@
 //!
 //! Applied through the interrupt engine (`irq::as_tweak`): journaled, exact undo, reboot.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::irq::{self, Device, Kind, Settings};
 use crate::latency::{self, Report};
@@ -276,7 +279,7 @@ pub fn undo() -> Result<usize, String> {
 
 // ───────────────────────────── precise mode ─────────────────────────────
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CoreBench {
     /// None = the settings the PC had before (reference run).
     pub core: Option<usize>,
@@ -407,15 +410,378 @@ pub fn precise_verdict(runs: &[CoreBench]) -> String {
     }
 }
 
-/// Put the GPU's interrupts on the given cores (from the precise search). Journaled, needs a reboot.
-pub fn apply_gpu(cpus: &[u32]) -> Result<(), String> {
-    let gpu = pick_gpu(&irq::devices()).ok_or(l("Видеокарта не найдена", "No GPU found"))?;
-    tweaks::apply(&irq::as_tweak(&gpu, &want(&gpu, cpus)), &Journal::default())
+// ───────────────────────────── full precise search ─────────────────────────────
+//
+// It restarts the graphics driver, which takes down any window drawn on the GPU, FerroTune's own
+// included. So it runs as `ferrotune --aa-search` in a console window (drawn without the GPU), the
+// main window closes meanwhile, and the result is handed over in a file.
+
+/// %ProgramData%\FerroTune\<name> (admin-only folder).
+fn data_file(name: &str) -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var("ProgramData").ok()?).join("FerroTune");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join(name))
+}
+
+/// What the background search hands to the window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SearchOut {
+    pub error: String,
+    pub runs: Vec<CoreBench>,
+    pub note: String,
+    /// The advice is to leave the current setting. (Results saved without this field are ignored.)
+    pub keep: bool,
+    /// (device instance, what it is, CPUs)
+    pub assign: Vec<(String, String, Vec<u32>)>,
+}
+
+pub fn search_path() -> Option<PathBuf> {
+    data_file("aa-search.json")
+}
+
+pub fn save_search(out: &SearchOut) {
+    if let (Some(p), Ok(s)) = (search_path(), serde_json::to_string(out)) {
+        let _ = std::fs::write(p, s);
+    }
+}
+
+pub fn load_search() -> Option<SearchOut> {
+    serde_json::from_slice(&std::fs::read(search_path()?).ok()?).ok()
+}
+
+impl SearchOut {
+    pub fn from_full(r: &FullResult) -> SearchOut {
+        let mut assign = Vec::new();
+        if let Some((d, c)) = &r.plan.gpu {
+            assign.push((d.instance.clone(), format!("{} ({})", l("Видеокарта", "GPU"), d.name), c.clone()));
+        }
+        for (d, c) in &r.plan.mice {
+            let what = if d.usb_children.is_empty() { d.name.clone() } else { d.usb_children.join(", ") };
+            assign.push((d.instance.clone(), format!("{}: {what}", l("USB-контроллер", "USB controller")), c.clone()));
+        }
+        SearchOut { error: String::new(), runs: r.runs.clone(), note: r.note.clone(), keep: r.keep, assign }
+    }
+}
+
+/// Apply a search result (journaled; takes effect after a reboot).
+pub fn apply_assign(assign: &[(String, String, Vec<u32>)]) -> Result<usize, String> {
+    let devs = irq::devices();
+    let j = Journal::default();
+    let mut n = 0;
+    for (inst, what, cpus) in assign {
+        let dev = devs.iter().find(|d| &d.instance == inst).ok_or_else(|| format!("{what}: {}", l("устройство не найдено", "device not found")))?;
+        tweaks::apply(&irq::as_tweak(dev, &want(dev, cpus)), &j).map_err(|e| format!("{what}: {e}"))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+pub const SEARCH_FLAG: &str = "--aa-search";
+
+static CANCEL: AtomicBool = AtomicBool::new(false);
+
+unsafe extern "system" fn on_ctrl(_: u32) -> i32 {
+    CANCEL.store(true, Ordering::SeqCst);
+    1 // handled: the search stops at the next step and puts the GPU back
+}
+
+/// Body of `ferrotune --aa-search <secs>`: run, hand the result over, reopen the window.
+pub fn run_search(secs: u64) -> i32 {
+    unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    println!("{}", l(
+        "Точный подбор аффинити. Окно FerroTune закрыто, чтобы не упасть при перезапуске видеодрайвера; когда подбор закончится, оно откроется само с результатом.\nЭкран будет мигать. Остановить: Ctrl+C (исходная настройка вернётся).\n",
+        "Precise affinity search. The FerroTune window is closed so a graphics driver restart cannot take it down; it reopens with the result when the search ends.\nThe screen will blink. Stop: Ctrl+C (the original setting comes back).\n",
+    ));
+    let game = crate::gamescan::load().map(|g| g.game_cores).unwrap_or_default();
+    let mut last = String::new();
+    let r = precise_full(secs, &game, &CANCEL, |t, p| {
+        if t != last {
+            println!("[{:>3.0}%] {t}", p * 100.0);
+            last = t;
+        }
+    });
+    let out = match &r {
+        Ok(full) => SearchOut::from_full(full),
+        Err(e) => SearchOut { error: e.clone(), ..Default::default() },
+    };
+    save_search(&out);
+    match &r {
+        Ok(full) => println!("\n{}\n", full.note),
+        Err(e) => println!("\n{e}\n"),
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe).args(["--page", "10"]).spawn();
+    }
+    println!("{}", l("Результат открыт в FerroTune. Это окно закроется через 15 секунд.", "The result is open in FerroTune. This window closes in 15 seconds."));
+    std::thread::sleep(Duration::from_secs(15));
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// The GPU's setting from before a search, until the search has put it back.
+#[derive(Serialize, Deserialize)]
+struct Marker {
+    pid: u32,
+    instance: String,
+    msi: Option<bool>,
+    priority: u32,
+    cpus: u64,
+    had_journal: bool,
+}
+
+fn save_marker(m: &Marker) {
+    if let (Some(p), Ok(s)) = (data_file("aa-restore.json"), serde_json::to_string(m)) {
+        let _ = std::fs::write(p, s);
+    }
+}
+
+fn clear_marker() {
+    if let Some(p) = data_file("aa-restore.json") {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == 259 // STILL_ACTIVE
+    }
+}
+
+/// A search that was cut off (console closed, power loss) left the GPU on a test core: put it back.
+pub fn recover_interrupted() -> Option<String> {
+    let p = data_file("aa-restore.json")?;
+    let m: Marker = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+    if process_alive(m.pid) {
+        return None; // still running
+    }
+    let devs = irq::devices();
+    let gpu = devs.iter().find(|d| d.instance == m.instance)?;
+    let original = Settings { msi: m.msi, priority: m.priority, cpus: m.cpus };
+    let t = irq::as_tweak(gpu, &original);
+    let j = Journal::default();
+    if !m.had_journal && !j.has(&t.id) {
+        // Cut off before the first test core: the setting was never touched.
+        let _ = std::fs::remove_file(&p);
+        return None;
+    }
+    let r = if m.had_journal { tweaks::apply(&t, &j) } else { tweaks::undo(&t, &j) };
+    let _ = std::fs::remove_file(&p);
+    Some(match r {
+        Ok(()) => l(
+            "Прошлый подбор прервался: исходная настройка видеокарты возвращена, заработает после перезагрузки.",
+            "The last search was cut off: the GPU's original setting is back, after a reboot.",
+        )
+        .into(),
+        Err(e) => format!("{}: {e}", l("Прошлый подбор прервался, вернуть настройку не вышло", "The last search was cut off and the setting could not be restored")),
+    })
+}
+
+/// Result of the full search: the plan to apply, the GPU benchmark runs (best first) and why.
+pub struct FullResult {
+    pub plan: Plan,
+    pub runs: Vec<CoreBench>,
+    pub note: String,
+    /// Nothing beat the current setting by more than the noise.
+    pub keep: bool,
+}
+
+/// Control runs further apart than this (percent) mean the conditions changed during the search.
+const UNSTABLE: f64 = 3.0;
+
+/// (gain of `low1` over the current setting, noise), percent. The better control run is the reference:
+/// the other one can only be lower because something got in the way.
+fn compare(refs: &[f64], low1: f64) -> (f64, f64) {
+    let hi = refs.iter().copied().fold(0.0, f64::max).max(1e-9);
+    let lo = refs.iter().copied().fold(hi, f64::min);
+    ((low1 / hi - 1.0) * 100.0, ((1.0 - lo / hi) * 100.0).max(1.0))
+}
+
+/// Rank cores like `plan` does, but with more speed rounds (the precise search can afford them).
+fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(String, f32), share: f32) -> Result<(Vec<Core>, Report), String> {
+    let mut cores = topology();
+    const ROUNDS: usize = 5;
+    let total = ROUNDS * cores.len();
+    let mut best = vec![0f64; cores.len()];
+    for r in 0..ROUNDS {
+        for (i, c) in cores.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(l("Отменено", "Cancelled").into());
+            }
+            let done = r * cores.len() + i;
+            progress(format!("{} {} ({}/{total})", l("Скан ядер: скорость ядра", "Core scan: speed of core"), c.index, done + 1), share * 0.6 * done as f32 / total as f32);
+            best[i] = best[i].max(bench_on(c.logical[0], 400));
+        }
+    }
+    for (c, s) in cores.iter_mut().zip(best) {
+        c.score = s;
+    }
+    progress(format!("{} ({latency_secs} {})…", l("Скан ядер: фоновые прерывания", "Core scan: background interrupts"), l("сек", "s")), share * 0.7);
+    let latency = match latency::measure(latency_secs, cancel) {
+        Ok(r) => r,
+        Err(_) if cancel.load(Ordering::SeqCst) => return Err(l("Отменено", "Cancelled").into()),
+        Err(_) => Report::default(),
+    };
+    let top = cores.iter().map(|c| c.score).fold(0.0, f64::max).max(1e-9);
+    for c in &mut cores {
+        c.irq_load = c.logical.iter().map(|&cpu| latency.cpu_percent_without(cpu as usize, MOVED)).sum();
+        c.rank = c.score / top * 100.0 + c.sched_class as f64 * 0.5 - c.irq_load * 2.0;
+    }
+    Ok((cores, latency))
+}
+
+/// Full precise search: core scan, the game's own cores kept free (from `gamescan`), the GPU benchmarked
+/// on every free core and on the best pair (at most 2 cores), then one core each for the USB controllers
+/// with the mouse / keyboard. The GPU's original setting is restored at the end; nothing is applied.
+pub fn precise_full(secs: u64, game_cores: &[usize], cancel: &AtomicBool, mut progress: impl FnMut(String, f32)) -> Result<FullResult, String> {
+    let devs = irq::devices();
+    let gpu = pick_gpu(&devs).ok_or(l("Видеокарта не найдена", "No GPU found"))?;
+    let inputs: Vec<Device> = devs.iter().filter(|d| is_input(d)).cloned().collect();
+    let (cores, latency) = rank_cores(10, cancel, &mut progress, 0.2)?;
+    if cores.len() < 3 {
+        return Err(l("Нужно хотя бы 3 ядра.", "Needs at least 3 cores.").into());
+    }
+    // Candidates: physical cores except core 0 (Windows' own) and, on hybrid CPUs, only performance cores.
+    let pclass = cores.iter().map(|c| c.efficiency).max().unwrap_or(0);
+    let mut free: Vec<usize> = (0..cores.len()).filter(|&i| cores[i].index != 0 && cores[i].efficiency == pclass).collect();
+    // The game's cores stay free, unless that leaves too few for the GPU and the controllers:
+    // then the least loaded game cores come back.
+    let need = 1 + inputs.len();
+    let mut kept_for_game: Vec<usize> = game_cores.to_vec();
+    while free.iter().filter(|i| !kept_for_game.contains(&cores[**i].index)).count() < need && !kept_for_game.is_empty() {
+        kept_for_game.pop();
+    }
+    free.retain(|i| !kept_for_game.contains(&cores[*i].index));
+    free.sort_by(|&a, &b| cores[b].rank.total_cmp(&cores[a].rank));
+
+    // GPU: every free core in turn, then the two best together.
+    let j = Journal::default();
+    let original = gpu.settings.clone();
+    let had_journal = j.has(&irq::as_tweak(&gpu, &original).id);
+    let total = free.len() + 3;
+    let mut runs = Vec::new();
+    progress(l("Видеокарта: замер с текущей настройкой…", "GPU: measuring the current setting…").into(), 0.25);
+    runs.push(CoreBench { core: None, cpu: None, cpu2: None, result: crate::bench::run_child(secs)? });
+    // If this process dies mid-test, the next FerroTune start puts the GPU back from this note.
+    save_marker(&Marker { pid: std::process::id(), instance: gpu.instance.clone(), msi: original.msi, priority: original.priority, cpus: original.cpus, had_journal });
+    let step = |n: usize| 0.25 + 0.7 * n as f32 / total as f32;
+    let result = (|| -> Result<(), String> {
+        for (n, &i) in free.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(l("Отменено", "Cancelled").into());
+            }
+            let (idx, cpu) = (cores[i].index, cores[i].target());
+            progress(format!("{} {idx} (CPU {cpu}): {}", l("Видеокарта на ядре", "GPU on core"), l("перезапуск видеодрайвера…", "restarting the graphics driver…")), step(n + 1));
+            tweaks::apply(&irq::as_tweak(&gpu, &want(&gpu, &[cpu])), &j)?;
+            irq::restart_device(&gpu.instance)?;
+            progress(format!("{} {idx} (CPU {cpu}): {}", l("Видеокарта на ядре", "GPU on core"), l("бенчмарк…", "benchmark…")), step(n + 1));
+            runs.push(CoreBench { core: Some(idx), cpu: Some(cpu), cpu2: None, result: crate::bench::run_child(secs)? });
+        }
+        let mut singles: Vec<&CoreBench> = runs.iter().filter(|r| r.cpu.is_some()).collect();
+        singles.sort_by(|a, b| b.result.low1.total_cmp(&a.result.low1));
+        if let [a, b, ..] = singles.as_slice() {
+            let (c1, c2) = (a.cpu.unwrap_or(0), b.cpu.unwrap_or(0));
+            if cancel.load(Ordering::SeqCst) {
+                return Err(l("Отменено", "Cancelled").into());
+            }
+            progress(format!("CPU {c1} + CPU {c2}: {}", l("перезапуск видеодрайвера…", "restarting the graphics driver…")), step(total - 1));
+            tweaks::apply(&irq::as_tweak(&gpu, &want(&gpu, &[c1, c2])), &j)?;
+            irq::restart_device(&gpu.instance)?;
+            progress(format!("CPU {c1} + CPU {c2}: {}", l("бенчмарк…", "benchmark…")), step(total - 1));
+            let result = crate::bench::run_child(secs)?;
+            runs.push(CoreBench { core: None, cpu: Some(c1), cpu2: Some(c2), result });
+        }
+        Ok(())
+    })();
+    progress(l("Возвращаю исходную настройку видеокарты…", "Restoring the GPU's original setting…").into(), 0.96);
+    let restore = if had_journal { tweaks::apply(&irq::as_tweak(&gpu, &original), &j) } else { tweaks::undo(&irq::as_tweak(&gpu, &original), &j) };
+    let restart = irq::restart_device(&gpu.instance);
+    if restore.is_ok() {
+        clear_marker();
+    }
+    result?;
+    restore?;
+    restart.map_err(|e| format!("{e}. {}", l("Перезагрузи ПК.", "Restart the PC.")))?;
+    progress(l("Контрольный замер с исходной настройкой…", "Control run with the original setting…").into(), 0.98);
+    runs.push(CoreBench { core: None, cpu: None, cpu2: None, result: crate::bench::run_child(secs)? });
+
+    // A pair has to beat the best single by more than the noise seen in the control runs.
+    let refs: Vec<f64> = runs.iter().filter(|r| r.cpu.is_none()).map(|r| r.result.low1).collect();
+    let (_, noise) = compare(&refs, 0.0);
+    let best_single = runs.iter().filter(|r| r.cpu.is_some() && r.cpu2.is_none()).max_by(|a, b| a.result.low1.total_cmp(&b.result.low1));
+    let pair = runs.iter().find(|r| r.cpu2.is_some());
+    let chosen = match (best_single, pair) {
+        (Some(s), Some(p)) if p.result.low1 > s.result.low1 * (1.0 + noise / 100.0) => p,
+        (Some(s), _) => s,
+        _ => return Err(l("Замеры не получились.", "The runs failed.").into()),
+    };
+    let gpu_cpus = chosen.cpus();
+    let (gain, _) = compare(&refs, chosen.result.low1);
+    let keep = gain <= noise;
+
+    // USB controllers with the mouse / keyboard: one core each, the best free ones not taken by the GPU.
+    let rest: Vec<usize> = free.iter().copied().filter(|&i| !gpu_cpus.contains(&cores[i].target())).collect();
+    let mice: Vec<(Device, Vec<u32>)> = inputs
+        .iter()
+        .enumerate()
+        .filter_map(|(n, d)| rest.get(n).or(rest.last()).or(free.last()).map(|&i| (d.clone(), vec![cores[i].target()])))
+        .collect();
+
+    let game_txt = if kept_for_game.is_empty() {
+        l("Ядра игры не заданы: сначала можно сделать скан игры.", "No game cores given: you can scan the game first.").to_string()
+    } else {
+        format!(
+            "{} {}.",
+            l("Ядра игры не трогаем:", "The game's cores are left alone:"),
+            kept_for_game.iter().map(|i| format!("{} {i}", l("ядро", "core"))).collect::<Vec<_>>().join(", ")
+        )
+    };
+    let numbers = format!(
+        "{} {}: {gain:+.1}% {}, {} {noise:.1}%.",
+        l("Лучший вариант для видеокарты,", "Best option for the GPU,"),
+        chosen.label(),
+        l("по 1% low к нынешней настройке", "in 1% low over the current setting"),
+        l("погрешность", "noise")
+    );
+    let advice = if keep {
+        l("Разница в пределах погрешности: оставь как есть.", "The difference is within the noise: leave it as it is.")
+    } else {
+        l("Разница больше погрешности: можно применять.", "The difference is above the noise: worth applying.")
+    };
+    let shaky = if noise > UNSTABLE {
+        l(
+            " Контрольные замеры до и после сильно разошлись: мешал прогрев или что-то в фоне. Закрой лишнее и повтори.",
+            " The control runs before and after differ a lot: heat or something in the background got in the way. Close everything else and repeat.",
+        )
+    } else {
+        ""
+    };
+    let note = format!("{advice} {numbers}{shaky} {game_txt}");
+    runs.sort_by(|a, b| b.result.low1.total_cmp(&a.result.low1).then(b.result.low01.total_cmp(&a.result.low01)));
+    progress(l("Готово", "Done").into(), 1.0);
+    let game = kept_for_game;
+    Ok(FullResult { plan: Plan { cores, gpu: Some((gpu, gpu_cpus)), mice, game, latency }, runs, note, keep })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verdict_numbers() {
+        // A real search: every core alike, the last control run 8% lower on the same setting.
+        let (gain, noise) = compare(&[218.86, 200.67], 219.51);
+        assert!((gain - 0.3).abs() < 0.05 && (noise - 8.3).abs() < 0.1, "{gain} {noise}");
+        let (gain, noise) = compare(&[200.0, 199.8], 210.0);
+        assert!(gain > noise && noise == 1.0, "{gain} {noise}");
+    }
 
     #[test]
     fn topology_and_bench() {

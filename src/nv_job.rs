@@ -67,7 +67,7 @@ fn create_task() -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(format!("{} {}", l("Не удалось создать задачу автозапуска:", "Could not create the autostart task:"), String::from_utf8_lossy(&out.stderr).trim()))
+        Err(format!("{} {}", l("Не удалось создать задачу автозапуска:", "Could not create the autostart task:"), crate::sys::console_text(&out.stderr).trim()))
     }
 }
 
@@ -91,6 +91,11 @@ pub fn start(mut job: Job) -> Result<String, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         Command::new(exe).arg(FLAG).creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
         return Ok(l("Установка идёт в отдельном окне.", "The install runs in its own window.").into());
+    }
+    // On battery Windows does not start the task that installs the new driver after the restart.
+    let mut power: windows_sys::Win32::System::Power::SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    if unsafe { windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut power) } != 0 && power.ACLineStatus == 0 {
+        return Err(l("Подключи зарядку: с DDU драйвер ставится после перезагрузки, от батареи Windows её не продолжит.", "Plug in the charger: with DDU the driver is installed after a restart, and Windows will not continue on battery.").into());
     }
     // Windows must not put its own driver on the card between the clean and our install.
     if let Some(t) = no_wu_tweak() {
@@ -159,7 +164,7 @@ fn dyn_tweak(id: &str, title: &str, reg: Vec<RegOp>) -> Tweak {
 }
 
 fn op(path: String, name: &str, value: Value) -> RegOp {
-    RegOp { hive: Hive::Hklm, path, name: name.into(), value: Some(value), undo: None, extra: false }
+    RegOp { hive: Hive::Hklm, path, name: name.into(), value: Some(value), undo: None, extra: false, absent_ok: false, same_as: Vec::new() }
 }
 
 /// HDCP off: `RMHdcpKeyglobZero = 1` in the NVIDIA display adapter's driver key

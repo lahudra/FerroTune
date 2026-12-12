@@ -223,6 +223,7 @@ pub fn setup(ui: &AppWindow) {
                 .into(),
             );
             ui.invoke_irq_reload();
+            ui.invoke_ua_refresh();
         });
     }
     {
@@ -238,6 +239,7 @@ pub fn setup(ui: &AppWindow) {
                 .into(),
             );
             ui.invoke_irq_reload();
+            ui.invoke_ua_refresh();
         });
     }
 }
@@ -271,54 +273,97 @@ pub fn setup_precise(ui: &AppWindow) {
         let cancel = cancel.clone();
         ui.on_pb_cancel(move || cancel.store(true, Ordering::SeqCst));
     }
+    // Step 1: where does the game run (read-only).
     {
         let (weak, cancel) = (ui.as_weak(), cancel.clone());
-        ui.on_pb_run(move || {
+        ui.on_gs_run(move || {
             let ui = weak.unwrap();
-            let secs = ui.get_pb_secs().clamp(5, 60) as u64;
             cancel.store(false, Ordering::SeqCst);
-            ui.set_pb_busy(true);
-            ui.set_pb_progress(0.0);
+            ui.set_gs_busy(true);
+            ui.set_gs_progress(0.0);
             let (weak, cancel) = (weak.clone(), cancel.clone());
             std::thread::spawn(move || {
                 let w = weak.clone();
-                let r = autoaffinity::precise(secs, &cancel, move |text, p| {
+                let r = crate::gamescan::scan(90, 30, &cancel, move |text, p| {
                     let _ = w.upgrade_in_event_loop(move |ui| {
-                        ui.set_pb_status(text.into());
-                        ui.set_pb_progress(p);
+                        ui.set_gs_status(text.into());
+                        ui.set_gs_progress(p);
                     });
                 });
                 let _ = weak.upgrade_in_event_loop(move |ui| {
-                    ui.set_pb_busy(false);
+                    ui.set_gs_busy(false);
                     match r {
-                        Ok(runs) => {
-                            show_bench(&ui, &runs);
-                            ui.set_pb_status(format!("{} {}", l("Готово, исходная настройка возвращена.", "Done, the original setting is back."), autoaffinity::precise_verdict(&runs)).into());
+                        Ok(g) => {
+                            ui.set_gs_summary(g.summary().into());
+                            ui.set_gs_status(l("Готово. Теперь закрой игру и запусти подбор ниже.", "Done. Now close the game and start the search below.").into());
                         }
-                        Err(e) => ui.set_pb_status(e.into()),
+                        Err(e) => ui.set_gs_status(e.into()),
                     }
                 });
             });
+        });
+    }
+    // Step 2: runs as a separate console process (a graphics driver restart would take this window down).
+    {
+        let weak = ui.as_weak();
+        ui.on_pb_run(move || {
+            let ui = weak.unwrap();
+            let secs = ui.get_pb_secs().clamp(5, 60) as u64;
+            if let Some(p) = autoaffinity::search_path() {
+                let _ = std::fs::remove_file(p);
+            }
+            use std::os::windows::process::CommandExt;
+            let started = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe).args([autoaffinity::SEARCH_FLAG, &secs.to_string()]).creation_flags(0x0000_0010).spawn()
+            });
+            match started {
+                Ok(_) => {
+                    let _ = ui.hide();
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => ui.set_pb_status(e.to_string().into()),
+            }
         });
     }
     {
         let weak = ui.as_weak();
         ui.on_pb_apply(move || {
             let ui = weak.unwrap();
-            let best = ui.get_pb_best().to_string();
-            let cpus: Vec<u32> = best.split('+').filter_map(|x| x.trim().parse().ok()).collect();
-            if cpus.is_empty() {
-                return;
-            }
+            let Some(out) = autoaffinity::load_search() else { return };
             ui.set_pb_status(
-                match autoaffinity::apply_gpu(&cpus) {
-                    Ok(()) => format!("✓ {} CPU {best}. {}", l("Видеокарта поставлена на", "GPU set to"), l("Заработает после перезагрузки.", "Takes effect after a reboot.")),
+                match autoaffinity::apply_assign(&out.assign) {
+                    Ok(n) => {
+                        if let Some(p) = autoaffinity::search_path() {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        ui.set_pb_best(SharedString::new());
+                        format!("✓ {} {n}. {}", l("Сохранено устройств:", "Devices saved:"), l("Заработает после перезагрузки. Вернуть: «Сбросить» на вкладке «Прерывания» или «Откатить всё».", "Takes effect after a reboot. Undo: Reset on the Interrupts page or Undo everything."))
+                    }
                     Err(e) => e,
                 }
                 .into(),
             );
             ui.invoke_irq_reload();
+            ui.invoke_ua_refresh();
         });
+    }
+    // The result of a search that just finished (the window was reopened by it).
+    if let Some(out) = autoaffinity::load_search() {
+        if out.error.is_empty() {
+            show_bench(ui, &out.runs);
+            ui.set_pb_plan(out.assign.iter().map(|(_, what, cpus)| format!("{what} → {}", cpus.iter().map(|c| format!("CPU {c}")).collect::<Vec<_>>().join(" + "))).collect::<Vec<_>>().join("\n").into());
+            ui.set_pb_best(l("применить", "apply").into());
+            ui.set_pb_keep(out.keep);
+            ui.set_pb_status(format!("{} {}", l("Подбор закончен, исходная настройка возвращена.", "The search is done, the original setting is back."), out.note).into());
+        } else {
+            ui.set_pb_status(out.error.into());
+            if let Some(p) = autoaffinity::search_path() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    if let Some(g) = crate::gamescan::load() {
+        ui.set_gs_summary(g.summary().into());
     }
 }
 

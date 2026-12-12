@@ -646,6 +646,7 @@ export component AppWindow inherits Window {
     in property <string> status-text;
     in property <bool> busy;
     in property <bool> elevated: true;
+    in property <bool> other-account;
     in property <[DrvRow]> drv-rows;
     in property <bool> ram-ryzen;
     in property <string> ram-status;
@@ -693,6 +694,13 @@ export component AppWindow inherits Window {
     in property <bool> oc-done;
     callback oc-run();
     callback oc-refresh();
+    // Undo everything from the journal
+    in property <int> ua-count;
+    in-out property <bool> ua-confirm;
+    in property <bool> ua-busy;
+    in property <string> ua-status;
+    callback undo-all();
+    callback ua-refresh();
     // Game benchmark
     in property <bool> gb-busy;
     in property <bool> gb-has;
@@ -858,9 +866,16 @@ export component AppWindow inherits Window {
     in property <string> pb-status;
     in-out property <int> pb-secs: 20;
     in property <string> pb-best;
+    in property <bool> pb-keep; // the advice is to leave the current setting
     callback pb-run();
     callback pb-cancel();
     callback pb-apply();
+    in property <string> pb-plan;
+    in property <bool> gs-busy;
+    in property <float> gs-progress;
+    in property <string> gs-status;
+    in property <string> gs-summary;
+    callback gs-run();
     callback aa-run();
     callback aa-apply();
     callback aa-undo();
@@ -945,6 +960,16 @@ export component AppWindow inherits Window {
                 }
             }
 
+            if root.other-account : Rectangle {
+                height: 40px;
+                background: C.warn.with-alpha(0.12);
+                Text {
+                    text: L.t("FerroTune запущен от другой учётной записи (администратора). Личные настройки и приложения изменятся у неё, а не у тебя.",
+                              "FerroTune runs under another account (the administrator's). Personal settings and apps will change there, not in yours.");
+                    color: C.warn; font-size: 12px;
+                }
+            }
+
             // Overview
             if root.page == 0 : ScrollView {
               VerticalLayout {
@@ -1005,6 +1030,45 @@ export component AppWindow inherits Window {
                         if root.oc-aa-note != "" : Text { text: root.oc-aa-note; color: root.oc-aa ? C.warn : C.dim; font-size: 12px; wrap: word-wrap; }
                         if root.oc-busy : HeatBar { value: root.oc-progress; busy: true; }
                         if root.oc-status != "" : Text { text: root.oc-status; color: root.oc-warn ? C.warn : root.oc-done ? C.ok : C.dim; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+                // Undo everything FerroTune changed.
+                if root.ua-count > 0 || root.ua-status != "" : Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 16px;
+                            VerticalLayout {
+                                spacing: 4px; horizontal-stretch: 1;
+                                Text { text: L.t("Вернуть всё как было", "Put everything back"); color: C.text; font-size: 15px; font-weight: 700; }
+                                Text {
+                                    text: root.ua-count > 0
+                                        ? L.t("В журнале изменений FerroTune: ", "Changes in FerroTune's journal: ") + root.ua-count + L.t(". Кнопка вернёт каждое ровно к тому, что было до программы: твики, службы, план питания, прерывания.", ". The button puts each one back exactly as it was before the program: tweaks, services, power plan, interrupts.")
+                                        : L.t("Журнал пуст: FerroTune сейчас ничего не меняет в системе.", "The journal is empty: FerroTune changes nothing in the system now.");
+                                    color: C.dim; font-size: 12px; wrap: word-wrap;
+                                }
+                            }
+                            if !root.ua-confirm : Btn {
+                                text: L.t("Откатить всё", "Undo everything");
+                                enabled: root.elevated && !root.ua-busy && root.ua-count > 0 && !root.oc-busy;
+                                clicked => { root.ua-confirm = true; }
+                            }
+                        }
+                        if root.ua-confirm : VerticalLayout {
+                            spacing: 10px;
+                            Text {
+                                text: L.t("Точно? Выключатся все твики FerroTune и вернётся прежняя раскладка прерываний. Потом нужна перезагрузка.", "Sure? Every FerroTune tweak is switched off and the old interrupt layout comes back. A restart is needed afterwards.");
+                                color: C.warn; font-size: 12px; wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Btn { text: L.t("Да, откатить всё", "Yes, undo everything"); primary: true; clicked => { root.undo-all(); } }
+                                Btn { text: L.t("Отмена", "Cancel"); clicked => { root.ua-confirm = false; } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                        }
+                        if root.ua-busy : HeatBar { value: 0.5; busy: true; }
+                        if root.ua-status != "" : Text { text: root.ua-status; color: C.ok; font-size: 12px; wrap: word-wrap; }
                     }
                 }
                 // Game benchmark: the before / after number people want to see.
@@ -1958,7 +2022,9 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.auto-rows.length == 0 && !root.auto-loading : Text {
-                            text: root.auto-search != "" ? L.t("Ничего не найдено.", "Nothing found.") : L.t("Здесь пусто: ничего лишнего не запускается.", "Empty: nothing extra starts here.");
+                            text: root.auto-search != "" ? L.t("Ничего не найдено.", "Nothing found.")
+                                : !root.elevated && root.auto-tab == 1 ? L.t("Задачи Планировщика видны только с правами администратора.", "Scheduled tasks are only visible with admin rights.")
+                                : L.t("Здесь пусто: ничего лишнего не запускается.", "Empty: nothing extra starts here.");
                             color: C.dim; font-size: 13px;
                         }
                     }
@@ -2218,13 +2284,36 @@ export component AppWindow inherits Window {
                         padding: 18px; spacing: 12px;
                         HorizontalLayout {
                             spacing: 10px;
-                            Text { text: L.t("Точный подбор для видеокарты", "Precise GPU core search"); color: C.text; font-size: 16px; font-weight: 700; vertical-alignment: center; }
+                            Text { text: L.t("Точный подбор аффинити", "Precise affinity search"); color: C.text; font-size: 16px; font-weight: 700; vertical-alignment: center; }
                             Badge { text: L.t("по плавности, 1% low", "by smoothness, 1% low"); fg: C.accent2; }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         Text {
-                            text: L.t("Прерывания видеокарты по очереди ставятся на каждое физическое ядро (кроме 0), видеодрайвер перезапускается штатно через Windows, и на каждом ядре идёт свой бенчмарк, как в CS: сотни FPS, много вызовов отрисовки, перестрелки и смоки, без V-Sync. Потом проверяется пара из двух лучших ядер: одно или два, решает замер. Побеждает не средний FPS, а плавность: 1% и 0.1% low. Сначала замер с текущей настройкой для сравнения, в конце она возвращается сама. Экран будет мигать при перезапуске драйвера: закрой игры и всё важное. При сбое драйвера настройка откатывается.",
-                                      "The GPU's interrupts go to each physical core in turn (except 0), the graphics driver is restarted through Windows, and each core gets a CS-like benchmark: hundreds of FPS, many draw calls, fights and smokes, no V-Sync. Then the two best cores are tested as a pair: one or two is decided by measurement. The winner is not the average FPS but smoothness: 1% and 0.1% lows. First a run with the current setting for reference; it is restored at the end. The screen blinks on each driver restart: close games and anything important. If the driver fails, the setting is rolled back.");
+                            text: L.t("Два шага. Сначала FerroTune смотрит, на каких ядрах работает твоя игра: их прерывания не займут. Потом сканирует ядра (скорость и фоновые прерывания), ставит видеокарту по очереди на каждое свободное ядро и на пару из двух лучших и меряет плавность. Видеокарте достаётся одно или два ядра, по замеру, а USB-контроллерам с мышью и клавиатурой — по одному из оставшихся лучших. Ничего не применяется, пока не нажмёшь «Применить».",
+                                      "Two steps. First FerroTune looks at which cores your game runs on: interrupts will stay off them. Then it scans the cores (speed and background interrupts), puts the GPU on every free core in turn and on the best pair, and measures smoothness. The GPU gets one or two cores, by measurement; the USB controllers with the mouse and keyboard get one of the remaining best cores each. Nothing is applied until you press Apply.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        // Step 1: game scan
+                        Text { text: L.t("1. Где работает игра", "1. Where the game runs"); color: C.text; font-size: 13px; font-weight: 700; }
+                        Text {
+                            text: L.t("Запусти игру (в CS2 подойдёт карта для бенчмарка или матч с ботами), нажми «Сканировать игру» и сразу переключись в неё. 30 секунд играй как обычно, FerroTune только смотрит загрузку ядер.",
+                                      "Start the game (in CS2 a benchmark map or a bot match is fine), press Scan the game and switch to it right away. Play as usual for 30 seconds; FerroTune only watches the per-core load.");
+                            color: C.dim; font-size: 12px; wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Btn { text: L.t("Сканировать игру", "Scan the game"); primary: root.gs-summary == ""; enabled: !root.gs-busy && !root.pb-busy; clicked => { root.gs-run(); } }
+                            if root.gs-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.pb-cancel(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.gs-busy || root.gs-progress > 0 : HeatBar { value: root.gs-progress; busy: root.gs-busy; }
+                        if root.gs-status != "" : Text { text: root.gs-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                        if root.gs-summary != "" : Text { text: root.gs-summary; color: C.ok; font-size: 13px; font-weight: 700; wrap: word-wrap; }
+                        // Step 2: core scan and GPU / USB search
+                        Text { text: L.t("2. Подбор ядер", "2. Core search"); color: C.text; font-size: 13px; font-weight: 700; }
+                        Text {
+                            text: L.t("Закрой игры и всё важное: экран будет мигать при каждом перезапуске видеодрайвера. На время подбора окно FerroTune закроется, а ход подбора будет в чёрном окне консоли; в конце FerroTune откроется сам с результатом. Сначала замер с текущей настройкой, в конце она возвращается сама, и ещё один контрольный замер: по нему видно погрешность. Пара ядер для видеокарты выбирается, только если она лучше одного ядра больше чем на погрешность.",
+                                      "Close games and anything important: the screen blinks on every graphics driver restart. During the search the FerroTune window closes and the progress shows in a console window; FerroTune reopens with the result at the end. First a run with the current setting; it is restored at the end, followed by a control run that shows the noise. The GPU gets a pair of cores only if the pair beats one core by more than the noise.");
                             color: C.dim; font-size: 12px; wrap: word-wrap;
                         }
                         HorizontalLayout {
@@ -2234,13 +2323,21 @@ export component AppWindow inherits Window {
                             Seg { text: "20 " + L.t("сек", "s"); active: root.pb-secs == 20; clicked => { root.pb-secs = 20; } }
                             Seg { text: "40 " + L.t("сек", "s"); active: root.pb-secs == 40; clicked => { root.pb-secs = 40; } }
                             Rectangle { width: 8px; }
-                            Btn { text: L.t("Запустить", "Start"); primary: root.pb-best == ""; enabled: !root.pb-busy && !root.aa-busy && !root.lat-busy && root.elevated; clicked => { root.pb-run(); } }
+                            Btn { text: L.t("Подобрать", "Search"); primary: root.pb-best == "" && root.gs-summary != ""; enabled: !root.pb-busy && !root.gs-busy && !root.aa-busy && !root.lat-busy && root.elevated; clicked => { root.pb-run(); } }
                             if root.pb-busy : Btn { text: L.t("Отмена", "Cancel"); clicked => { root.pb-cancel(); } }
-                            if root.pb-best != "" && !root.pb-busy : Btn { text: L.t("Поставить лучшее: CPU ", "Use the best: CPU ") + root.pb-best; primary: true; enabled: root.elevated; clicked => { root.pb-apply(); } }
+                            if root.pb-best != "" && !root.pb-busy : Btn { text: L.t("Применить", "Apply"); primary: !root.pb-keep; enabled: root.elevated; clicked => { root.pb-apply(); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         if root.pb-busy || root.pb-progress > 0 : HeatBar { value: root.pb-progress; busy: root.pb-busy; }
                         if root.pb-status != "" : Text { text: root.pb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                        if root.pb-plan != "" : Rectangle {
+                            border-radius: 10px; background: C.ok.with-alpha(0.08); border-width: 1px; border-color: C.ok.with-alpha(0.35);
+                            VerticalLayout {
+                                padding: 12px; spacing: 4px;
+                                Text { text: L.t("Что поставит «Применить»", "What Apply sets"); color: C.ok; font-size: 12px; font-weight: 700; }
+                                Text { text: root.pb-plan; color: C.text; font-size: 13px; wrap: word-wrap; }
+                            }
+                        }
                         if root.pb-rows.length > 0 : HorizontalLayout {
                             spacing: 10px;
                             Text { text: ""; horizontal-stretch: 1; }

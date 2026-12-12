@@ -79,12 +79,15 @@ fn maker_name(raw: &str) -> String {
 }
 
 /// The speed written in the kit's part number ("F5-6000J3038F16G" → 6000), if there is one.
-pub fn rated_from_part(part: &str) -> Option<u32> {
+/// Only real kit speeds count: "8266" in Crucial's CT8G4DFS8266 is not one.
+pub fn rated_from_part(part: &str, ddr5: bool) -> Option<u32> {
+    const DDR4: &[u32] = &[2133, 2400, 2666, 2800, 2933, 3000, 3200, 3333, 3400, 3466, 3600, 3733, 3800, 3866, 4000, 4133, 4266, 4400, 4600, 4800, 5000];
+    const DDR5: &[u32] = &[4800, 5200, 5600, 6000, 6200, 6400, 6600, 6800, 7000, 7200, 7600, 7800, 8000, 8200, 8400];
     let digits: Vec<u32> = part
         .split(|c: char| !c.is_ascii_digit())
         .filter(|d| d.len() == 4)
         .filter_map(|d| d.parse().ok())
-        .filter(|v| (2133..=9600).contains(v))
+        .filter(|v| if ddr5 { DDR5 } else { DDR4 }.contains(v))
         .collect();
     digits.into_iter().max()
 }
@@ -340,9 +343,13 @@ pub fn spd() -> Result<Vec<Spd>, String> {
 mod tests {
     #[test]
     fn part_numbers() {
-        assert_eq!(super::rated_from_part("F5-6000J3038F16G"), Some(6000));
-        assert_eq!(super::rated_from_part("CMK32GX5M2B5600C36"), Some(5600));
-        assert_eq!(super::rated_from_part("KF436C16BB/8"), None);
+        assert_eq!(super::rated_from_part("F5-6000J3038F16G", true), Some(6000));
+        assert_eq!(super::rated_from_part("CMK32GX5M2B5600C36", true), Some(5600));
+        assert_eq!(super::rated_from_part("CMK16GX4M2B3200C16", false), Some(3200));
+        assert_eq!(super::rated_from_part("KF436C16BB/8", false), None);
+        // Common kits whose names hold other four-digit numbers.
+        assert_eq!(super::rated_from_part("CT8G4DFS8266", false), None);
+        assert_eq!(super::rated_from_part("M471A5244CB0-CTD", false), None);
         assert_eq!(super::bits(0xABCD_1234, 15, 0), 0x1234);
         assert_eq!(super::bits(0x8000_0000, 31, 31), 1);
         assert_eq!(super::jedec_name(0x80, 0x2C), "Micron");

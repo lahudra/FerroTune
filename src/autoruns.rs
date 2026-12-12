@@ -6,6 +6,7 @@
 //! - sign-in programs: Explorer\StartupApproved, the same bytes Task Manager writes;
 //! - scheduled tasks: `schtasks /change /disable`;
 //! - services: startup type "Disabled", the previous type is remembered;
+//! - Store apps: the same switch as Settings → Apps → Startup;
 //! - Explorer extensions: Windows' own "Shell Extensions\Blocked" list.
 //! Windows' own entries and drivers are shown but cannot be switched off here: a wrong click
 //! there can leave Windows unable to start.
@@ -33,6 +34,8 @@ pub enum Kind {
     Task(String),
     Service(String),
     ShellExt(String),
+    /// A Store app's startup task: its key under HKCU, the value is `State`.
+    StoreTask(String),
     /// Autoruns' way: the value / key lives in `parent` when on and in `parent\AutorunsDisabled` when off.
     Moved { hive: Hive, parent: String, name: String, key: bool },
     ReadOnly,
@@ -89,34 +92,144 @@ fn win_dir() -> PathBuf {
 /// Program or driver file from a command line / ImagePath:
 /// `"C:\x\a.exe" -arg`, `C:\x\a.exe -arg`, `\SystemRoot\System32\drivers\x.sys`, `\??\C:\x.sys`, `system32\x.sys`.
 pub fn image_of(raw: &str) -> Option<PathBuf> {
+    split_command(raw).map(|(p, _)| p)
+}
+
+/// The program of a command line (full path) and its arguments.
+fn split_command(raw: &str) -> Option<(PathBuf, String)> {
+    const EXT: &[&str] = &[".exe", ".sys", ".dll", ".com", ".scr", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".ps1", ".hta", ".cpl", ".pif"];
     let s = expand_env(raw.trim());
     let s = s.strip_prefix(r"\??\").unwrap_or(&s).to_string();
-    let path = if let Some(r) = s.strip_prefix('"') {
-        r.split('"').next()?.to_string()
+    let (path, rest) = if let Some(r) = s.strip_prefix('"') {
+        let (p, rest) = r.split_once('"').unwrap_or((r, ""));
+        (p.to_string(), rest.to_string())
     } else {
-        let low = s.to_lowercase();
-        let end = [".exe", ".sys", ".dll", ".com", ".scr"].iter().filter_map(|e| low.find(e).map(|i| i + e.len())).min().unwrap_or(s.len());
-        s[..end].trim().to_string()
+        // The first extension that ends a word: "C:\foo.company\a b.exe -x" is a b.exe, not "C:\foo.com".
+        let low = s.to_ascii_lowercase();
+        let end = EXT
+            .iter()
+            .flat_map(|e| low.match_indices(e).map(|(i, m)| i + m.len()))
+            .filter(|&e| low[e..].chars().next().is_none_or(|c| c.is_whitespace() || c == ',' || c == '"'))
+            .min()
+            // No extension ("cmd /c ..."): the first word, unless it is a path with spaces.
+            .unwrap_or_else(|| if low.contains('\\') { s.len() } else { low.find(char::is_whitespace).unwrap_or(s.len()) });
+        (s[..end].trim().to_string(), s[end..].to_string())
     };
     if path.is_empty() {
         return None;
     }
-    let low = path.to_lowercase();
-    let p = if let Some(r) = low.strip_prefix(r"\systemroot\") {
-        win_dir().join(&path[path.len() - r.len()..])
+    let low = path.to_ascii_lowercase();
+    let p = if low.starts_with(r"\systemroot\") {
+        win_dir().join(&path[r"\systemroot\".len()..])
     } else if low.starts_with(r"system32\") || low.starts_with(r"syswow64\") {
         win_dir().join(&path)
     } else {
         PathBuf::from(&path)
     };
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        Some(win_dir().join("System32").join(p))
+    let p = if p.is_absolute() { p } else { find_program(&path) };
+    Some((p, rest.trim().to_string()))
+}
+
+/// A bare name ("explorer.exe", "cmd") the way Windows looks it up: System32, Windows, PATH.
+fn find_program(name: &str) -> PathBuf {
+    let sys = win_dir().join("System32");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = [sys.clone(), win_dir()].into_iter().chain(std::env::split_paths(&path));
+    for d in dirs {
+        for n in [name.to_string(), format!("{name}.exe")] {
+            let p = d.join(&n);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    sys.join(name)
+}
+
+/// Windows programs that only run something else: what matters is their argument.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Host {
+    /// rundll32, regsvr32: load a DLL.
+    Dll,
+    /// cmd, PowerShell, script hosts: run a command or a script.
+    Script,
+}
+
+fn host_of(img: &Path) -> Option<Host> {
+    let name = img.file_stem()?.to_string_lossy().to_ascii_lowercase();
+    match name.as_str() {
+        "rundll32" | "regsvr32" => Some(Host::Dll),
+        "cmd" | "powershell" | "pwsh" | "wscript" | "cscript" | "mshta" | "conhost" | "forfiles" => Some(Host::Script),
+        _ => None,
     }
 }
 
-/// "@%SystemRoot%\system32\x.dll,-100" → the real text.
+/// The DLL in `rundll32 /d "C:\x\a.dll",Entry` (switches skipped).
+fn hosted_dll(args: &str) -> Option<PathBuf> {
+    let mut rest = args.trim_start();
+    while rest.starts_with('/') || rest.starts_with('-') {
+        rest = rest.split_once(char::is_whitespace)?.1.trim_start();
+    }
+    let dll = match rest.strip_prefix('"') {
+        Some(r) => r.split('"').next()?,
+        None => rest.split(',').next()?.trim(),
+    };
+    let dll = expand_env(dll);
+    if dll.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(&dll);
+    Some(if p.is_absolute() {
+        p
+    } else {
+        let p = find_program(&dll);
+        if p.extension().is_none() { p.with_extension("dll") } else { p }
+    })
+}
+
+/// The program a .lnk shortcut starts (from its LinkInfo block; None for shell items and Store apps).
+fn lnk_target(p: &Path) -> Option<PathBuf> {
+    let b = std::fs::read(p).ok()?;
+    let u16_at = |i: usize| b.get(i..i + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize);
+    let u32_at = |i: usize| b.get(i..i + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
+    if u32_at(0)? != 0x4C {
+        return None;
+    }
+    let flags = u32_at(0x14)?;
+    let mut at = 0x4C;
+    if flags & 1 != 0 {
+        at += 2 + u16_at(at)?; // the shell item list
+    }
+    if flags & 2 == 0 {
+        return None;
+    }
+    let (header, info_flags) = (u32_at(at + 4)?, u32_at(at + 8)?);
+    if info_flags & 1 == 0 {
+        return None; // on a network share
+    }
+    let text = if header >= 0x24 {
+        let start = at + u32_at(at + 0x1C)?;
+        let w: Vec<u16> = b.get(start..)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+        String::from_utf16_lossy(&w)
+    } else {
+        let start = at + u32_at(at + 0x10)?;
+        let raw: Vec<u8> = b.get(start..)?.iter().copied().take_while(|&c| c != 0).collect();
+        ansi(&raw)
+    };
+    let p = PathBuf::from(text);
+    p.is_absolute().then_some(p)
+}
+
+fn ansi(b: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_ACP};
+    if b.is_empty() {
+        return String::new();
+    }
+    let mut w = vec![0u16; b.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), w.len() as i32) };
+    String::from_utf16_lossy(&w[..n.max(0) as usize])
+}
+
 /// (CompanyName, FileDescription) from a file's version resource.
 pub fn version_info(p: &Path) -> (String, String) {
     use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
@@ -159,6 +272,7 @@ fn is_os_signer(who: &str) -> bool {
     who == "Microsoft Windows" || who == "Microsoft Windows Publisher"
 }
 
+/// "@%SystemRoot%\system32\x.dll,-100" → the real text.
 fn indirect(s: &str) -> String {
     // Task XML wraps resource strings as $(@file,-id).
     let s = s.strip_prefix("$(").and_then(|r| r.strip_suffix(')')).unwrap_or(s);
@@ -197,7 +311,10 @@ fn logon() -> Vec<Item> {
     let mut out: Vec<Item> = autostart::list()
         .into_iter()
         .map(|e| {
-            let image = e.target.clone();
+            let image = match &e.target {
+                Some(t) => Some(t.clone()),
+                None => lnk_target(Path::new(&e.command)),
+            };
             Item::new(Cat::Logon, e.name.clone(), e.command.clone(), &e.location.clone(), image, e.enabled, Kind::Approved(e))
         })
         .collect();
@@ -214,6 +331,26 @@ fn logon() -> Vec<Item> {
             out.push(Item::new(Cat::Logon, name.clone(), cmd, loc, image, false, Kind::Moved { hive, parent: path.into(), name, key: false }));
         }
     }
+    // Rarer places with the same effect. Switched off the same way: moved to AutorunsDisabled.
+    const RUN_ONCE: &str = r"Software\Microsoft\Windows\CurrentVersion\RunOnce";
+    const POLICY_RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer\Run";
+    for (hive, path, loc) in [
+        (Hive::Hkcu, RUN_ONCE, l("Реестр · один раз при следующем входе", "Registry · once at the next sign-in")),
+        (Hive::Hklm, RUN_ONCE, l("Реестр · один раз при следующем входе · все", "Registry · once at the next sign-in · all users")),
+        (Hive::Hklm, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce", l("Реестр · один раз при следующем входе · 32-бит", "Registry · once at the next sign-in · 32-bit")),
+        (Hive::Hkcu, POLICY_RUN, l("Реестр · политика · пользователь", "Registry · policy · user")),
+        (Hive::Hklm, POLICY_RUN, l("Реестр · политика · все пользователи", "Registry · policy · all users")),
+    ] {
+        for (key, enabled) in [(path.to_string(), true), (format!(r"{path}\{AR_OFF}"), false)] {
+            let Ok(Some(k)) = Key::open(hive, &key, false) else { continue };
+            for name in k.value_names().into_iter().filter(|n| !n.is_empty()) {
+                let cmd = read_str(&k, &name).unwrap_or_default();
+                let image = image_of(&cmd);
+                out.push(Item::new(Cat::Logon, name.clone(), cmd, loc, image, enabled, Kind::Moved { hive, parent: path.into(), name, key: false }));
+            }
+        }
+    }
+    out.extend(store_tasks());
     // Active Setup: runs once for every new user at sign-in. View only.
     for base in [r"SOFTWARE\Microsoft\Active Setup\Installed Components", r"SOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components"] {
         let Ok(Some(root)) = Key::open(Hive::Hklm, base, false) else { continue };
@@ -241,6 +378,52 @@ fn logon() -> Vec<Item> {
         }
     }
     out
+}
+
+const APP_MODEL: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel";
+
+/// Startup tasks of Microsoft Store apps (Settings → Apps → Startup shows them too).
+fn store_tasks() -> Vec<Item> {
+    let mut out = Vec::new();
+    let data = format!(r"{APP_MODEL}\SystemAppData");
+    let Ok(Some(root)) = Key::open(Hive::Hkcu, &data, false) else { return out };
+    // Names of the installed packages: Repository\Packages\<full name>\DisplayName.
+    let repo = format!(r"{APP_MODEL}\Repository\Packages");
+    let packages = Key::open(Hive::Hkcu, &repo, false).ok().flatten().map(|k| k.subkeys()).unwrap_or_default();
+    for family in root.subkeys() {
+        let Ok(Some(app)) = Key::open(Hive::Hkcu, &format!(r"{data}\{family}"), false) else { continue };
+        for task in app.subkeys() {
+            let path = format!(r"{data}\{family}\{task}");
+            let Some(state) = Key::open(Hive::Hkcu, &path, false).ok().flatten().and_then(|k| read_dword(&k, "State")) else { continue };
+            let Some((base, publisher)) = family.rsplit_once('_') else { continue };
+            // Left over from an app that is gone: nothing to start.
+            let Some(full) = packages.iter().find(|p| p.starts_with(&format!("{base}_")) && p.ends_with(&format!("_{publisher}"))) else { continue };
+            let title = crate::reg::read_string(Hive::Hkcu, &format!(r"{repo}\{full}"), "DisplayName").map(|d| indirect(&d)).filter(|d| !d.is_empty() && !d.starts_with("ms-resource")).unwrap_or_else(|| base.rsplit('.').next().unwrap_or(base).to_string());
+            // 0 off, 1 off by the user, 2 on, 3 off by policy, 4 on by policy.
+            let policy = matches!(state, 3 | 4);
+            let mut it = Item::new(
+                Cat::Logon,
+                title,
+                format!("{full} · {task}"),
+                if policy { l("Приложение Microsoft Store · задано политикой", "Microsoft Store app · set by policy") } else { l("Приложение Microsoft Store", "Microsoft Store app") },
+                None,
+                matches!(state, 2 | 4),
+                if policy { Kind::ReadOnly } else { Kind::StoreTask(path) },
+            );
+            it.publisher = "Microsoft Store".into();
+            it.signed = true; // Store packages are always signed, Windows does not install others
+            out.push(it);
+        }
+    }
+    out
+}
+
+fn set_store_task(path: &str, on: bool) -> Result<(), String> {
+    // What the switch in Settings writes: 2 = on, 1 = switched off by the user.
+    if on {
+        crate::reg::write(Hive::Hkcu, path, "UserEnabledStartupOnce", Some(&Value::Dword(1)))?;
+    }
+    crate::reg::write(Hive::Hkcu, path, "State", Some(&Value::Dword(if on { 2 } else { 1 })))
 }
 
 fn set_moved(hive: Hive, parent: &str, name: &str, key: bool, on: bool) -> Result<(), String> {
@@ -293,8 +476,13 @@ fn clsid_dll_wow(clsid: &str) -> Option<PathBuf> {
 // ───────────────────────────── scheduled tasks ─────────────────────────────
 
 fn tag<'a>(xml: &'a str, t: &str) -> Option<&'a str> {
-    let open = format!("<{t}>");
-    let i = xml.find(&open)? + open.len();
+    // <Exec> or <Exec id="...">, but not <Executable>.
+    let open = format!("<{t}");
+    let i = xml.match_indices(&open).find_map(|(i, m)| {
+        let rest = &xml[i + m.len()..];
+        let end = rest.find('>')?;
+        (rest.starts_with('>') || rest.starts_with(char::is_whitespace)).then_some(i + m.len() + end + 1)
+    })?;
     let j = xml[i..].find(&format!("</{t}>"))?;
     Some(&xml[i..i + j])
 }
@@ -358,7 +546,7 @@ fn tasks() -> Vec<Item> {
                     let quoted = if cmd.starts_with('"') { cmd.clone() } else { format!("\"{cmd}\"") };
                     (format!("{cmd} {args}").trim().to_string(), image_of(&quoted))
                 }
-                None if xml.contains("<ComHandler>") => {
+                None if xml.contains("<ComHandler") => {
                     let id = tag(&xml, "ClassId").unwrap_or("").trim().to_string();
                     let dll = clsid_dll(&id);
                     match (&dll, packaged_com(&id)) {
@@ -484,10 +672,14 @@ fn set_service(name: &str, on: bool) -> Result<(), String> {
 const BLOCKED: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked";
 
 fn clsid_dll(clsid: &str) -> Option<PathBuf> {
-    for server in ["InprocServer32", "LocalServer32"] {
-        let Ok(Some(k)) = Key::open(Hive::Hklm, &format!(r"SOFTWARE\Classes\CLSID\{clsid}\{server}"), false) else { continue };
-        if let Some(p) = read_str(&k, "").and_then(|d| image_of(&format!("\"{}\"", expand_env(d.trim_matches('"'))))) {
-            return Some(p);
+    for hive in [Hive::Hklm, Hive::Hkcu] {
+        for server in ["InprocServer32", "LocalServer32"] {
+            let Ok(Some(k)) = Key::open(hive, &format!(r"SOFTWARE\Classes\CLSID\{clsid}\{server}"), false) else { continue };
+            if let Some(d) = read_str(&k, "").filter(|d| !d.trim().is_empty()) {
+                // A library is the whole value; a program may have arguments.
+                let raw = if server == "InprocServer32" { format!("\"{}\"", d.trim_matches('"')) } else { d };
+                return image_of(&raw);
+            }
         }
     }
     None
@@ -511,13 +703,13 @@ fn explorer() -> Vec<Item> {
         (r"SOFTWARE\Classes\Drive\shellex\ContextMenuHandlers", l("меню по правой кнопке · диски", "right-click menu · drives")),
         (r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers", l("значки поверх файлов", "icon overlays")),
     ];
-    for (path, loc) in spots {
-        let Ok(Some(k)) = Key::open(Hive::Hklm, path, false) else { continue };
+    for (hive, path, loc) in spots.into_iter().flat_map(|(p, loc)| [(Hive::Hklm, p, loc), (Hive::Hkcu, p, loc)]) {
+        let Ok(Some(k)) = Key::open(hive, path, false) else { continue };
         for sub in k.subkeys() {
             let clsid = if sub.starts_with('{') {
                 sub.clone()
             } else {
-                match Key::open(Hive::Hklm, &format!(r"{path}\{sub}"), false).ok().flatten().and_then(|s| read_str(&s, "")) {
+                match Key::open(hive, &format!(r"{path}\{sub}"), false).ok().flatten().and_then(|s| read_str(&s, "")) {
                     Some(c) if c.starts_with('{') => c,
                     _ => continue,
                 }
@@ -576,6 +768,25 @@ fn checks() -> Vec<Item> {
         if dlls.trim().is_empty() { l("пусто", "empty").to_string() } else { dlls.clone() },
         (load && !dlls.trim().is_empty()).then_some(l("эти библиотеки грузятся в каждую программу", "these libraries load into every program")),
     ));
+    const SM: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+    if let Some(Value::MultiSz(boot)) = crate::reg::read(Hive::Hklm, SM, "BootExecute") {
+        let odd = boot.iter().map(|b| b.trim()).any(|b| !b.is_empty() && !b.to_lowercase().starts_with("autocheck autochk"));
+        out.push(ok(
+            "BootExecute",
+            boot.join(" · "),
+            odd.then_some(l("программа запускается ещё до Windows: обычно здесь только проверка диска autochk", "a program runs before Windows itself: normally only the autochk disk check is here")),
+        ));
+    }
+    if let Ok(Some(k)) = Key::open(Hive::Hklm, &format!(r"{SM}\AppCertDlls"), false) {
+        for name in k.value_names() {
+            out.push(ok("AppCertDlls", read_str(&k, &name).unwrap_or(name), Some(l("эта библиотека грузится в программы, которые запускают другие программы", "this library loads into every program that starts other programs"))));
+        }
+    }
+    for name in ["Load", "Run"] {
+        if let Some(v) = crate::reg::read_string(Hive::Hkcu, AI, name).filter(|v| !v.trim().is_empty()) {
+            out.push(ok(&format!("Windows\\{name}"), v, Some(l("старый способ автозапуска, сейчас им пользуются в основном вирусы", "an old way to start programs, today used mostly by malware"))));
+        }
+    }
     const IFEO: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options";
     if let Ok(Some(k)) = Key::open(Hive::Hklm, IFEO, false) {
         for exe in k.subkeys() {
@@ -607,6 +818,41 @@ pub fn scan() -> Vec<Item> {
 
 /// Check the signature of the item's file and decide whether it belongs to Windows itself.
 pub fn verify(it: &mut Item) {
+    // rundll32 and the like are Windows' own, what they run may not be.
+    let host = it.image.as_deref().and_then(host_of).filter(|_| matches!(it.cat, Cat::Logon | Cat::Tasks));
+    if host == Some(Host::Dll) {
+        if let Some(dll) = split_command(&it.detail).and_then(|(_, args)| hosted_dll(&args)) {
+            it.image = Some(dll);
+        }
+    }
+    verify_file(it);
+    // Libraries in the Windows folder signed "Microsoft Corporation" (.NET) are part of Windows too.
+    if host == Some(Host::Dll) && it.signed && it.publisher.starts_with("Microsoft") && it.image.as_deref().is_some_and(in_windows) {
+        it.windows = true;
+    }
+    if host == Some(Host::Script) && it.windows && !windows_script(it) {
+        it.windows = false;
+        if it.enabled {
+            it.flag = l("системная программа запускает чужую команду: посмотри, какую", "a system program runs someone's command here: check which one").into();
+        }
+    }
+}
+
+/// Is this file inside the Windows folder? %SystemRoot% may be "C:\WINDOWS": compare without case.
+fn in_windows(p: &Path) -> bool {
+    let (p, w) = (p.to_string_lossy().to_lowercase(), win_dir().to_string_lossy().to_lowercase());
+    p.strip_prefix(&w).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// One of Windows' own tasks that runs a script from the Windows folder and nothing else.
+fn windows_script(it: &Item) -> bool {
+    let cmd = expand_env(&it.detail).to_lowercase();
+    let win = win_dir().to_string_lossy().to_lowercase();
+    let odd = ["-enc", "http", r"\users\", r"\temp", "programdata", "frombase64"].iter().any(|w| cmd.contains(w));
+    matches!(&it.kind, Kind::Task(p) if p.to_lowercase().starts_with(r"\microsoft\windows\")) && cmd.contains(&win) && !odd
+}
+
+fn verify_file(it: &mut Item) {
     let Some(img) = it.image.clone() else {
         if it.cat == Cat::Tasks && it.detail.is_empty() {
             it.publisher = String::new();
@@ -616,7 +862,12 @@ pub fn verify(it: &mut Item) {
     if !img.exists() {
         it.publisher = l("файл не найден", "file not found").into();
         it.signed = false;
-        if it.flag.is_empty() && it.enabled {
+        // Windows itself leaves such tasks and drivers (WinSetupMon is on every PC): harmless, not worth a look.
+        let windows_task = matches!(&it.kind, Kind::Task(p) if p.to_lowercase().starts_with(r"\microsoft\windows\")) && in_windows(&img);
+        if windows_task || (it.cat == Cat::Drivers && it.name.eq_ignore_ascii_case("WinSetupMon")) {
+            it.windows = true;
+        }
+        if it.flag.is_empty() && it.enabled && !it.windows && it.cat != Cat::Drivers {
             it.flag = l("файла нет на диске: запись ничего не запускает, скорее всего осталась от удалённой программы", "the file is not on disk: the entry starts nothing, most likely left from a removed program").into();
         }
         return;
@@ -633,7 +884,8 @@ pub fn verify(it: &mut Item) {
             let os = is_os_signer(&who) || (who.starts_with("Microsoft Windows") && company.starts_with("Microsoft"));
             it.windows = match it.cat {
                 Cat::Checks => false,
-                Cat::Services => it.windows || os,
+                // A svchost service is Windows' own only if its library is Microsoft's too.
+                Cat::Services => os || (it.windows && who.starts_with("Microsoft")),
                 _ => os,
             };
             it.publisher = if !company.is_empty() && !(company.starts_with("Microsoft") && !who.starts_with("Microsoft")) {
@@ -662,6 +914,7 @@ pub fn set_enabled(it: &Item, on: bool) -> Result<(), String> {
         Kind::Task(p) => set_task(p, on),
         Kind::Service(n) => set_service(n, on),
         Kind::ShellExt(c) => set_shell_ext(c, on),
+        Kind::StoreTask(p) => set_store_task(p, on),
         Kind::Moved { hive, parent, name, key } => set_moved(*hive, parent, name, *key, on),
         Kind::ReadOnly => Err(l("эту запись можно только посмотреть", "this entry is view-only").into()),
     }
@@ -679,6 +932,69 @@ mod tests {
         assert_eq!(image_of(r"\??\C:\Tools\d.sys"), Some(PathBuf::from(r"C:\Tools\d.sys")));
         assert_eq!(image_of(r#""C:\A B\x.exe" -k"#), Some(PathBuf::from(r"C:\A B\x.exe")));
         assert_eq!(image_of(r"C:\Windows\system32\svchost.exe -k netsvcs -p"), Some(PathBuf::from(r"C:\Windows\system32\svchost.exe")));
+        // Folder names that look like extensions, scripts with arguments, bare names.
+        assert_eq!(image_of(r"C:\foo.company\a b.exe -x"), Some(PathBuf::from(r"C:\foo.company\a b.exe")));
+        assert_eq!(image_of(r"C:\my.exe.d\run.bat /q"), Some(PathBuf::from(r"C:\my.exe.d\run.bat")));
+        assert_eq!(image_of("explorer.exe /x"), Some(w.join("explorer.exe")));
+        assert_eq!(image_of("cmd /c echo"), Some(w.join(r"System32\cmd.exe")));
+    }
+
+    #[test]
+    fn hosts() {
+        let sys = win_dir().join("System32");
+        assert_eq!(hosted_dll(r"/d acproxy.dll,PerformAutochkOperations"), Some(sys.join("acproxy.dll")));
+        assert_eq!(hosted_dll(r#""C:\A B\x.dll",Run 1"#), Some(PathBuf::from(r"C:\A B\x.dll")));
+        let check = |detail: &str, kind: Kind| {
+            let mut it = Item::new(Cat::Tasks, "t".into(), detail.into(), "", image_of(detail), true, kind);
+            verify(&mut it);
+            it
+        };
+        // A script started through PowerShell is never hidden as "part of Windows".
+        let it = check(r"powershell.exe -enc AAAA", Kind::Task(r"\Microsoft\Windows\Fake".into()));
+        assert!(!it.windows && !it.flag.is_empty() && it.can_toggle());
+        // A DLL through rundll32 is judged by the DLL.
+        let it = check(r"rundll32.exe C:\NoSuch\evil.dll,Run", Kind::Task(r"\Evil".into()));
+        assert!(!it.windows && it.image.unwrap().ends_with("evil.dll"));
+        let it = check(r"%windir%\system32\rundll32.exe shell32.dll,Control_RunDLL", Kind::Task(r"\X".into()));
+        assert!(it.windows, "{}", it.publisher);
+    }
+
+    /// Real shortcuts from the Start menu: most point at a program, and that program exists.
+    #[test]
+    fn shortcuts() {
+        let dir = PathBuf::from(std::env::var("ProgramData").unwrap()).join(r"Microsoft\Windows\Start Menu\Programs");
+        let (mut stack, mut found, mut alive) = (vec![dir], 0, 0);
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                    if let Some(t) = lnk_target(&p) {
+                        found += 1;
+                        alive += t.exists() as i32;
+                        if std::env::var("FERROTUNE_AUTORUNS_DUMP").is_ok() {
+                            eprintln!("lnk {} -> {}", p.file_name().unwrap().to_string_lossy(), t.display());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(alive * 2 >= found, "{alive} of {found}");
+    }
+
+    #[test]
+    fn windows_folder_any_case() {
+        let w = win_dir().to_string_lossy().to_string();
+        assert!(in_windows(Path::new(&format!(r"{}\System32\a.dll", w.to_uppercase()))));
+        assert!(in_windows(Path::new(&format!(r"{}\system32\a.dll", w.to_lowercase()))));
+        assert!(!in_windows(Path::new(&format!(r"{w}2\a.dll"))));
+    }
+
+    #[test]
+    fn task_tags() {
+        assert_eq!(tag(r#"<Actions><Exec id="a"><Command>x</Command></Exec></Actions>"#, "Exec"), Some("<Command>x</Command>"));
+        assert_eq!(tag("<Executable>no</Executable>", "Exec"), None);
     }
 
     #[test]

@@ -42,6 +42,18 @@ const fn app(name: &'static str, title_ru: &'static str, title_en: &'static str,
 
 use Group::{Ads, Maybe, Microsoft as Ms};
 
+/// Packages that belong to an entry of [`APPS`] and go together with it. Removing only the main
+/// package leaves these behind (WidgetService keeps running without the Widgets app).
+const COMPANIONS: &[(&str, &[&str])] = &[
+    ("MicrosoftWindows.Client.WebExperience", &["Microsoft.WidgetsPlatformRuntime", "Microsoft.StartExperiencesApp"]),
+    ("Microsoft.Copilot", &["Microsoft.Windows.Ai.Copilot.Provider"]),
+    ("Microsoft.YourPhone", &["MicrosoftWindows.CrossDevice"]),
+];
+
+fn companions(name: &str) -> &'static [&'static str] {
+    COMPANIONS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c).unwrap_or(&[])
+}
+
 pub const APPS: &[App] = &[
     // Ads and third-party apps that come with Windows
     app("king.com.*", "Игры King (Candy Crush и другие)", "King games (Candy Crush and others)", "Рекламные игры, которые Windows ставит сама.", "Ad games Windows installs by itself.", Ads),
@@ -55,8 +67,12 @@ pub const APPS: &[App] = &[
     app("7EE7776C.LinkedInforWindows", "LinkedIn", "LinkedIn", "Рекламная установка.", "Promo install.", Ads),
     app("*Twitter*", "Twitter / X", "Twitter / X", "Рекламная установка.", "Promo install.", Ads),
     app("*PicsArt*", "Picsart", "Picsart", "Рекламный фоторедактор.", "Promo photo editor.", Ads),
+    app("AdobeSystemsIncorporated.AdobeCreativeCloudExpress", "Adobe Express", "Adobe Express", "Рекламная установка графического редактора. На Photoshop и другие программы Adobe не влияет.", "Promo install of a graphics editor. Photoshop and other Adobe programs are not affected.", Ads),
+    app("AdobeSystemsIncorporated.AdobePhotoshopExpress", "Photoshop Express", "Photoshop Express", "Рекламная установка простого фоторедактора. Настоящий Photoshop не трогается.", "Promo install of a simple photo editor. The real Photoshop is not touched.", Ads),
+    app("Amazon.com.Amazon", "Amazon", "Amazon", "Рекламная заглушка магазина.", "Promo stub of the store.", Ads),
+    app("*Duolingo*", "Duolingo", "Duolingo", "Рекламная установка. Если учишь в нём язык, не трогай.", "Promo install. Keep it if you learn a language with it.", Ads),
     app("*Hulu*", "Hulu", "Hulu", "Рекламная заглушка стримингового сервиса.", "Promo stub of the streaming service.", Ads),
-    app("Microsoft.MicrosoftOfficeHub", "Microsoft 365 (реклама Office)", "Microsoft 365 (Office ad)", "Не сам Office, а витрина с предложением подписки.", "Not Office itself, a storefront for the subscription.", Ads),
+    app("Microsoft.MicrosoftOfficeHub", "Microsoft 365 Copilot (бывший Office)", "Microsoft 365 Copilot (formerly Office)", "Не сам Office, а витрина подписки с чат-ботом Copilot. Word и Excel остаются.", "Not Office itself, a subscription storefront with the Copilot chatbot. Word and Excel stay.", Ads),
     app("Microsoft.MicrosoftSolitaireCollection", "Solitaire Collection", "Solitaire Collection", "Пасьянсы с рекламой и подпиской.", "Card games with ads and a subscription.", Ads),
     // Microsoft extras
     app("Microsoft.BingNews", "Новости", "News", "Лента новостей MSN.", "MSN news feed.", Ms),
@@ -66,7 +82,7 @@ pub const APPS: &[App] = &[
     app("Microsoft.BingSports", "Спорт", "Sports", "Спортивные новости MSN.", "MSN sports news.", Ms),
     app("Microsoft.BingFinance", "Финансы", "Finance", "Котировки MSN.", "MSN stock quotes.", Ms),
     app("Microsoft.BingTranslator", "Переводчик", "Translator", "Переводчик Bing, в браузере то же самое.", "Bing translator, same as in the browser.", Ms),
-    app("MicrosoftWindows.Client.WebExperience", "Виджеты", "Widgets", "Панель виджетов с новостями MSN. Держит в фоне свой браузерный движок.", "The widgets board with MSN news. Keeps a browser engine running in the background.", Ms),
+    app("MicrosoftWindows.Client.WebExperience", "Виджеты", "Widgets", "Панель виджетов с новостями MSN вместе с её фоновой службой и лентой. Держит в фоне свой браузерный движок.", "The widgets board with MSN news, its background service and feed. Keeps a browser engine running in the background.", Ms),
     app("Microsoft.Copilot", "Copilot", "Copilot", "Чат-бот Microsoft. Сайт copilot.microsoft.com работает и без него.", "Microsoft's chatbot. copilot.microsoft.com works without it.", Ms),
     app("Microsoft.549981C3F5F10", "Cortana", "Cortana", "Старый голосовой помощник, Microsoft его закрыла.", "Old voice assistant, discontinued by Microsoft.", Ms),
     app("Clipchamp.Clipchamp", "Clipchamp", "Clipchamp", "Видеоредактор Microsoft, полный экспорт по подписке.", "Microsoft's video editor, full export needs a subscription.", Ms),
@@ -82,14 +98,19 @@ pub const APPS: &[App] = &[
     app("Microsoft.MicrosoftJournal", "Journal", "Journal", "Рукописные заметки для пера.", "Handwritten notes for a pen.", Ms),
     app("Microsoft.MixedReality.Portal", "Портал смешанной реальности", "Mixed Reality Portal", "Для VR-шлемов Windows Mixed Reality, их больше не выпускают.", "For Windows Mixed Reality headsets, no longer made.", Ms),
     app("Microsoft.Microsoft3DViewer", "3D Viewer", "3D Viewer", "Просмотр 3D-моделей.", "3D model viewer.", Ms),
+    app("Microsoft.Print3D", "Print 3D", "Print 3D", "Печать на 3D-принтере, Microsoft её закрыла.", "3D printing, discontinued by Microsoft.", Ms),
+    app("Microsoft.OneConnect", "Мобильные тарифы", "Mobile Plans", "Продажа тарифов для ноутбуков с SIM-картой.", "Sells data plans for laptops with a SIM card.", Ms),
+    app("Microsoft.Messaging", "Сообщения", "Messaging", "Старое приложение для SMS, больше не работает.", "Old SMS app, no longer works.", Ms),
     app("Microsoft.SkypeApp", "Skype", "Skype", "Skype закрыт в 2025 году.", "Skype shut down in 2025.", Ms),
     app("Microsoft.Windows.DevHome", "Dev Home", "Dev Home", "Панель для программистов, Microsoft её закрыла.", "Developer dashboard, discontinued by Microsoft.", Ms),
     // Might be useful
     app("Microsoft.OutlookForWindows", "Outlook (новый)", "Outlook (new)", "Почта. Убирай, если пользуешься почтой в браузере.", "Mail. Remove if you use mail in the browser.", Maybe),
     app("MSTeams", "Teams", "Teams", "Звонки и чаты. Может понадобиться для учёбы.", "Calls and chats. May be needed for school.", Maybe),
+    app("MicrosoftTeams", "Teams (старый чат Windows 11)", "Teams (old Windows 11 chat)", "Личный чат, который был значком на панели задач. Его заменил новый Teams.", "The personal chat from the taskbar icon, replaced by the new Teams.", Maybe),
+    app("Microsoft.MSPaint", "Paint 3D", "Paint 3D", "Не обычный Paint, а его 3D-версия, Microsoft её закрыла.", "Not the normal Paint but its 3D version, discontinued by Microsoft.", Maybe),
     app("5319275A.WhatsAppDesktop", "WhatsApp", "WhatsApp", "Если пользуешься WhatsApp на ПК, оставь.", "Keep it if you use WhatsApp on the PC.", Maybe),
     app("MicrosoftCorporationII.QuickAssist", "Быстрая помощь", "Quick Assist", "Удалённая помощь: кто-то подключается к твоему ПК, чтобы помочь.", "Remote help: someone connects to your PC to help.", Maybe),
-    app("Microsoft.YourPhone", "Связь с телефоном", "Phone Link", "Уведомления и фото с телефона на ПК.", "Phone notifications and photos on the PC.", Maybe),
+    app("Microsoft.YourPhone", "Связь с телефоном", "Phone Link", "Уведомления и фото с телефона на ПК. Убирается вместе с фоновой частью (Cross Device).", "Phone notifications and photos on the PC. Goes together with its background part (Cross Device).", Maybe),
     app("Microsoft.WindowsAlarms", "Часы и будильник", "Clock", "Будильник, таймер и фокус-сессии.", "Alarms, timer and focus sessions.", Maybe),
     app("Microsoft.MicrosoftStickyNotes", "Записки", "Sticky Notes", "Заметки-стикеры на рабочем столе.", "Sticky notes on the desktop.", Maybe),
     app("Microsoft.WindowsSoundRecorder", "Звукозапись", "Sound Recorder", "Запись голоса с микрофона.", "Records your microphone.", Maybe),
@@ -108,11 +129,11 @@ fn powershell(script: &str) -> Result<String, String> {
         .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| format!("PowerShell: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let text = crate::sys::console_text(&out.stdout);
     if out.status.success() {
         Ok(text)
     } else {
-        Err(String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("PowerShell error").to_string())
+        Err(crate::sys::console_text(&out.stderr).lines().find(|l| !l.trim().is_empty()).unwrap_or("PowerShell error").to_string())
     }
 }
 
@@ -147,25 +168,37 @@ fn dir_size(p: &std::path::Path) -> u64 {
         .sum()
 }
 
+/// Data an app keeps for this user: more than a fresh install leaves means it is being used.
+fn looks_used(pfn: &str) -> bool {
+    const FRESH: u64 = 20 * 1024 * 1024;
+    let dir = std::path::PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Packages").join(pfn);
+    dir_size(&dir.join("LocalState")) + dir_size(&dir.join("LocalCache")) > FRESH
+}
+
 /// One entry of [`APPS`] found on this PC.
 pub struct Found {
     pub idx: usize,
-    /// Package family name, for the Store link.
+    /// Package family name of the main package, for the Store link.
     pub pfn: Option<String>,
+    /// The app itself is here, not just its companion packages.
+    pub main: bool,
+    /// An ad app the user seems to use after all (Spotify, TikTok…): not ticked by default.
+    pub used: bool,
     pub bytes: u64,
 }
 
 /// Which entries of [`APPS`] are present (for this user or provisioned), with their size on disk.
 pub fn installed() -> Result<Vec<Found>, String> {
     let json = powershell(
-        "$a = @(Get-AppxPackage | Select-Object Name, @{n='Pfn';e={$_.PackageFamilyName}}, @{n='Dir';e={$_.InstallLocation}}); try { $a += @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Select-Object @{n='Name';e={$_.DisplayName}}) } catch {}; ConvertTo-Json -Compress -InputObject $a",
+        "$a = @(Get-AppxPackage | Where-Object { -not $_.NonRemovable } | Select-Object Name, @{n='Pfn';e={$_.PackageFamilyName}}, @{n='Dir';e={$_.InstallLocation}}); try { $a += @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Select-Object @{n='Name';e={$_.DisplayName}}) } catch {}; ConvertTo-Json -Compress -InputObject $a",
     )?;
     let pkgs: Vec<Pkg> = serde_json::from_str(json.trim()).map_err(|e| format!("Appx list: {e}"))?;
     Ok(APPS
         .iter()
         .enumerate()
         .filter_map(|(idx, a)| {
-            let hits: Vec<&Pkg> = pkgs.iter().filter(|p| like(a.name, &p.name)).collect();
+            let extra = companions(a.name);
+            let hits: Vec<&Pkg> = pkgs.iter().filter(|p| like(a.name, &p.name) || extra.iter().any(|e| like(e, &p.name))).collect();
             if hits.is_empty() {
                 return None;
             }
@@ -173,7 +206,10 @@ pub fn installed() -> Result<Vec<Found>, String> {
             dirs.sort();
             dirs.dedup();
             let bytes = dirs.iter().map(|d| dir_size(std::path::Path::new(d))).sum();
-            Some(Found { idx, pfn: hits.iter().find_map(|p| p.pfn.clone()), bytes })
+            let main = hits.iter().any(|p| like(a.name, &p.name));
+            let pfn = hits.iter().filter(|p| like(a.name, &p.name)).find_map(|p| p.pfn.clone());
+            let used = a.group == Ads && pfn.as_deref().is_some_and(looks_used);
+            Some(Found { idx, pfn, main, used, bytes })
         })
         .collect())
 }
@@ -190,9 +226,11 @@ pub fn removed(present: &[Found]) -> Vec<(usize, String)> {
     let mut out = Vec::new();
     for (i, a) in APPS.iter().enumerate() {
         let Some(crate::reg::Value::Sz(pfn)) = crate::reg::read(crate::reg::Hive::Hklm, REMOVED, a.name) else { continue };
-        if present.iter().any(|f| f.idx == i) {
-            // Installed again: forget it.
-            let _ = crate::reg::write(crate::reg::Hive::Hklm, REMOVED, a.name, None);
+        if let Some(f) = present.iter().find(|f| f.idx == i) {
+            // Installed again: forget it. Only leftovers: keep the note, they are still to be removed.
+            if f.main {
+                let _ = crate::reg::write(crate::reg::Hive::Hklm, REMOVED, a.name, None);
+            }
         } else if !pfn.is_empty() {
             out.push((i, pfn));
         }
@@ -209,13 +247,15 @@ pub fn open_store(pfn: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Remove one app (current user + provisioned image).
+/// Remove one app with its companion packages (current user + provisioned image).
 pub fn remove(a: &App) -> Result<(), String> {
-    let n = a.name.replace('\'', "");
+    let names = std::iter::once(a.name).chain(companions(a.name).iter().copied()).map(|n| format!("'{}'", n.replace('\'', ""))).collect::<Vec<_>>().join(",");
     powershell(&format!(
-        "$ErrorActionPreference='Continue'; Get-AppxPackage -Name '{n}' | Remove-AppxPackage; \
-         Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -like '{n}' }} | Remove-AppxProvisionedPackage -Online | Out-Null; \
-         if (Get-AppxPackage -Name '{n}') {{ exit 1 }}"
+        "$ErrorActionPreference='Continue'; $left=@(); foreach ($n in @({names})) {{ \
+         Get-AppxPackage -Name $n | Remove-AppxPackage; \
+         Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -like $n }} | Remove-AppxProvisionedPackage -Online | Out-Null; \
+         if (Get-AppxPackage -Name $n) {{ $left += $n }} }}; \
+         if ($left) {{ [Console]::Error.WriteLine('still installed: ' + ($left -join ', ')); exit 1 }}; exit 0"
     ))
     .map(|_| ())
     .map_err(|e| format!("{}: {e}", l(a.title_ru, a.title_en)))
@@ -282,6 +322,16 @@ mod tests {
             assert!(!a.desc_ru.is_empty() && !a.desc_en.is_empty(), "{}", a.name);
             assert!(APPS.iter().skip(i + 1).all(|b| !like(a.name, b.name) && !like(b.name, a.name)), "overlap {}", a.name);
             assert!(!a.name.to_lowercase().contains("xboxgamingoverlay") && !a.name.to_lowercase().contains("family"));
+        }
+    }
+
+    #[test]
+    fn companions_sane() {
+        for (main, extra) in COMPANIONS {
+            assert!(APPS.iter().any(|a| a.name == *main), "{main} is not in APPS");
+            for e in *extra {
+                assert!(!e.contains('*') && APPS.iter().all(|a| !like(a.name, e)), "{e} is listed twice");
+            }
         }
     }
 

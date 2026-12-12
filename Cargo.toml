@@ -1,6 +1,6 @@
 [package]
 name = "ferrotune"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "All-in-one PC optimizer for Windows, written in Rust"
 license = "MIT"

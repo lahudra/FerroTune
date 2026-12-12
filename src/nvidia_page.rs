@@ -26,7 +26,9 @@ fn update_cache(ui: &AppWindow) {
     ui.set_nv_cache_text(if used > 0 { format!("{} {}", l("Скачано и подготовлено:", "Downloaded and prepared:"), gb(used)) } else { String::new() }.into());
     let v = ui.get_nv_version().to_string();
     let official = ui.get_nv_official();
-    let ready = nvidia::valid_version(&v) && root_guess().is_some_and(|r| nvidia::prepared_dir(&r, &v, official).join("setup.exe").exists());
+    let extras: Vec<String> = ui.get_nv_components().iter().filter(|c| c.on).map(|c| c.dir.to_string()).collect();
+    let extras: Vec<&str> = extras.iter().map(String::as_str).collect();
+    let ready = nvidia::valid_version(&v) && root_guess().is_some_and(|r| nvidia::is_ready(&nvidia::prepared_dir(&r, &v, official), &extras, official));
     if !ui.get_nv_busy() {
         ui.set_nv_ready(ready);
     }
@@ -129,13 +131,14 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     update_cache(ui);
 
     {
-        let comps = comps.clone();
+        let (weak, comps) = (ui.as_weak(), comps.clone());
         ui.on_nv_toggle(move |i| {
             let i = i as usize;
             if let Some(mut c) = comps.row_data(i) {
                 c.on = !c.on;
                 comps.set_row_data(i, c);
             }
+            update_cache(&weak.unwrap()); // another set of parts has to be prepared again
         });
     }
     {

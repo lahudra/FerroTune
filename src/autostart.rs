@@ -37,24 +37,14 @@ fn approved_state(hive: Hive, sub: &str, name: &str) -> bool {
     }
 }
 
-/// Program path from a command line: `"C:\x\a.exe" -arg` or `C:\x\a.exe -arg`.
-fn target_of(cmd: &str) -> Option<PathBuf> {
-    let cmd = cmd.trim();
-    let raw = if let Some(r) = cmd.strip_prefix('"') {
-        r.split('"').next()?.to_string()
-    } else {
-        // Longest prefix that ends in .exe
-        let low = cmd.to_lowercase();
-        let end = low.find(".exe").map(|i| i + 4).unwrap_or(cmd.len());
-        cmd[..end].to_string()
-    };
-    let expanded = expand_env(&raw);
-    let p = PathBuf::from(&expanded);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        Some(PathBuf::from(std::env::var("SystemRoot").unwrap_or_default()).join("System32").join(p))
-    }
+/// Is this entry of the user's Run key switched off in Task Manager or on the Startup page?
+pub fn user_run_off(name: &str) -> bool {
+    !approved_state(Hive::Hkcu, "Run", name)
+}
+
+/// Forget that switch, so the entry starts again.
+pub fn user_run_allow(name: &str) -> Result<(), String> {
+    crate::reg::write(Hive::Hkcu, &format!(r"{APPROVED}\Run"), name, None)
 }
 
 pub fn expand_env(s: &str) -> String {
@@ -97,7 +87,7 @@ pub fn list() -> Vec<Entry> {
             }
             out.push(Entry {
                 enabled: approved_state(hive, approved, &name),
-                target: target_of(&command),
+                target: crate::autoruns::image_of(&command),
                 name,
                 command,
                 location: loc.to_string(),
@@ -150,8 +140,6 @@ mod tests {
 
     #[test]
     fn targets() {
-        assert_eq!(target_of(r#""C:\A B\x.exe" --min"#), Some(PathBuf::from(r"C:\A B\x.exe")));
-        assert_eq!(target_of(r"C:\Prog\y.exe /bg"), Some(PathBuf::from(r"C:\Prog\y.exe")));
         assert!(expand_env("%SystemRoot%\\x").to_lowercase().contains("windows"));
     }
 

@@ -98,11 +98,8 @@ pub const NEWEST: &str = "newest";
 /// Installed AMD Software version ("24.12.1") from the display adapter's registry key, if any.
 pub fn installed_version() -> Option<String> {
     const CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    let class = reg::Key::open(Hive::Hklm, CLASS, false).ok()??;
-    class
-        .subkeys()
+    crate::irq::display_keys()
         .into_iter()
-        .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
         .find_map(|s| reg::read_string(Hive::Hklm, &format!(r"{CLASS}\{s}"), "RadeonSoftwareVersion"))
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
@@ -124,7 +121,7 @@ fn file_name(version: &str) -> String {
     format!("amd-{version}.exe")
 }
 
-fn signed_by_amd(p: &Path) -> Result<(), String> {
+pub fn signed_by_amd(p: &Path) -> Result<(), String> {
     let who = trust::signer(p)?;
     if SIGNERS.contains(&who.as_str()) {
         Ok(())

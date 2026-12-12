@@ -30,24 +30,13 @@ pub struct Offer {
     pub button: String,
 }
 
-/// Devices whose name contains `what` (PCI, HD Audio, USB), from the device tree in the registry.
+/// Devices in the PC now whose name contains `what` (PCI, HD Audio, USB).
 fn devices_named(what: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for bus in ["PCI", "HDAUDIO", "USB"] {
-        let base = format!(r"SYSTEM\CurrentControlSet\Enum\{bus}");
-        let Ok(Some(k)) = crate::reg::Key::open(crate::reg::Hive::Hklm, &base, false) else { continue };
-        for id in k.subkeys() {
-            let Ok(Some(dk)) = crate::reg::Key::open(crate::reg::Hive::Hklm, &format!(r"{base}\{id}"), false) else { continue };
-            for inst in dk.subkeys() {
-                let p = format!(r"{base}\{id}\{inst}");
-                let name = crate::reg::read_string(crate::reg::Hive::Hklm, &p, "FriendlyName")
-                    .or_else(|| crate::reg::read_string(crate::reg::Hive::Hklm, &p, "DeviceDesc"))
-                    .unwrap_or_default();
-                let name = name.rsplit(';').next().unwrap_or("").trim().to_string();
-                if name.to_ascii_lowercase().contains(what) && !out.contains(&name) {
-                    out.push(name);
-                }
-            }
+    for n in crate::irq::present() {
+        let id = n.instance.to_ascii_uppercase();
+        if ["PCI\\", "HDAUDIO\\", "USB\\"].iter().any(|b| id.starts_with(b)) && n.name.to_ascii_lowercase().contains(what) && !out.contains(&n.name) {
+            out.push(n.name);
         }
     }
     out
@@ -158,20 +147,22 @@ pub fn amd_installer_url() -> Result<String, String> {
 /// Download the vendor's installer, check its signature, start it (it shows its own window).
 pub fn run_installer(kind: Kind, progress: impl FnMut(u64, u64) -> bool) -> Result<(), String> {
     let dir = work_dir()?;
-    let (url, headers, file, signer) = match kind {
+    let (url, headers, file) = match kind {
         Kind::Amd => {
             let url = amd_installer_url()?;
             let name = url.rsplit('/').next().unwrap_or("amd-setup.exe").to_string();
-            (url, format!("{}\r\nReferer: https://www.amd.com/\r\n", crate::net::BROWSER_UA), name, "Advanced Micro Devices")
+            (url, format!("{}\r\nReferer: https://www.amd.com/\r\n", crate::net::BROWSER_UA), name)
         }
-        Kind::Intel => (INTEL_DSA.to_string(), format!("{}\r\n", crate::net::BROWSER_UA), "Intel-Driver-and-Support-Assistant-Installer.exe".to_string(), "Intel Corporation"),
+        Kind::Intel => (INTEL_DSA.to_string(), format!("{}\r\n", crate::net::BROWSER_UA), "Intel-Driver-and-Support-Assistant-Installer.exe".to_string()),
         _ => return Err("not an installer".into()),
     };
     let exe = dir.join(file);
-    if !exe.exists() {
+    // AMD's file name carries the version; Intel's is always the same, so get the current one every time.
+    if kind == Kind::Intel || !exe.exists() {
         crate::net::download_h(&url, &headers, &exe, progress)?;
     }
-    if let Err(e) = crate::trust::require_signer(&exe, signer) {
+    let signed = if kind == Kind::Amd { crate::amd::signed_by_amd(&exe) } else { crate::trust::require_signer(&exe, "Intel Corporation") };
+    if let Err(e) = signed {
         let _ = std::fs::remove_file(&exe);
         return Err(e);
     }

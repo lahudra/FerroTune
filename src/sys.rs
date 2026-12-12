@@ -38,6 +38,89 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// The user SID of a process, as raw bytes.
+unsafe fn process_user(h: HANDLE) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Security::{GetLengthSid, TokenUser, TOKEN_USER};
+    let mut tok: HANDLE = std::ptr::null_mut();
+    if OpenProcessToken(h, TOKEN_QUERY, &mut tok) == 0 {
+        return None;
+    }
+    let mut buf = [0u64; 32];
+    let mut len = 0u32;
+    let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len);
+    CloseHandle(tok);
+    if ok == 0 {
+        return None;
+    }
+    let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
+    Some(std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec())
+}
+
+/// Is FerroTune running under another account than the one at the desktop? Happens when a standard
+/// user types an administrator's password: per-user settings would go to the administrator's account.
+pub fn other_account() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let shell = process_user(h);
+        CloseHandle(h);
+        matches!((shell, process_user(GetCurrentProcess())), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// The right word form for a number: 1 канал, 2 канала, 5 каналов / 1 channel, 2 channels.
+pub fn plural(n: usize, ru3: [&'static str; 3], en2: [&'static str; 2]) -> &'static str {
+    if !ru() {
+        return en2[(n != 1) as usize];
+    }
+    ru3[match (n % 10, n % 100) {
+        (_, 11..=14) => 2,
+        (1, _) => 0,
+        (2..=4, _) => 1,
+        _ => 2,
+    }]
+}
+
+/// Output of a Windows console tool: UTF-8 if it is, else the system's console (OEM) code page.
+pub fn console_text(b: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    if let Ok(s) = std::str::from_utf8(b) {
+        return s.to_string();
+    }
+    unsafe {
+        let n = MultiByteToWideChar(CP_OEMCP, 0, b.as_ptr(), b.len() as i32, std::ptr::null_mut(), 0);
+        let mut w = vec![0u16; n.max(0) as usize];
+        MultiByteToWideChar(CP_OEMCP, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n);
+        String::from_utf16_lossy(&w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_account_here() {
+        assert!(!other_account());
+    }
+
+    #[test]
+    fn console_text_keeps_utf8() {
+        assert_eq!(console_text("Ошибка".as_bytes()), "Ошибка");
+        // Not valid UTF-8: decoded with the OEM page, never lost as U+FFFD.
+        assert!(!console_text(&[0x8E, 0xE8, 0xA8]).contains('\u{FFFD}'));
+    }
+}
+
 /// Open a web page in the default browser.
 pub fn open_url(url: &str) {
     let (verb, target) = (wide("open"), wide(url));

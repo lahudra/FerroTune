@@ -12,6 +12,7 @@ mod debloat;
 mod drivers;
 mod ddu;
 mod gamebench;
+mod gamescan;
 mod hw;
 mod irq;
 mod irq_page;
@@ -118,6 +119,28 @@ fn make_row(t: &Tweak, hw: &hw::HwInfo, j: &Journal, selected: bool) -> TweakRow
     }
 }
 
+/// Re-read every row after a change: tweaks can share a service or a value, so others may change too.
+/// `done` loses its pending mark, the rest keep theirs.
+fn refresh_rows(model: &VecModel<TweakRow>, hw: &hw::HwInfo, j: &Journal, done: &[Tweak]) {
+    for t in tweaks::catalog() {
+        if let Some(i) = model.iter().position(|r| r.id.as_str() == t.id) {
+            let keep = model.row_data(i).is_some_and(|r| r.selected) && !done.iter().any(|d| d.id == t.id);
+            model.set_row_data(i, make_row(&t, hw, j, keep));
+        }
+    }
+}
+
+/// The same from another page, when it changed a tweak.
+fn reload_rows(ui: &AppWindow) {
+    let m = ui.get_tweaks();
+    if let Some(m) = m.as_any().downcast_ref::<VecModel<TweakRow>>() {
+        refresh_rows(m, &hw::detect(), &Journal::default(), &[]);
+        update_counts(ui, m);
+    }
+    ui.invoke_ua_refresh();
+    ui.invoke_oc_refresh();
+}
+
 fn update_counts(ui: &AppWindow, model: &VecModel<TweakRow>) {
     let rows: Vec<TweakRow> = model.iter().collect();
     ui.set_applied_count(rows.iter().filter(|r| r.status == 2).count() as i32);
@@ -182,6 +205,14 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     }
+    // `ferrotune --aa-search <secs>`: the full precise search, started by the window, which closes
+    // meanwhile (a graphics driver restart would take it down). Reopens the window with the result.
+    if argv.get(1).map(String::as_str) == Some(autoaffinity::SEARCH_FLAG) {
+        sys::init_lang();
+        sys::ensure_console("FerroTune · AutoAffinity");
+        let secs = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
+        std::process::exit(autoaffinity::run_search(secs));
+    }
     // `ferrotune --aa-precise <secs>`: precise GPU core search from a console (prints a table).
     if argv.get(1).map(String::as_str) == Some("--aa-precise") {
         sys::init_lang();
@@ -234,10 +265,14 @@ fn main() -> Result<(), slint::PlatformError> {
     let catalog = Rc::new(tweaks::catalog());
     let journal = Journal::default();
 
+    // A search cut off half way (console closed, power loss): put the GPU's setting back first.
+    let recovered = if elevated { autoaffinity::recover_interrupted() } else { None };
+
     let ui = AppWindow::new()?;
     ui.global::<L>().set_ru(sys::ru());
     ui.set_version(env!("CARGO_PKG_VERSION").into());
     ui.set_elevated(elevated);
+    ui.set_other_account(sys::other_account());
     ui.set_hw(ModelRc::new(VecModel::from(hw_rows(&hw))));
     if let Some(p) = std::env::args().skip_while(|a| a != "--page").nth(1).and_then(|p| p.parse().ok()) {
         ui.set_page(p);
@@ -299,6 +334,9 @@ fn main() -> Result<(), slint::PlatformError> {
     tools_page::setup(&ui, &hw);
     latency_page::setup(&ui);
     latency_page::setup_precise(&ui);
+    if let Some(msg) = recovered {
+        ui.set_pb_status(msg.into());
+    }
     if std::env::args().any(|a| a == "--run-aa") {
         ui.invoke_aa_run(); // preview / screenshots
     }
@@ -356,12 +394,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut errors = Vec::new();
                 let mut restart = Restart::None;
                 let (mut n_on, mut n_off) = (0, 0);
+                let mut notes = Vec::new();
                 for t in &picked {
                     let undo = off.contains(&t.id);
                     let r = if undo { tweaks::undo(t, &j) } else { tweaks::apply(t, &j) };
-                    if r.is_ok() {
-                        if undo { n_off += 1 } else { n_on += 1 }
-                    }
+                    // Believe the system, not the write: some switches are also set by Windows or a policy.
+                    let r = r.and_then(|()| match (undo, tweaks::status(t)) {
+                        (false, Status::Applied) | (true, Status::NotApplied | Status::Partial) => {
+                            if undo { n_off += 1 } else { n_on += 1 }
+                            Ok(())
+                        }
+                        (true, Status::Applied) => {
+                            notes.push(format!("«{}»: {}", t.title(), l("так настроена сама Windows, а не FerroTune. Меняется в Параметрах Windows", "set by Windows itself, not by FerroTune. Change it in Windows Settings")));
+                            Ok(())
+                        }
+                        (false, _) => Err(l("Windows не дала изменить настройку полностью", "Windows did not let the setting change completely").to_string()),
+                    });
                     match r {
                         Ok(()) => restart = restart.max(t.restart),
                         Err(e) => errors.push(format!("{}: {e}", t.title())),
@@ -384,20 +432,19 @@ fn main() -> Result<(), slint::PlatformError> {
                         r => format!(". {} {}", l("Заработает", "Takes effect"), restart_text(r)),
                     };
                     let _ = done;
-                    format!("✓ {}{hint}", parts.join(", "))
+                    if parts.is_empty() { String::new() } else { format!("✓ {}{hint}", parts.join(", ")) }
                 };
+                let msg = [msg].into_iter().chain(notes).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     let m = ui.get_tweaks();
                     let m = m.as_any().downcast_ref::<VecModel<TweakRow>>().unwrap();
                     let j = Journal::default();
-                    for t in &picked {
-                        if let Some(i) = m.iter().position(|r| r.id.as_str() == t.id) {
-                            m.set_row_data(i, make_row(t, &hw, &j, false));
-                        }
-                    }
+                    refresh_rows(m, &hw, &j, &picked);
                     update_counts(&ui, m);
                     ui.set_status_text(SharedString::from(msg));
                     ui.set_busy(false);
+                    ui.invoke_ua_refresh();
+                    ui.invoke_oc_refresh();
                 });
             });
         })
@@ -496,9 +543,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     l("Все твики из набора уже стоят. Можно ещё раз раскидать прерывания по ядрам.", "Every tweak of the set is already on. You can still move interrupts to the best cores.").to_string()
                 } else {
                     format!(
-                        "{} {n} {} {}",
+                        "{} {n} {} {} {}",
                         l("Включит", "Turns on"),
-                        l("твиков под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс, план питания, кэш шейдеров без антивируса и другие.", "tweaks for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer, power plan, shader cache without antivirus and more."),
+                        sys::plural(n, ["твик", "твика", "твиков"], ["tweak", "tweaks"]),
+                        l("под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс, план питания, кэш шейдеров без антивируса и другие.", "for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer, power plan, shader cache without antivirus and more."),
                         l("Каждый откатывается выключением во вкладке «Твики».", "Each one can be switched off on the Tweaks page.")
                     )
                 }
@@ -547,6 +595,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_oc_status(name.into());
                     });
                     match tweaks::apply(t, &j) {
+                        Ok(()) if tweaks::status(t) != Status::Applied => {
+                            errors.push(format!("{}: {}", t.title(), l("Windows не дала изменить настройку полностью", "Windows did not let the setting change completely")))
+                        }
                         Ok(()) => {
                             ok += 1;
                             restart = restart.max(t.restart);
@@ -573,11 +624,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let m = ui.get_tweaks();
                     if let Some(m) = m.as_any().downcast_ref::<VecModel<TweakRow>>() {
                         let j = Journal::default();
-                        for t in &list {
-                            if let Some(i) = m.iter().position(|r| r.id.as_str() == t.id) {
-                                m.set_row_data(i, make_row(t, &hw, &j, false));
-                            }
-                        }
+                        refresh_rows(m, &hw, &j, &list);
                         update_counts(&ui, m);
                     }
                     ui.set_oc_busy(false);
@@ -592,11 +639,92 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     ui.set_oc_status(msg.into());
                     ui.invoke_oc_refresh();
+                    ui.invoke_ua_refresh();
                     // The Interrupts page shows what is in the registry now.
                     ui.invoke_irq_reload();
                 });
             });
         });
+    }
+
+    // Undo everything FerroTune changed, straight from the journal (tweaks, interrupts, driver tweaks).
+    let ua_count = |ui: &AppWindow| ui.set_ua_count(Journal::default().ids().len() as i32);
+    ua_count(&ui);
+    {
+        let (weak, hw) = (ui.as_weak(), hw.clone());
+        ui.on_undo_all(move || {
+            let ui = weak.unwrap();
+            ui.set_ua_confirm(false);
+            ui.set_ua_busy(true);
+            ui.set_ua_status(l("Откатываю…", "Undoing…").into());
+            let (weak, hw) = (weak.clone(), (*hw).clone());
+            std::thread::spawn(move || {
+                let j = Journal::default();
+                let catalog = tweaks::catalog();
+                let devs = irq::devices();
+                let mut errors = Vec::new();
+                let mut done = 0;
+                let mut restart = Restart::None;
+                for id in j.ids() {
+                    let t = if let Some(inst) = id.strip_prefix("irq:") {
+                        devs.iter().find(|d| d.instance == inst).map(|d| irq::as_tweak(d, &d.settings)).or_else(|| irq::gone_tweak(inst))
+                    } else {
+                        catalog
+                            .iter()
+                            .find(|t| t.id == id)
+                            .cloned()
+                            .or_else(|| nv_job::hdcp_tweak().filter(|t| t.id == id))
+                            .or_else(|| nv_job::hda_sleep_tweak().filter(|t| t.id == id))
+                    };
+                    // The device and its registry key are gone (card swapped, driver wiped): nothing left to undo.
+                    if t.is_none() && (id.starts_with("irq:") || id.starts_with("nv_")) && j.forget(&id).is_ok() {
+                        done += 1;
+                        continue;
+                    }
+                    let Some(t) = t else {
+                        errors.push(format!("{id}: {}", l("устройства или твика больше нет", "the device or tweak is gone")));
+                        continue;
+                    };
+                    match tweaks::undo(&t, &j) {
+                        Ok(()) => {
+                            done += 1;
+                            restart = restart.max(if id.starts_with("irq:") { Restart::Reboot } else { t.restart });
+                        }
+                        Err(e) => errors.push(format!("{}: {e}", t.title())),
+                    }
+                }
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    let m = ui.get_tweaks();
+                    if let Some(m) = m.as_any().downcast_ref::<VecModel<TweakRow>>() {
+                        let j = Journal::default();
+                        for t in &catalog {
+                            if let Some(i) = m.iter().position(|r| r.id.as_str() == t.id) {
+                                m.set_row_data(i, make_row(t, &hw, &j, false));
+                            }
+                        }
+                        update_counts(&ui, m);
+                    }
+                    let hint = match restart {
+                        Restart::None => String::new(),
+                        r => format!(" {} {}.", l("Заработает", "Takes effect"), restart_text(r)),
+                    };
+                    let mut msg = format!("✓ {} {done}.{hint}", l("Откачено изменений:", "Changes undone:"));
+                    if !errors.is_empty() {
+                        msg.push_str(&format!(" {} {}", l("Не вышло:", "Failed:"), errors.join(" | ")));
+                    }
+                    ui.set_ua_busy(false);
+                    ui.set_ua_status(msg.into());
+                    ui.set_ua_count(Journal::default().ids().len() as i32);
+                    ui.invoke_oc_refresh();
+                    ui.invoke_irq_reload();
+                });
+            });
+        });
+    }
+    {
+        // One click adds journal entries too.
+        let weak = ui.as_weak();
+        ui.on_ua_refresh(move || ua_count(&weak.unwrap()));
     }
 
     ui.run()

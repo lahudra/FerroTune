@@ -43,6 +43,10 @@ impl Family {
 /// GPU family from the marketing name ("NVIDIA GeForce RTX 5060 Laptop GPU").
 pub fn family(name: &str) -> Family {
     let n = name.to_ascii_uppercase();
+    // "NVIDIA RTX 4000 Ada" is a workstation card: GeForce drivers do not support it.
+    if !n.contains("GEFORCE") {
+        return Family::Unknown;
+    }
     let model = |prefix: &str| -> Option<u32> {
         let i = n.find(prefix)? + prefix.len();
         let digits: String = n[i..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -305,11 +309,31 @@ pub fn prepared_dir(root: &Path, version: &str, official: bool) -> PathBuf {
     root.join(format!("{version}-{}", if official { "official" } else { "optimized" }))
 }
 
+/// Note next to a prepared folder: written last, says which parts are inside.
+fn ready_file(out: &Path) -> PathBuf {
+    let mut n = out.file_name().unwrap_or_default().to_os_string();
+    n.push(".ok");
+    out.with_file_name(n)
+}
+
+fn parts(extras: &[&str], official: bool) -> String {
+    let mut v = if official { vec!["official"] } else { extras.to_vec() };
+    v.sort();
+    format!("driver {}", v.join(" "))
+}
+
+/// Is this folder fully extracted, with exactly these parts?
+pub fn is_ready(out: &Path, extras: &[&str], official: bool) -> bool {
+    out.join("setup.exe").exists() && std::fs::read_to_string(ready_file(out)).is_ok_and(|s| s == parts(extras, official))
+}
+
 /// Extract `pkg` into `out` (recreated from scratch). Official: the whole package, as NVIDIA
 /// ships it. Optimized: only the wanted parts; `extras` are [`Component::dir`] names the user
 /// ticked. Returns the folder size in bytes.
 pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Result<u64, String> {
+    use std::os::windows::process::CommandExt;
     trust::require_signer(pkg, SIGNER)?;
+    let _ = std::fs::remove_file(ready_file(out));
     if out.exists() {
         std::fs::remove_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     }
@@ -330,6 +354,7 @@ pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Resul
         .arg("-C")
         .arg(out)
         .args(&members)
+        .creation_flags(0x0800_0000) // no console window over FerroTune
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -349,6 +374,7 @@ pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Resul
         }
     }
     trust::require_signer(&out.join("setup.exe"), SIGNER)?;
+    std::fs::write(ready_file(out), parts(extras, official)).map_err(|e| e.to_string())?;
     Ok(dir_size(out))
 }
 
@@ -409,6 +435,23 @@ mod tests {
         assert_eq!(family("NVIDIA GeForce GTX 1080 Ti"), Family::Pascal);
         assert_eq!(family("NVIDIA GeForce GTX 970"), Family::Maxwell);
         assert_eq!(family("NVIDIA Quadro P2000"), Family::Unknown);
+        assert_eq!(family("NVIDIA RTX 4000 Ada Generation"), Family::Unknown);
+    }
+
+    /// "Ready" means finished and with the ticked parts, not just "setup.exe is there".
+    #[test]
+    fn ready_matches_choice() {
+        let root = std::env::temp_dir().join("ferrotune-ready-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let out = prepared_dir(&root, "617.42", false);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("setup.exe"), b"x").unwrap();
+        assert!(!is_ready(&out, &[], false)); // extraction was cut off
+        std::fs::write(ready_file(&out), parts(&["PhysX", "HDAudio"], false)).unwrap();
+        assert!(is_ready(&out, &["HDAudio", "PhysX"], false));
+        assert!(!is_ready(&out, &["HDAudio"], false));
+        assert!(ready_file(&out).ends_with("617.42-optimized.ok"));
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

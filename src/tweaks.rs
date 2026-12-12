@@ -54,6 +54,20 @@ pub struct RegOp {
     /// (e.g. in Settings) turns the feature off without creating this value.
     #[serde(default)]
     pub extra: bool,
+    /// A missing value already means the wanted state (it is Windows' default).
+    #[serde(default)]
+    pub absent_ok: bool,
+    /// The same switch kept elsewhere (a policy, Windows Settings): any of these counts as on.
+    #[serde(default)]
+    pub same_as: Vec<SameAs>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SameAs {
+    pub hive: Hive,
+    pub path: String,
+    pub name: String,
+    pub value: Value,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -61,6 +75,9 @@ pub struct SvcOp {
     pub name: String,
     pub start: Start,
     pub undo: Start,
+    /// Changed on apply, but not needed for the tweak to count as on.
+    #[serde(default)]
+    pub extra: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -145,7 +162,7 @@ impl Tweak {
                 return Some(why.to_string());
             }
         }
-        None
+        crate::special::unavailable(self)
     }
 }
 
@@ -157,12 +174,17 @@ pub enum Status {
 }
 
 fn reg_matches(op: &RegOp) -> bool {
-    reg::read(op.hive, &op.path, &op.name) == op.value
+    let cur = reg::read(op.hive, &op.path, &op.name);
+    cur == op.value
+        || (cur.is_none() && op.absent_ok)
+        || op.same_as.iter().any(|s| reg::read(s.hive, &s.path, &s.name).as_ref() == Some(&s.value))
+        || crate::special::value_ok(op, cur.as_ref())
 }
 
 fn svc_matches(op: &SvcOp) -> bool {
     match svc::get(&op.name) {
-        Ok(Some(s)) => s == op.start,
+        // Switched off completely is more than "only when needed".
+        Ok(Some(s)) => s == op.start || (op.start == Start::Manual && s == Start::Disabled),
         // Not installed on this PC: nothing to do, counts as done.
         Ok(None) => true,
         Err(_) => false,
@@ -174,7 +196,7 @@ pub fn status(t: &Tweak) -> Status {
         return st;
     }
     let checks: Vec<bool> =
-        t.reg.iter().filter(|op| !op.extra).map(reg_matches).chain(t.svc.iter().map(svc_matches)).collect();
+        t.reg.iter().filter(|op| !op.extra).map(reg_matches).chain(t.svc.iter().filter(|op| !op.extra).map(svc_matches)).collect();
     if checks.iter().all(|&b| b) {
         Status::Applied
     } else if checks.iter().any(|&b| b) {
@@ -236,8 +258,21 @@ impl Journal {
         reg::write(self.hive, &self.path, id, None)
     }
 
+    /// Drop an entry whose device no longer exists in Windows: there is nothing left to restore.
+    pub fn forget(&self, id: &str) -> Result<(), String> {
+        self.remove(id)
+    }
+
     pub fn has(&self, id: &str) -> bool {
         self.load(id).is_some()
+    }
+
+    /// Ids of everything that is changed right now (one journal entry each).
+    pub fn ids(&self) -> Vec<String> {
+        match reg::Key::open(self.hive, &self.path, false) {
+            Ok(Some(k)) => k.value_names(),
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -292,7 +327,10 @@ fn write_target(t: &Tweak) -> Result<(), String> {
         reg::write(op.hive, &op.path, &op.name, op.value.as_ref())?;
     }
     for op in &t.svc {
-        svc::set(&op.name, op.start)?;
+        // Never turn a service someone disabled back to manual.
+        if !svc_matches(op) {
+            svc::set(&op.name, op.start)?;
+        }
     }
     Ok(())
 }
@@ -317,11 +355,19 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::after_apply(t)
 }
 
+/// Built at run time for a device, not from the catalog.
+fn is_one_off(id: &str) -> bool {
+    id.starts_with("irq:") || id.starts_with("nv_")
+}
+
 /// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.
 pub fn undo(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_undo(t)?;
     let errors = match j.load(&t.id) {
         Some(e) => restore(t, &e),
+        // One-off tweaks (interrupts, driver keys) have no defaults: no journal entry means FerroTune
+        // changed nothing, and writing "nothing" would erase the user's or the driver's own values.
+        None if is_one_off(&t.id) => return Ok(()),
         None => {
             let mut errors = Vec::new();
             for op in &t.reg {
@@ -375,8 +421,8 @@ mod tests {
             desc_en: String::new(),
             desc_ru: String::new(),
             reg: vec![
-                RegOp { hive: Hive::Hkcu, path: P.into(), name: "A".into(), value: Some(Value::Dword(0)), undo: None, extra: false },
-                RegOp { hive: Hive::Hkcu, path: format!(r"{P}\Sub"), name: "B".into(), value: Some(Value::Sz("x".into())), undo: None, extra: false },
+                RegOp { hive: Hive::Hkcu, path: P.into(), name: "A".into(), value: Some(Value::Dword(0)), undo: None, extra: false, absent_ok: false, same_as: Vec::new() },
+                RegOp { hive: Hive::Hkcu, path: format!(r"{P}\Sub"), name: "B".into(), value: Some(Value::Sz("x".into())), undo: None, extra: false, absent_ok: false, same_as: Vec::new() },
             ],
             svc: vec![],
             special: None,
@@ -403,6 +449,21 @@ mod tests {
                 assert!(KNOWN.contains(&g.as_str()), "{}: unknown tag {g}", t.id);
             }
         }
+    }
+
+    /// A cancelled affinity search undoes before anything was applied: the device's own values must stay.
+    #[test]
+    fn undo_without_journal_keeps_device_values() {
+        let j = test_journal("OneOff");
+        let mut t = fake("irq:TEST");
+        let path = format!(r"{P}OneOff");
+        t.reg.truncate(1);
+        t.reg[0].path = path.clone();
+        reg::write(Hive::Hkcu, &path, "A", Some(&Value::Dword(7))).unwrap();
+        undo(&t, &j).unwrap();
+        assert_eq!(reg::read(Hive::Hkcu, &path, "A"), Some(Value::Dword(7)));
+        reg::write(Hive::Hkcu, &path, "A", None).unwrap();
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
     }
 
     #[test]

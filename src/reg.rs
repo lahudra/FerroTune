@@ -297,6 +297,24 @@ pub fn read_string(hive: Hive, path: &str, name: &str) -> Option<String> {
     }
 }
 
+/// Read a number (REG_DWORD or a string with one) under HKEY_USERS, e.g. a service account's settings.
+pub fn read_users_number(path: &str, name: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_USERS, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let (p, n) = (wide(path), wide(name));
+    let mut buf = [0u16; 32];
+    let mut kind = 0u32;
+    let mut len = std::mem::size_of_val(&buf) as u32;
+    let rc = unsafe { RegGetValueW(HKEY_USERS, p.as_ptr(), n.as_ptr(), RRF_RT_REG_DWORD | RRF_RT_REG_SZ, &mut kind, buf.as_mut_ptr().cast(), &mut len) };
+    if rc != 0 {
+        return None;
+    }
+    if kind == REG_DWORD {
+        Some(buf[0] as u32 | (buf[1] as u32) << 16)
+    } else {
+        String::from_utf16_lossy(&buf[..len as usize / 2]).trim_end_matches('\0').trim().parse().ok()
+    }
+}
+
 /// Write `v`, or delete the value when `v` is `None`. Creates the key when needed.
 pub fn write(hive: Hive, path: &str, name: &str, v: Option<&Value>) -> Result<(), String> {
     match v {
@@ -327,6 +345,13 @@ pub fn delete_key_if_empty(hive: Hive, path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn users_number() {
+        // A string value Windows always has for the default profile; a missing one gives None.
+        assert!(read_users_number(r".DEFAULT\Control Panel\Keyboard", "KeyboardSpeed").is_some_and(|v| v <= 31));
+        assert_eq!(read_users_number(r".DEFAULT\Control Panel\Keyboard", "FerroTuneNothing"), None);
+    }
 
     const T: &str = r"Software\FerroTune\UnitTest";
 

@@ -139,8 +139,10 @@ fn gpus() -> Vec<Gpu> {
     const CLASS: &str = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
     let Ok(Some(class)) = reg::Key::open(Hive::Hklm, CLASS, false) else { return Vec::new() };
     let mut out: Vec<Gpu> = Vec::new();
+    // A card that was swapped out keeps its key here: only the ones in the PC now count.
+    let present = crate::irq::display_keys();
     for sub in class.subkeys() {
-        if !sub.chars().all(|c| c.is_ascii_digit()) {
+        if !sub.chars().all(|c| c.is_ascii_digit()) || (!present.is_empty() && !present.contains(&sub)) {
             continue;
         }
         let path = format!(r"{CLASS}\{sub}");
@@ -177,8 +179,17 @@ fn short_vendor(s: &str) -> String {
     s.to_string()
 }
 
+/// A battery alone is not enough: a desktop with a USB-connected UPS reports one too.
 fn laptop() -> bool {
+    #[link(name = "powrprof")]
+    unsafe extern "system" {
+        fn PowerDeterminePlatformRoleEx(version: u32) -> i32;
+    }
     unsafe {
+        // 1 desktop, 3 workstation, 4-5 and 7 servers (what the board's firmware says about itself).
+        if matches!(PowerDeterminePlatformRoleEx(2), 1 | 3 | 4 | 5 | 7) {
+            return false;
+        }
         let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
         // BatteryFlag 128 = no system battery; 255 = unknown.
         GetSystemPowerStatus(&mut s) != 0 && s.BatteryFlag != 128 && s.BatteryFlag != 255
@@ -206,22 +217,25 @@ pub fn detect() -> HwInfo {
     let major = if build >= 22000 { "11" } else { "10" };
     let windows = format!("Windows {major} {edition} {display} (build {build}.{ubr})");
 
+    let gpus = match std::env::var("FERROTUNE_FAKE_GPU") {
+        // FERROTUNE_FAKE_GPU="AMD Radeon RX 7800 XT": preview another card's pages (screenshots).
+        Ok(name) => vec![Gpu { vendor: vendor_of(&name), name, driver: "32.0.21045.11001".into() }],
+        Err(_) => gpus(),
+    };
+    // Some laptops call themselves a desktop: the graphics card's name tells.
+    let laptop = laptop() || gpus.iter().any(|g| g.name.to_ascii_lowercase().contains("laptop"));
     HwInfo {
         cpu,
         cpu_vendor,
         cores: core_count(),
         threads,
         ram_gb: ram_gb(),
-        // FERROTUNE_FAKE_GPU="AMD Radeon RX 7800 XT": preview another card's pages (screenshots).
-        gpus: match std::env::var("FERROTUNE_FAKE_GPU") {
-            Ok(name) => vec![Gpu { vendor: vendor_of(&name), name, driver: "32.0.21045.11001".into() }],
-            Err(_) => gpus(),
-        },
+        gpus,
         board,
         bios,
         windows,
         build,
-        laptop: laptop(),
+        laptop,
     }
 }
 

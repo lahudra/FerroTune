@@ -34,8 +34,27 @@ pub fn adjust(t: &mut Tweak) {
     match kind(t) {
         "dxprefs" => {
             let cur = reg::read_string(Hive::Hkcu, DX_PATH, DX_NAME).unwrap_or_default();
+            // (dx_with leaves the string alone when the entry is already there, whatever its position.)
             if let Some(op) = t.reg.iter_mut().find(|o| o.name == DX_NAME) {
                 op.value = Some(Value::Sz(dx_with(&cur, "SwapEffectUpgradeEnable", "1")));
+            }
+        }
+        // Only the hotkey bit (4) matters: the other bits are the user's own Sticky Keys settings.
+        "sticky" => {
+            for op in &mut t.reg {
+                if let Some(cur) = reg::read_string(op.hive, &op.path, &op.name).and_then(|s| s.parse::<u32>().ok()) {
+                    op.value = Some(Value::Sz((cur & !4).to_string()));
+                }
+            }
+        }
+        // Switch off only the animation bits of the mask, keep the rest as the user has it.
+        "animations" => {
+            for op in t.reg.iter_mut().filter(|o| o.name == "UserPreferencesMask") {
+                if let (Some(Value::Binary(cur)), Some(Value::Binary(want)), Some(Value::Binary(default))) = (reg::read(op.hive, &op.path, &op.name), &op.value, &op.undo) {
+                    if cur.len() == want.len() && cur.len() == default.len() {
+                        op.value = Some(Value::Binary(mask_without(&cur, want, default)));
+                    }
+                }
             }
         }
         // Defender's service keys differ between Windows builds: never create missing ones.
@@ -62,6 +81,10 @@ pub fn adjust(t: &mut Tweak) {
             }
             None => {}
         },
+        "delivery" if sharing_off_in_settings(t) => {
+            t.desc_ru.push_str(" Сейчас: раздача уже выключена в Параметрах Windows, твик не нужен.");
+            t.desc_en.push_str(" Now: sharing is already off in Windows Settings, the tweak is not needed.");
+        }
         "vbs" if !hypervisor_present() => {
             t.desc_ru.push_str(" Сейчас VBS не работает: виртуализация выключена в BIOS или не запущена.");
             t.desc_en.push_str(" VBS is not running now: virtualization is off in the BIOS or not started.");
@@ -105,13 +128,16 @@ pub fn status(t: &Tweak) -> Option<Status> {
     match kind(t) {
         // SetTimerResolution and the like count: the timer really is at 0.5 ms for every program.
         "timer" if other_holder_only().is_some() => Some(Status::Applied),
+        // The autostart entry is there but switched off in Task Manager: after a reboot nothing holds the timer.
+        "timer" if reg::read(Hive::Hkcu, RUN, TIMER_RUN).is_some() && crate::autostart::user_run_off(TIMER_RUN) => Some(Status::Partial),
         "shadercache" => {
             let have = excluded();
             let dirs = shader_dirs();
-            let n = dirs.iter().filter(|d| have.iter().any(|h| h.eq_ignore_ascii_case(&d.to_string_lossy()))).count();
-            Some(if n == 0 { Status::NotApplied } else if n == dirs.len() { Status::Applied } else { Status::Partial })
+            let n = dirs.iter().filter(|d| covered(&d.to_string_lossy(), &have)).count();
+            Some(if n == dirs.len() { Status::Applied } else if n == 0 { Status::NotApplied } else { Status::Partial })
         }
-        "power" => Some(if active_scheme().as_deref() == Some(PLAN) { Status::Applied } else { Status::NotApplied }),
+        // FerroTune's plan, or the user's own plan with the very same values.
+        "power" => Some(if active_scheme().is_some_and(|s| s == PLAN || plan_matches(&s)) { Status::Applied } else { Status::NotApplied }),
         // Nothing in the firmware for Windows to run: the same as blocked.
         "wpbt" if !firmware_has_wpbt() => Some(Status::Applied),
         // No HwSchMode value: the driver decides. Once the value is there it wins (even before a reboot).
@@ -120,11 +146,50 @@ pub fn status(t: &Tweak) -> Option<Status> {
         }
         // VBS runs on the Windows hypervisor: without one it is off, whatever the registry says.
         "vbs" if !hypervisor_present() => Some(Status::Applied),
+        // The switch in Windows Settings does the same; the policy, when set, wins over it.
+        "delivery" if sharing_off_in_settings(t) => Some(Status::Applied),
         _ => None,
     }
 }
 
+/// Values that count as "on" although they are not the exact bytes FerroTune writes.
+pub fn value_ok(op: &crate::tweaks::RegOp, cur: Option<&Value>) -> bool {
+    // The timer's autostart entry of another FerroTune copy works as long as that copy is still there.
+    if op.name == TIMER_RUN {
+        let Some(Value::Sz(cmd)) = cur else { return false };
+        return cmd.ends_with("--timer") && crate::autoruns::image_of(cmd).is_some_and(|p| p.is_file());
+    }
+    false
+}
+
+const TIMER_RUN: &str = "FerroTune Timer";
+
+/// Why a tweak has nothing to do on this PC right now.
+pub fn unavailable(t: &Tweak) -> Option<String> {
+    match kind(t) {
+        "shadercache" if !defender_running() => Some(l("Microsoft Defender не работает: исключения не нужны", "Microsoft Defender is not running: no exclusions needed").into()),
+        _ => None,
+    }
+}
+
+/// `cur` with the bits switched off that the tweak switches off (on in `default`, off in `want`).
+fn mask_without(cur: &[u8], want: &[u8], default: &[u8]) -> Vec<u8> {
+    cur.iter().zip(want).zip(default).map(|((c, w), d)| c & !(d & !w)).collect()
+}
+
 // ───────────────────────────── hardware facts ─────────────────────────────
+
+/// "Allow downloads from other PCs" is off in Windows Settings and no policy overrides it.
+/// The switch is stored for the NetworkService account, readable by administrators only.
+fn sharing_off_in_settings(t: &Tweak) -> bool {
+    const PATH: &str = r"S-1-5-20\Software\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Settings";
+    t.reg.iter().all(|o| reg::read(o.hive, &o.path, &o.name).is_none()) && reg::read_users_number(PATH, "DownloadMode").is_some_and(no_peers)
+}
+
+/// Delivery Optimization modes without other PCs: 0 HTTP only, 99 simple, 100 bypass.
+fn no_peers(mode: u32) -> bool {
+    matches!(mode, 0 | 99 | 100)
+}
 
 /// Does the motherboard firmware publish a WPBT ACPI table (a program for Windows to run at boot)?
 pub fn firmware_has_wpbt() -> bool {
@@ -244,14 +309,19 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
 pub fn after_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "power" => power_apply(),
-        "timer" => crate::timer::spawn(),
+        "timer" => {
+            if crate::autostart::user_run_off(TIMER_RUN) {
+                crate::autostart::user_run_allow(TIMER_RUN)?;
+            }
+            crate::timer::spawn()
+        }
         "hibernate" => run(tool("powercfg.exe").args(["/hibernate", "off"])),
         "shadercache" => {
             let have = excluded();
             let add: Vec<String> = shader_dirs()
                 .iter()
                 .map(|d| d.to_string_lossy().to_string())
-                .filter(|d| !have.iter().any(|h| h.eq_ignore_ascii_case(d)))
+                .filter(|d| !covered(d, &have))
                 .collect();
             if add.is_empty() {
                 return Ok(());
@@ -301,7 +371,7 @@ fn run(c: &mut Command) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        let msg = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let msg = crate::sys::console_text(&out.stdout).trim().to_string();
         Err(if msg.is_empty() { format!("{:?}: {}", c.get_program(), out.status) } else { msg })
     }
 }
@@ -329,6 +399,69 @@ fn scheme_exists(guid: &str) -> bool {
     tool("powercfg.exe").args(["/query", guid]).output().is_ok_and(|o| o.status.success())
 }
 
+const CPU: &str = "54533251-82be-4824-96c1-47b60b740d00";
+const DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
+const USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
+const PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
+const SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
+
+/// (subgroup, setting, value on mains power).
+const PLAN_SETTINGS: &[(&str, &str, u32)] = &[
+    (CPU, "0cc5b647-c1df-4637-891a-dec35c318583", 100), // core parking: min cores 100% (no parking)
+    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 0),   // energy performance preference 0 (Balanced: 25)
+    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", 0),   //   same, efficiency class 1
+    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6865", 0),   //   same, efficiency class 2
+    (CPU, "45bcc044-d885-43e2-8605-ee0ec6e96b59", 100), // boost policy 100
+    (CPU, "be337238-0d82-4146-a960-4f3749d470c7", 2),   // boost mode aggressive
+    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964c", 5),   // minimum processor state 5%
+    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964d", 100), //   efficiency class 1 minimum 100%
+    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964e", 100), //   efficiency class 2 minimum 100%
+    (CPU, "4d2b0152-7d5c-498b-88e2-34345392a2c5", 10),  // performance time check interval 10 ms
+    (CPU, "943c8cb6-6f93-4227-ad87-e9a3feec08d1", 60),  // core parking over-utilisation threshold
+    (CPU, "2ddd5a84-5a71-437e-912a-db0b8c788732", 7),   // core parking increase time
+    (CPU, "dfd10d17-d5eb-45dd-877a-9a34ddd15c82", 20),  // core parking decrease time
+    (DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", 0),  // turn off hard disk: never
+    (DISK, "dab60367-53fe-4fbc-825e-521d069d2456", 0),  // AHCI link power management: adaptive 0
+    (DISK, "0b2d69d7-a2a1-449c-9680-f91c70521c60", 0),  // AHCI HIPM/DIPM: active
+    (DISK, "d639518a-e56d-4345-8af2-b9f32fb26109", 0),  // primary NVMe idle timeout 0
+    (DISK, "fc95af4d-40e7-4b6d-835a-56d131dbc80e", 0),  // primary NVMe latency tolerance 0
+    (DISK, "dbc9e238-6de9-49e3-92cd-8c2b4946b472", 0),  // secondary NVMe latency tolerance 0
+    (USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 0),   // USB selective suspend off
+    (USB, "0853a681-27c8-4100-a2fd-82013e970683", 0),   // hub selective suspend timeout 0
+    (USB, "d4e98f31-5ffe-4ce1-be31-1b38b384c009", 0),   // USB 3 link power management off
+    (PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", 0),  // PCIe link state power management off
+    (SLEEP, "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d", 0), // no sleep with remote opens
+];
+
+fn guid(s: &str) -> Option<windows_sys::core::GUID> {
+    let hex: String = s.chars().filter(|c| *c != '-').collect();
+    u128::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 32).map(windows_sys::core::GUID::from_u128)
+}
+
+/// Does another plan already hold every value FerroTune's plan would set? Settings this PC
+/// does not have are skipped.
+fn plan_matches(scheme: &str) -> bool {
+    use windows_sys::core::GUID;
+    #[link(name = "powrprof")]
+    unsafe extern "system" {
+        fn PowerReadACValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: *mut u32) -> u32;
+    }
+    let Some(scheme) = guid(scheme) else { return false };
+    let mut known = 0;
+    for (sub, setting, want) in PLAN_SETTINGS {
+        let (Some(sub), Some(setting)) = (guid(sub), guid(setting)) else { return false };
+        let mut v = 0u32;
+        if unsafe { PowerReadACValueIndex(std::ptr::null_mut(), &scheme, &sub, &setting, &mut v) } != 0 {
+            continue;
+        }
+        if v != *want {
+            return false;
+        }
+        known += 1;
+    }
+    known >= 8
+}
+
 fn power_apply() -> Result<(), String> {
     let cur = active_scheme().ok_or("powercfg /getactivescheme")?;
     if cur != PLAN {
@@ -340,37 +473,7 @@ fn power_apply() -> Result<(), String> {
     }
     let _ = run(tool("powercfg.exe").args(["/changename", PLAN, "FerroTune", "FerroTune: no core parking, no PCIe/USB power saving"]));
     // Values from the author's tuned "Ryzen 7500F Pro" plan (sleep, screen and brightness left as the user had them).
-    const CPU: &str = "54533251-82be-4824-96c1-47b60b740d00";
-    const DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
-    const USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
-    const PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
-    const SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
-    for (sub, setting, value) in [
-        (CPU, "0cc5b647-c1df-4637-891a-dec35c318583", 100), // core parking: min cores 100% (no parking)
-        (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 0),   // energy performance preference 0 (Balanced: 25)
-        (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", 0),   //   same, efficiency class 1
-        (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6865", 0),   //   same, efficiency class 2
-        (CPU, "45bcc044-d885-43e2-8605-ee0ec6e96b59", 100), // boost policy 100
-        (CPU, "be337238-0d82-4146-a960-4f3749d470c7", 2),   // boost mode aggressive
-        (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964c", 5),   // minimum processor state 5%
-        (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964d", 100), //   efficiency class 1 minimum 100%
-        (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964e", 100), //   efficiency class 2 minimum 100%
-        (CPU, "4d2b0152-7d5c-498b-88e2-34345392a2c5", 10),  // performance time check interval 10 ms
-        (CPU, "943c8cb6-6f93-4227-ad87-e9a3feec08d1", 60),  // core parking over-utilisation threshold
-        (CPU, "2ddd5a84-5a71-437e-912a-db0b8c788732", 7),   // core parking increase time
-        (CPU, "dfd10d17-d5eb-45dd-877a-9a34ddd15c82", 20),  // core parking decrease time
-        (DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", 0),  // turn off hard disk: never
-        (DISK, "dab60367-53fe-4fbc-825e-521d069d2456", 0),  // AHCI link power management: adaptive 0
-        (DISK, "0b2d69d7-a2a1-449c-9680-f91c70521c60", 0),  // AHCI HIPM/DIPM: active
-        (DISK, "d639518a-e56d-4345-8af2-b9f32fb26109", 0),  // primary NVMe idle timeout 0
-        (DISK, "fc95af4d-40e7-4b6d-835a-56d131dbc80e", 0),  // primary NVMe latency tolerance 0
-        (DISK, "dbc9e238-6de9-49e3-92cd-8c2b4946b472", 0),  // secondary NVMe latency tolerance 0
-        (USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 0),   // USB selective suspend off
-        (USB, "0853a681-27c8-4100-a2fd-82013e970683", 0),   // hub selective suspend timeout 0
-        (USB, "d4e98f31-5ffe-4ce1-be31-1b38b384c009", 0),   // USB 3 link power management off
-        (PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", 0),  // PCIe link state power management off
-        (SLEEP, "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d", 0), // no sleep with remote opens
-    ] {
+    for (sub, setting, value) in PLAN_SETTINGS {
         // Some settings do not exist on every PC (hybrid classes, NVMe): ignore single failures.
         let _ = run(tool("powercfg.exe").args(["/setacvalueindex", PLAN, sub, setting, &value.to_string()]));
     }
@@ -402,6 +505,10 @@ const DX_NAME: &str = "DirectXUserGlobalSettings";
 
 /// Set `key=value;` inside DirectX's `a=1;b=0;` string, keeping every other entry.
 fn dx_with(cur: &str, key: &str, value: &str) -> String {
+    let entry = format!("{key}={value}");
+    if cur.split(';').any(|p| p.trim() == entry) {
+        return cur.to_string();
+    }
     let mut out: Vec<String> = cur
         .split(';')
         .filter(|p| !p.is_empty() && p.split('=').next() != Some(key))
@@ -411,6 +518,7 @@ fn dx_with(cur: &str, key: &str, value: &str) -> String {
     out.join(";") + ";"
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +527,38 @@ mod tests {
     fn dx_string_keeps_other_entries() {
         assert_eq!(dx_with("", "SwapEffectUpgradeEnable", "1"), "SwapEffectUpgradeEnable=1;");
         assert_eq!(dx_with("VRROptimizeEnable=0;SwapEffectUpgradeEnable=0;", "SwapEffectUpgradeEnable", "1"), "VRROptimizeEnable=0;SwapEffectUpgradeEnable=1;");
+    }
+
+    #[test]
+    fn dx_string_already_set() {
+        // Windows Settings may keep the entry first: that is "on", not a change to make.
+        let s = "SwapEffectUpgradeEnable=1;VRROptimizeEnable=0;";
+        assert_eq!(dx_with(s, "SwapEffectUpgradeEnable", "1"), s);
+    }
+
+    #[test]
+    fn mask_keeps_other_bits() {
+        let (want, default) = ([144, 18, 3, 128, 16, 0, 0, 0], [158, 30, 7, 128, 18, 0, 0, 0]);
+        assert_eq!(mask_without(&default, &want, &default), want);
+        // Bit 0 (active window tracking) is the user's: it stays.
+        assert_eq!(mask_without(&[159, 30, 7, 128, 18, 0, 0, 0], &want, &default)[0], 145);
+        assert_eq!(mask_without(&want, &want, &default), want);
+    }
+
+    #[test]
+    fn exclusions_cover_subfolders() {
+        let have = vec![r"C:\Users\a\AppData\Local\NVIDIA".to_string(), r"D:\Games\".to_string()];
+        assert!(covered(r"c:\users\a\appdata\local\nvidia\DXCache", &have));
+        assert!(covered(r"D:\Games", &have));
+        assert!(!covered(r"C:\Users\a\AppData\Local\NVIDIA Corporation", &have));
+    }
+
+    #[test]
+    fn plan_values() {
+        assert!(PLAN_SETTINGS.iter().all(|(a, b, _)| guid(a).is_some() && guid(b).is_some()));
+        assert!(!plan_matches(BALANCED));
+        let g = guid(BALANCED).unwrap();
+        assert_eq!((g.data1, g.data4[7]), (0x381b4222, 0x2e));
     }
 
     #[test]
@@ -446,6 +586,15 @@ fn excluded() -> Vec<String> {
         Ok(Some(k)) => k.value_names(),
         _ => Vec::new(),
     }
+}
+
+/// Is this folder excluded, by itself or through a folder above it?
+fn covered(dir: &str, have: &[String]) -> bool {
+    let d = dir.to_lowercase();
+    have.iter().any(|h| {
+        let h = h.trim_end_matches('\\').to_lowercase();
+        !h.is_empty() && (d == h || d.strip_prefix(&h).is_some_and(|rest| rest.starts_with('\\')))
+    })
 }
 
 fn defender_running() -> bool {
@@ -520,7 +669,7 @@ fn mp(cmdlet: &str, paths: &[String]) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        Err(format!("{cmdlet}: {}", String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or("").trim()))
+        Err(format!("{cmdlet}: {}", crate::sys::console_text(&out.stderr).lines().next().unwrap_or("").trim()))
     }
 }
 

@@ -88,7 +88,8 @@ fn folders(id: &str) -> Vec<PathBuf> {
     let (local, win, pd) = (env("LOCALAPPDATA"), windir(), env("ProgramData"));
     let drive = win.ancestors().last().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(r"C:\"));
     match id {
-        "temp" => vec![std::env::temp_dir(), local.join("Temp"), win.join("Temp")],
+        // %TEMP% can be set to anything, even a whole drive: only a folder that is called temp is cleaned.
+        "temp" => std::iter::once(std::env::temp_dir()).filter(|p| is_temp(p)).chain([local.join("Temp"), win.join("Temp")]).collect(),
         "wu" => vec![win.join(r"SoftwareDistribution\Download")],
         "do" => vec![win.join(r"ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache")],
         "dumps" => vec![
@@ -108,11 +109,21 @@ fn folders(id: &str) -> Vec<PathBuf> {
             local.join(r"AMD\DxCache"),
             local.join(r"AMD\DxcCache"),
             local.join(r"AMD\GLCache"),
+            local.join(r"AMD\Dx9Cache"),
+            local.join(r"AMD\OglCache"),
+            pd.join(r"NVIDIA Corporation\NV_Cache"),
             local.join(r"AMD\VkCache"),
             local.join(r"Intel\ShaderCache"),
         ],
         _ => vec![],
     }
+}
+
+fn is_temp(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| {
+        let n = n.to_string_lossy().to_lowercase();
+        n.contains("temp") || n.contains("tmp")
+    })
 }
 
 fn single_files(id: &str) -> Vec<PathBuf> {
@@ -128,7 +139,9 @@ fn is_link(m: &std::fs::Metadata) -> bool {
 }
 
 fn young(m: &std::fs::Metadata, id: &str) -> bool {
-    id == "temp" && m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|age| age < Duration::from_secs(2 * 3600))
+    // Creation counts too: an installer unpacks files with old dates, they are still in use.
+    let recent = |t: std::io::Result<SystemTime>| t.is_ok_and(|t| SystemTime::now().duration_since(t).map_or(true, |age| age < Duration::from_secs(2 * 3600)));
+    id == "temp" && (recent(m.modified()) || recent(m.created()))
 }
 
 fn walk(dir: &Path, id: &str, delete: bool, total: &mut u64) {
@@ -141,7 +154,7 @@ fn walk(dir: &Path, id: &str, delete: bool, total: &mut u64) {
         }
         if m.is_dir() {
             walk(&p, id, delete, total);
-            if delete {
+            if delete && !young(&m, id) {
                 let _ = std::fs::remove_dir(&p); // only succeeds when empty
             }
         } else if !young(&m, id) {
@@ -154,10 +167,12 @@ fn walk(dir: &Path, id: &str, delete: bool, total: &mut u64) {
     }
 }
 
+/// Existing folders, each once. %TEMP% may be a short name (C:\Users\1234~1\...): compare the real path.
 fn dedup(mut v: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = Vec::<String>::new();
     v.retain(|p| {
-        let k = p.to_string_lossy().to_lowercase();
+        let Some(real) = p.canonicalize().ok().filter(|_| p.is_absolute()) else { return false };
+        let k = real.to_string_lossy().to_lowercase();
         let new = !seen.contains(&k);
         seen.push(k);
         new
@@ -233,6 +248,25 @@ mod tests {
         walk(&root, "dumps", true, &mut freed);
         assert_eq!(freed, 1000);
         assert!(root.exists() && !root.join("a").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn temp_folder_rules() {
+        assert!(is_temp(Path::new(r"C:\Users\a\AppData\Local\Temp")) && is_temp(Path::new(r"D:\tmp")));
+        assert!(!is_temp(Path::new(r"D:\")) && !is_temp(Path::new(r"D:\Games")));
+        let t = std::env::temp_dir();
+        assert_eq!(dedup(vec![t.clone(), t.join("."), PathBuf::from("Temp"), PathBuf::from(r"C:\no\such")]).len(), 1);
+        // Just created: kept, whatever its date says; an empty fresh folder too.
+        let root = t.join("ferrotune-young-test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("new")).unwrap();
+        let f = std::fs::File::create(root.join("old-date.bin")).unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(90 * 86400)).unwrap();
+        drop(f);
+        let mut freed = 0;
+        walk(&root, "temp", true, &mut freed);
+        assert!(root.join("old-date.bin").exists() && root.join("new").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

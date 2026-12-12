@@ -34,7 +34,7 @@ fn row(d: &Device, want: &Settings, threads: usize, j: &Journal) -> IrqRow {
     let mut info = format!(
         "{} {}",
         d.irq_count,
-        l(if d.irq_count == 1 { "прерывание" } else { "прерываний" }, if d.irq_count == 1 { "interrupt" } else { "interrupts" })
+        crate::sys::plural(d.irq_count, ["прерывание", "прерывания", "прерываний"], ["interrupt", "interrupts"])
     );
     info += &match (d.msix_capable, d.msi_capable) {
         (true, _) => format!(" · MSI-X {} {}", l("до", "up to"), d.max_messages),
@@ -85,6 +85,7 @@ fn reload(st: &mut State) {
 }
 
 pub fn setup(ui: &AppWindow, threads: usize) {
+    let threads = threads.min(64); // one processor group: what an interrupt mask can hold
     let st = Rc::new(RefCell::new(State { devices: vec![], want: vec![], shown: vec![], show_all: false, threads }));
     reload(&mut st.borrow_mut());
     rebuild(ui, &mut st.borrow_mut());
@@ -191,6 +192,7 @@ pub fn setup(ui: &AppWindow, threads: usize) {
                     ui.set_irq_status(SharedString::from(msg));
                     ui.set_irq_busy(false);
                     ui.invoke_irq_reload();
+                    ui.invoke_ua_refresh();
                 });
             });
         })

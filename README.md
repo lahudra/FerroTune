@@ -14,6 +14,7 @@ and an FPS benchmark. Every change is journaled and undone with one click.
 - **Optimize in one click.** Turns on the safe tweaks that fit your hardware: telemetry, background services, Edge
   in the background, mouse acceleration, Game DVR, power plan, timer resolution, shader cache scanning and more.
   Optionally spreads GPU and USB interrupts over the best CPU cores (AutoAffinity).
+- **Undo everything.** One button on the Overview puts back every change FerroTune made, from its journal.
 - **Windows tweaks.** 32 tweaks in levels (safe, advanced, risky), each with an honest description of what it
   gives and what it costs. The status reads the real state, including what was set by group policy, the BIOS
   (WPBT) or the graphics driver (HAGS).
@@ -21,14 +22,15 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   point. It never creates one behind your back; it tells you how.
 - **FPS benchmark.** A 3-minute DirectX 11 load modelled on a CS2 frame (game logic over memory, engine threads,
   hundreds of draw calls, smokes). Run it before and after to see what the changes gave: average, 1% and 0.1% low.
-- **Startup.** Sign-in programs, scheduled tasks, services, drivers, Explorer extensions and Internet Explorer add-ons,
+- **Startup.** Sign-in programs, Microsoft Store apps, scheduled tasks, services, drivers, Explorer extensions and Internet Explorer add-ons,
   with publishers and signature checks. Entries disabled in Sysinternals Autoruns show up and toggle the same way.
   A hijack check looks at the places malware hides in.
 - **Remove bloat.** Preinstalled Store apps in groups (ads, Microsoft extras, maybe-useful), with sizes. Removed apps
   can be put back from the Microsoft Store.
 - **Disk cleanup.** Temp files, Windows Update and Delivery Optimization caches, crash dumps, extracted driver
   installers, shader caches, Recycle Bin, with sizes before you clean.
-- **Interrupts / MSI.** MSI mode, priority and CPU affinity per device, plus a precise per-core search with the benchmark.
+- **Interrupts / MSI.** MSI mode, priority and CPU affinity per device, plus a precise per-core search: it
+  looks at which cores your game uses, then benchmarks the GPU on the free ones.
 - **Latency and cores.** DPC/ISR latency per core and driver, core speed ranking.
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner): automatic per-core Curve Optimizer for Ryzen 7000.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
