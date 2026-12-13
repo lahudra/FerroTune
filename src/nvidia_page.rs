@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
-use crate::hw::{HwInfo, Vendor};
+use crate::hw::{Gpu, HwInfo, Vendor};
 use crate::nvidia::{self, OPTIONAL};
 use crate::sys::l;
 use crate::{AppWindow, NvComp};
@@ -32,6 +32,63 @@ fn update_cache(ui: &AppWindow) {
     if !ui.get_nv_busy() {
         ui.set_nv_ready(ready);
     }
+}
+
+/// The full list of drivers for this card, fetched from NVIDIA in the background.
+fn load_list(ui: &AppWindow, g: &Gpu, laptop: bool) {
+    ui.set_nv_drivers_failed(false);
+    ui.set_nv_drivers_note(l("Загружаю список с сайта NVIDIA…", "Loading the list from NVIDIA…").into());
+    let (name, installed, weak, laptop) = (g.name.clone(), g.driver.clone(), ui.as_weak(), laptop);
+    // "newest" (cards that only get security updates now): the top of NVIDIA's list.
+    let newest = nvidia::recommend(nvidia::family(&g.name)).is_some_and(|r| r.version == "newest");
+    let alt_newest = nvidia::recommend(nvidia::family(&g.name)).is_some_and(|r| r.alt.as_deref() == Some("newest"));
+    std::thread::spawn(move || {
+        let r = nvidia::driver_list(&name, laptop);
+        let _ = weak.upgrade_in_event_loop(move |ui| match r {
+            Ok(list) => {
+                let n = list.len();
+                if newest {
+                    if let Some(first) = list.first() {
+                        ui.set_nv_rec_version(first.version.clone().into());
+                        ui.set_nv_version(first.version.clone().into());
+                    }
+                }
+                if alt_newest {
+                    if let Some(first) = list.first() {
+                        ui.set_nv_alt_version(first.version.clone().into());
+                    }
+                }
+                let rec = ui.get_nv_rec_version().to_string();
+                let alt = ui.get_nv_alt_version().to_string();
+                let rows: Vec<crate::NvDrv> = list
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, d)| crate::NvDrv {
+                        newest: i == 0,
+                        recommended: d.version == rec,
+                        alt: d.version == alt,
+                        installed: d.version == installed,
+                        version: d.version.into(),
+                        date: d.date.into(),
+                    })
+                    .collect();
+                if ui.get_nv_version().is_empty() {
+                    if let Some(first) = rows.first() {
+                        ui.set_nv_version(first.version.clone());
+                    }
+                }
+                ui.set_nv_drivers(ModelRc::new(VecModel::from(rows)));
+                ui.set_nv_drivers_note(
+                    format!("{n} {}", l("версий с сайта NVIDIA для твоей карты, сверху новые.", "versions from NVIDIA for your card, newest on top.")).into(),
+                );
+                update_cache(&ui);
+            }
+            Err(e) => {
+                ui.set_nv_drivers_failed(true);
+                ui.set_nv_drivers_note(format!("{}: {e}", l("Список не загрузился", "The list did not load")).into());
+            }
+        });
+    });
 }
 
 pub fn setup(ui: &AppWindow, hw: &HwInfo) {
@@ -64,57 +121,10 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
             }
         }
     }
-    // The full list of drivers for this card, fetched from NVIDIA in the background.
     if let Some(g) = gpu {
-        ui.set_nv_drivers_note(l("Загружаю список с сайта NVIDIA…", "Loading the list from NVIDIA…").into());
-        let (name, installed, weak, laptop) = (g.name.clone(), g.driver.clone(), ui.as_weak(), hw.laptop);
-        // "newest" (cards that only get security updates now): the top of NVIDIA's list.
-        let newest = nvidia::recommend(nvidia::family(&g.name)).is_some_and(|r| r.version == "newest");
-        let alt_newest = nvidia::recommend(nvidia::family(&g.name)).is_some_and(|r| r.alt.as_deref() == Some("newest"));
-        std::thread::spawn(move || {
-            let r = nvidia::driver_list(&name, laptop);
-            let _ = weak.upgrade_in_event_loop(move |ui| match r {
-                Ok(list) => {
-                    let n = list.len();
-                    if newest {
-                        if let Some(first) = list.first() {
-                            ui.set_nv_rec_version(first.version.clone().into());
-                            ui.set_nv_version(first.version.clone().into());
-                        }
-                    }
-                    if alt_newest {
-                        if let Some(first) = list.first() {
-                            ui.set_nv_alt_version(first.version.clone().into());
-                        }
-                    }
-                    let rec = ui.get_nv_rec_version().to_string();
-                    let alt = ui.get_nv_alt_version().to_string();
-                    let rows: Vec<crate::NvDrv> = list
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, d)| crate::NvDrv {
-                            newest: i == 0,
-                            recommended: d.version == rec,
-                            alt: d.version == alt,
-                            installed: d.version == installed,
-                            version: d.version.into(),
-                            date: d.date.into(),
-                        })
-                        .collect();
-                    if ui.get_nv_version().is_empty() {
-                        if let Some(first) = rows.first() {
-                            ui.set_nv_version(first.version.clone());
-                        }
-                    }
-                    ui.set_nv_drivers(ModelRc::new(VecModel::from(rows)));
-                    ui.set_nv_drivers_note(
-                        format!("{n} {}", l("версий с сайта NVIDIA для твоей карты, сверху новые.", "versions from NVIDIA for your card, newest on top.")).into(),
-                    );
-                    update_cache(&ui);
-                }
-                Err(e) => ui.set_nv_drivers_note(format!("{}: {e}", l("Список не загрузился", "The list did not load")).into()),
-            });
-        });
+        load_list(ui, g, hw.laptop);
+        let (weak, g, laptop) = (ui.as_weak(), g.clone(), hw.laptop);
+        ui.on_nv_reload_list(move || load_list(&weak.unwrap(), &g, laptop));
     }
     let comps: Vec<NvComp> = OPTIONAL
         .iter()
@@ -265,6 +275,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                 ansel: !official && ui.get_nv_t_ansel(),
                 auto_reboot: ui.get_nv_auto_reboot(),
                 ddu_ours: false,
+                irq: vec![],
             };
             ui.set_nv_busy(true);
             ui.set_nv_status(if job.ddu { l("Запускаю DDU…", "Starting DDU…") } else { l("Запускаю установку…", "Starting the install…") }.into());

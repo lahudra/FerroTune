@@ -755,6 +755,8 @@ export component AppWindow inherits Window {
     in-out property <string> nv-version;
     in property <[NvDrv]> nv-drivers;
     in property <string> nv-drivers-note;
+    in property <bool> nv-drivers-failed;
+    callback nv-reload-list();
     in property <[NvComp]> nv-components;
     in property <bool> nv-busy;
     in property <bool> nv-ready;
@@ -1505,6 +1507,7 @@ export component AppWindow inherits Window {
                     width: 210px; padding-top: 32px; padding-bottom: 12px; spacing: 10px;
                     Text { text: L.t("Версии драйвера", "Driver versions"); color: C.text; font-size: 14px; font-weight: 700; font-family: "Unbounded"; }
                     Text { text: root.nv-drivers-note; color: C.dim; font-size: 11px; wrap: word-wrap; }
+                    if root.nv-drivers-failed : Btn { text: L.t("Загрузить ещё раз", "Load again"); clicked => { root.nv-reload-list(); } }
                     Card {
                         vertical-stretch: 1;
                         ScrollView {
@@ -1542,8 +1545,8 @@ export component AppWindow inherits Window {
                     padding-top: 32px; padding-right: 12px; padding-bottom: 12px; spacing: 16px; alignment: start;
                     Text { text: L.t("Драйвер NVIDIA", "NVIDIA driver"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
                     Text {
-                        text: L.t("Чистый драйвер: только сам драйвер и Панель управления NVIDIA, без NVIDIA App, телеметрии и оверлея. Официальный пакет скачивается прямо с серверов NVIDIA, FerroTune проверяет подпись NVIDIA и распаковывает только нужное. Файлы NVIDIA не изменяются.",
-                                  "A clean driver: just the driver and the NVIDIA Control Panel, without NVIDIA App, telemetry or the overlay. The official package comes straight from NVIDIA's servers; FerroTune checks NVIDIA's signature and extracts only what is needed. NVIDIA's files are not modified.");
+                        text: L.t("Чистый драйвер: только сам драйвер и Панель управления NVIDIA, без NVIDIA App, телеметрии и оверлея. Официальный пакет скачивается прямо с серверов NVIDIA, FerroTune проверяет подпись NVIDIA и распаковывает только нужное. Файлы драйвера не изменяются.",
+                                  "A clean driver: just the driver and the NVIDIA Control Panel, without NVIDIA App, telemetry or the overlay. The official package comes straight from NVIDIA's servers; FerroTune checks NVIDIA's signature and extracts only what is needed. Driver files are not modified.");
                         color: C.dim; font-size: 13px; wrap: word-wrap;
                     }
                     if !root.nv-has-gpu : Card {
@@ -1631,7 +1634,7 @@ export component AppWindow inherits Window {
                             CheckRow {
                                 checked: true; enabled: false;
                                 title: L.t("Без телеметрии установщика и драйвера", "No installer or driver telemetry");
-                                note: L.t("Всегда: компоненты телеметрии и NVIDIA App не распаковываются, плагин RAS не ставится.", "Always: telemetry and NVIDIA App are not extracted, the RAS plugin is not installed.");
+                                note: L.t("Всегда: NVIDIA App и её телеметрия не распаковываются, из установщика убраны ссылки на рекламу и отчёт, а телеметрия самого драйвера выключается штатным выключателем NVIDIA.", "Always: NVIDIA App and its telemetry are not extracted, the installer's ad and report links are removed, and the driver's own telemetry is turned off with NVIDIA's switch.");
                             }
                             CheckRow {
                                 checked <=> root.nv-t-mpo;
@@ -1659,8 +1662,8 @@ export component AppWindow inherits Window {
                                 note: L.t("Через 60 секунд после установки, отменить можно.", "60 seconds after the install, can be cancelled.");
                             }
                             Text {
-                                text: L.t("Файлы драйвера не изменяются и подпись NVIDIA остаётся родной: никаких «неподписанных драйверов» и чужих сертификатов, античиты не ругаются. Твики применяются после установки, MPO и HDCP откатываются из журнала.",
-                                          "Driver files are not modified and NVIDIA's signature stays intact: no \"unsigned driver\" warning or foreign certificates, anti-cheats are happy. Tweaks are applied after the install; MPO and HDCP are journaled for undo.");
+                                text: L.t("Файлы драйвера не изменяются и подпись NVIDIA остаётся родной: никаких «неподписанных драйверов» и чужих сертификатов, античиты не ругаются. Твики применяются после установки, MPO, HDCP и телеметрия откатываются из журнала.",
+                                          "Driver files are not modified and NVIDIA's signature stays intact: no \"unsigned driver\" warning or foreign certificates, anti-cheats are happy. Tweaks are applied after the install; MPO, HDCP and telemetry are journaled for undo.");
                                 color: C.dim; font-size: 11px; wrap: word-wrap;
                             }
                         }

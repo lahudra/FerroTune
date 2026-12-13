@@ -390,8 +390,8 @@ reg = [
 ]
 
 [[tweak]]
+# Not in one click: some players lose FPS with it, so it is a choice, not a default.
 id = "windowed_games"
-oneclick = true
 tags = ["input", "smooth"]
 category = "gaming"
 level = "advanced"
@@ -400,8 +400,8 @@ requires = ["win11"]
 special = "dxprefs"
 title_en = "Optimizations for windowed games"
 title_ru = "Оптимизации для оконных игр"
-desc_en = "Windows 11 runs older DirectX 10/11 games in windowed and borderless mode with the modern flip model: lower latency, VRR and Auto HDR work. Opinions differ: some games feel better, some players see stutter or overlay issues. Try it and undo if you do not like it."
-desc_ru = "Windows 11 запускает старые игры на DirectX 10/11 в оконном режиме и «без рамки» через современную модель вывода: меньше задержка, работают VRR и Auto HDR. Мнения расходятся: где-то лучше, у кого-то появляются фризы или проблемы с оверлеями. Попробуй и откати, если не понравится."
+desc_en = "Windows 11 runs older DirectX 10/11 games in windowed and borderless mode with the modern flip model: lower latency, VRR and Auto HDR work. Opinions differ: some games feel better, some players lose FPS or see stutter and overlay issues. Try it and undo if you do not like it."
+desc_ru = "Windows 11 запускает старые игры на DirectX 10/11 в оконном режиме и «без рамки» через современную модель вывода: меньше задержка, работают VRR и Auto HDR. Мнения расходятся: где-то лучше, у кого-то падает FPS, появляются фризы или проблемы с оверлеями. Попробуй и откати, если не понравится."
 reg = [
   { hive = "HKCU", path = 'Software\Microsoft\DirectX\UserGpuPreferences', name = "DirectXUserGlobalSettings", value = { type = "Sz", data = "" } },
 ]

@@ -151,6 +151,29 @@ fn show_plan(ui: &AppWindow, p: &Plan) {
     ui.set_aa_mice(mice.into());
 }
 
+/// Seconds between the click and the measurement: time to switch back to the game, so that the switch
+/// itself (a display mode change, a load spike) is not in the result.
+const START_DELAY: u64 = 5;
+
+fn starting_in(left: u64) -> String {
+    format!("{} {left} {}. {}", l("Замер начнётся через", "Measuring starts in"), l("сек", "s"), l("Вернись в игру, переключение окон в замер не попадёт.", "Switch back to your game, the switch itself is not measured."))
+}
+
+/// Calls `tick` with the steps left, once per `step`. False when cancelled.
+fn countdown(steps: u64, cancel: &AtomicBool, step: std::time::Duration, tick: impl Fn(u64)) -> bool {
+    for left in (1..=steps).rev() {
+        tick(left);
+        let end = std::time::Instant::now() + step;
+        while std::time::Instant::now() < end {
+            if cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            std::thread::sleep(step.min(std::time::Duration::from_millis(50)));
+        }
+    }
+    !cancel.load(Ordering::SeqCst)
+}
+
 pub fn setup(ui: &AppWindow) {
     let cancel = Arc::new(AtomicBool::new(false));
     {
@@ -164,9 +187,23 @@ pub fn setup(ui: &AppWindow) {
             let secs = ui.get_lat_secs().max(5) as u64;
             cancel.store(false, Ordering::SeqCst);
             ui.set_lat_busy(true);
-            ui.set_lat_status(format!("{} {secs} {}… {}", l("Замеряю", "Measuring for"), l("сек", "s"), l("Пользуйся ПК как обычно: двигай мышь, включи музыку или игру.", "Use the PC as usual: move the mouse, play music or a game.")).into());
+            ui.set_lat_status(starting_in(START_DELAY).into());
             let (weak, cancel) = (weak.clone(), cancel.clone());
             std::thread::spawn(move || {
+                let w = weak.clone();
+                let go = countdown(START_DELAY, &cancel, std::time::Duration::from_secs(1), |left| {
+                    let _ = w.upgrade_in_event_loop(move |ui| ui.set_lat_status(starting_in(left).into()));
+                });
+                if !go {
+                    let _ = weak.upgrade_in_event_loop(|ui| {
+                        ui.set_lat_busy(false);
+                        ui.set_lat_status(l("Замер отменён.", "Measurement cancelled.").into());
+                    });
+                    return;
+                }
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_lat_status(format!("{} {secs} {}… {}", l("Замеряю", "Measuring for"), l("сек", "s"), l("Пользуйся ПК как обычно: двигай мышь, включи музыку или игру.", "Use the PC as usual: move the mouse, play music or a game.")).into());
+                });
                 let r = latency::measure(secs, &cancel);
                 let _ = weak.upgrade_in_event_loop(move |ui| {
                     ui.set_lat_busy(false);
@@ -378,4 +415,24 @@ pub fn setup_precise(ui: &AppWindow) {
 thread_local! {
     /// The last AutoAffinity result, waiting for "Apply" (UI thread only).
     static PENDING: RefCell<Option<Plan>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn countdown_waits_ticks_and_cancels() {
+        let cancel = AtomicBool::new(false);
+        let seen = RefCell::new(Vec::new());
+        let t = Instant::now();
+        assert!(countdown(3, &cancel, Duration::from_millis(20), |n| seen.borrow_mut().push(n)));
+        assert_eq!(*seen.borrow(), [3, 2, 1]);
+        assert!(t.elapsed() >= Duration::from_millis(60));
+        // Cancelled in the middle: stops at once, the measurement must not start.
+        let t = Instant::now();
+        assert!(!countdown(5, &cancel, Duration::from_secs(1), |_| cancel.store(true, Ordering::SeqCst)));
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
 }

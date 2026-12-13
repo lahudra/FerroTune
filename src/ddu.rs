@@ -29,6 +29,10 @@ pub fn installed() -> bool {
     exe_path().exists()
 }
 
+pub fn running() -> bool {
+    crate::sys::process_names().iter().any(|p| p.eq_ignore_ascii_case("Display Driver Uninstaller.exe"))
+}
+
 /// DDU's exe must be Wagnardsoft-signed; an unsigned one is accepted only inside Program Files
 /// (admin-only), where our own signed installer just put it.
 fn check_exe(exe: &Path) -> Result<(), String> {

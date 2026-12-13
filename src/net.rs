@@ -115,8 +115,21 @@ pub fn get_text(url: &str) -> Result<String, String> {
     get_text_h(url, "")
 }
 
-/// `get_text` with extra request headers.
+/// `get_text` with extra request headers. A request that got no answer at all (time-out, cut
+/// connection) is tried again: NVIDIA's list server drops one now and then.
 pub fn get_text_h(url: &str, headers: &str) -> Result<String, String> {
+    let mut r = get_once(url, headers);
+    for _ in 0..2 {
+        if !matches!(&r, Err(e) if e.contains("WinHTTP error")) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        r = get_once(url, headers);
+    }
+    r
+}
+
+fn get_once(url: &str, headers: &str) -> Result<String, String> {
     let (_s, _c, r) = open_h(url, headers)?;
     let mut out = Vec::new();
     let mut buf = vec![0u8; 1 << 16];

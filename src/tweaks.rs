@@ -570,6 +570,7 @@ mod tests {
         assert!(t.unavailable(&hw).is_some());
         hw.cores = 6;
         assert!(t.unavailable(&hw).is_none());
+        assert!(catalog().iter().any(|t| t.id == "windowed_games" && !t.oneclick));
         assert!(catalog().iter().any(|t| t.id == "nic_moderation" && t.requires.iter().any(|r| r == "cores6") && !t.oneclick));
     }
 

@@ -9,6 +9,7 @@ use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
+use crate::irq;
 use crate::nvidia;
 use crate::reg::{self, Hive, Key, Value};
 use crate::sys::l;
@@ -34,6 +35,10 @@ pub struct Job {
     /// DDU was installed by FerroTune for this job (removed again at the end).
     #[serde(default)]
     pub ddu_ours: bool,
+    /// Interrupt settings made with FerroTune on NVIDIA devices (instance, settings). DDU removes the
+    /// card from Windows together with them, so they are put back after the install.
+    #[serde(default)]
+    pub irq: Vec<(String, irq::Settings)>,
 }
 
 fn job_path(root: &Path) -> PathBuf {
@@ -85,6 +90,10 @@ pub fn start(mut job: Job) -> Result<String, String> {
     if !job.folder.join("setup.exe").exists() {
         return Err(l("Сначала подготовь драйвер.", "Prepare the driver first.").into());
     }
+    if crate::ddu::running() {
+        return Err(l("DDU уже открыт. Дождись перезагрузки или закрой его.", "DDU is already open. Wait for the restart or close it.").into());
+    }
+    job.irq = saved_irq();
     if !job.ddu {
         save(&root, &job)?;
         use std::os::windows::process::CommandExt;
@@ -97,20 +106,30 @@ pub fn start(mut job: Job) -> Result<String, String> {
     if unsafe { windows_sys::Win32::System::Power::GetSystemPowerStatus(&mut power) } != 0 && power.ACLineStatus == 0 {
         return Err(l("Подключи зарядку: с DDU драйвер ставится после перезагрузки, от батареи Windows её не продолжит.", "Plug in the charger: with DDU the driver is installed after a restart, and Windows will not continue on battery.").into());
     }
+    let j = Journal::default();
     // Windows must not put its own driver on the card between the clean and our install.
-    if let Some(t) = no_wu_tweak() {
-        tweaks::apply(&t, &Journal::default())?;
-    }
-    save(&root, &job)?;
-    create_task()?;
+    let no_wu = no_wu_tweak();
+    let no_wu_was_on = no_wu.as_ref().is_some_and(|t| j.has(&t.id));
     let r = (|| {
+        if let Some(t) = &no_wu {
+            tweaks::apply(t, &j)?;
+        }
+        save(&root, &job)?;
+        create_task()?;
         job.ddu_ours = crate::ddu::ensure(&root)?;
         save(&root, &job)?;
         crate::ddu::clean_nvidia_and_restart()
     })();
     if let Err(e) = r {
+        // Nothing was removed yet: leave the PC as it was.
         delete_task();
         let _ = std::fs::remove_file(job_path(&root));
+        if job.ddu_ours {
+            crate::ddu::uninstall();
+        }
+        if let Some(t) = no_wu.filter(|t| !no_wu_was_on && j.has(&t.id)) {
+            let _ = tweaks::undo(&t, &j);
+        }
         return Err(e);
     }
     Ok(l(
@@ -118,6 +137,41 @@ pub fn start(mut job: Job) -> Result<String, String> {
         "DDU is removing the old driver; the PC will then restart by itself. After you sign in, FerroTune installs the new driver.",
     )
     .into())
+}
+
+/// Interrupt settings FerroTune made on NVIDIA devices, as they are now.
+fn saved_irq() -> Vec<(String, irq::Settings)> {
+    let j = Journal::default();
+    irq::devices()
+        .into_iter()
+        .filter(|d| d.instance.to_ascii_uppercase().starts_with(r"PCI\VEN_10DE") && j.has(&format!("irq:{}", d.instance)))
+        .map(|d| (d.instance, d.settings))
+        .collect()
+}
+
+/// Put them back if the install lost them. Returns true if something was written (needs a restart).
+fn restore_irq(saved: &[(String, irq::Settings)], j: &Journal) -> bool {
+    if saved.is_empty() {
+        return false;
+    }
+    let devs = irq::devices();
+    let mut changed = false;
+    for (instance, want) in saved {
+        // A card that waits for the restart has no interrupts yet, but its key is already there.
+        let Some(d) = devs.iter().find(|d| d.instance.eq_ignore_ascii_case(instance)).cloned().or_else(|| irq::bare_device(instance)) else {
+            continue; // Windows has no such device any more
+        };
+        if d.settings != *want {
+            let name = format!("{} ({})", l("Прерывания как были", "Interrupt settings put back"), d.name);
+            changed |= step(&name, tweaks::apply(&irq::as_tweak(&d, want), j));
+        }
+    }
+    changed
+}
+
+/// Version of the NVIDIA driver Windows uses now, "617.42".
+fn installed_version() -> Option<String> {
+    crate::hw::detect().gpus.into_iter().find(|g| g.vendor == crate::hw::Vendor::Nvidia).map(|g| g.driver)
 }
 
 // ───────────────────────────── driver tweaks ─────────────────────────────
@@ -197,6 +251,54 @@ pub fn hda_sleep_tweak() -> Option<Tweak> {
     (!ops.is_empty()).then(|| dyn_tweak("nv_hda_sleep", "NVIDIA HD Audio no sleep", ops))
 }
 
+const CONTAINER: &str = r"SYSTEM\CurrentControlSet\Services\NVDisplay.ContainerLocalSystem\Parameters\LocalSystem";
+
+/// Driver telemetry off: NVIDIA's display service loads the plugin `_DisplayDriverRAS.dll` (it sends
+/// data about the PC and the card). `DisableLoad = 1` is the service's own switch for a plugin, so no
+/// driver file changes. The service clears only the value 2, which the driver's INF sets for a moment.
+pub fn telemetry_tweak() -> Option<Tweak> {
+    reg::key_exists(Hive::Hklm, CONTAINER)
+        .then(|| dyn_tweak("nv_telemetry", "NVIDIA driver telemetry off", vec![op(format!(r"{CONTAINER}\_DisplayDriverRAS"), "DisableLoad", Value::Dword(1))]))
+}
+
+/// The NVIDIA Control Panel package and its license, shipped inside the driver folder.
+fn control_panel_files(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (mut app, mut license) = (None, None);
+    for e in std::fs::read_dir(folder.join("Display.Driver").join("NVCPL")).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        if name.ends_with(".appx") || name.ends_with(".msix") || name.ends_with(".appxbundle") || name.ends_with(".msixbundle") {
+            app = Some(e.path());
+        } else if name.contains("license") && name.ends_with(".xml") {
+            license = Some(e.path());
+        }
+    }
+    Some((app?, license?))
+}
+
+/// The driver leaves its Control Panel to the Microsoft Store, and Windows skips that when apps for
+/// devices are not allowed to download (our own tweaks do that) or the Store is gone. So add it from
+/// the package, with the same command NVIDIA's installer has for PC makers. Windows checks the
+/// package's signature and license; the app appears after the next sign-in.
+fn install_control_panel(folder: &Path) -> Result<(), String> {
+    let (app, license) = control_panel_files(folder)
+        .ok_or_else(|| l("в этом драйвере её нет, поставь «NVIDIA Control Panel» из Microsoft Store", "not in this driver, get \"NVIDIA Control Panel\" from the Microsoft Store").to_string())?;
+    use std::os::windows::process::CommandExt;
+    let out = Command::new(nvidia::system_tool("Dism.exe"))
+        .args(["/English", "/Online", "/Add-ProvisionedAppxPackage"])
+        .arg(format!("/PackagePath:{}", app.display()))
+        .arg(format!("/LicensePath:{}", license.display()))
+        .arg("/Region:all")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("DISM: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let text = crate::sys::console_text(&out.stdout);
+    let why = text.lines().map(str::trim).find(|x| x.starts_with("Error")).unwrap_or("").to_string();
+    Err(format!("DISM {} {why}. {}", out.status, l("Поставь «NVIDIA Control Panel» из Microsoft Store.", "Get \"NVIDIA Control Panel\" from the Microsoft Store.")))
+}
+
 /// NVIDIA's own tool from the installed driver: `NvCameraEnable.exe off` (Ansel).
 fn ansel_off() -> Result<(), String> {
     let store = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\DriverStore\FileRepository");
@@ -214,11 +316,14 @@ fn ansel_off() -> Result<(), String> {
     let (_, tool) = best.ok_or("NvCameraEnable.exe not found")?;
     crate::trust::require_signer(&tool, nvidia::SIGNER)?;
     use std::os::windows::process::CommandExt;
-    let st = Command::new(&tool).arg("off").creation_flags(CREATE_NO_WINDOW).status().map_err(|e| e.to_string())?;
-    if st.success() {
+    let out = Command::new(&tool).arg("off").creation_flags(CREATE_NO_WINDOW).output().map_err(|e| e.to_string())?;
+    // The tool prints its errors ("NVAPI Error: ...", "NvAPI_DRS_... -1"): do not trust the exit code alone.
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let lower = text.to_lowercase();
+    if out.status.success() && !lower.contains("error") && !lower.contains("nvapi") {
         Ok(())
     } else {
-        Err(format!("NvCameraEnable: {st}"))
+        Err(format!("NvCameraEnable: {} {}", out.status, text.trim()))
     }
 }
 
@@ -245,6 +350,13 @@ fn pause() {
     say(l("\nНажми Enter, чтобы закрыть окно...", "\nPress Enter to close this window..."));
     let mut s = String::new();
     let _ = std::io::stdin().read_line(&mut s);
+}
+
+fn retry_hint() -> &'static str {
+    l(
+        "\nПодготовленный драйвер на месте: открой FerroTune → «Драйвер NVIDIA» и нажми «Установить» ещё раз, можно без DDU.",
+        "\nThe prepared driver is still there: open FerroTune → \"NVIDIA driver\" and press Install again, DDU is not needed this time.",
+    )
 }
 
 /// `ferrotune --nv-finish`: install the prepared driver and apply the driver tweaks.
@@ -274,10 +386,20 @@ pub fn finish() -> i32 {
     }
 
     let mut reboot = false;
+    let j = Journal::default();
     if job.official {
         say(&format!("{} {}…", l("Открываю официальный установщик NVIDIA", "Opening NVIDIA's official installer"), job.version));
-        let ok = Command::new(&setup).current_dir(&job.folder).status().map(|s| s.success()).unwrap_or(false);
-        step(l("Установщик NVIDIA закрыт", "NVIDIA installer closed"), if ok { Ok(()) } else { Err(l("с ошибкой или отменён", "with an error or cancelled").into()) });
+        // Its exit code does not tell "cancelled" from "restart needed": look at the driver itself.
+        let _ = Command::new(&setup).current_dir(&job.folder).status();
+        let ok = installed_version().as_deref() == Some(&job.version);
+        step(l("Драйвер установлен", "Driver installed"), if ok { Ok(()) } else { Err(l("установщик закрыт, но этой версии в системе нет", "the installer was closed, but this version is not in the system").into()) });
+        if ok {
+            reboot = true;
+            restore_irq(&job.irq, &j);
+            step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
+        } else {
+            say(retry_hint());
+        }
     } else {
         say(&format!(
             "{} {} {}",
@@ -291,13 +413,19 @@ pub fn finish() -> i32 {
             if job.ddu_ours {
                 crate::ddu::uninstall();
             }
+            say(retry_hint());
             pause();
             return 1;
         }
         reboot |= code == 1;
+        if let Some(v) = installed_version().filter(|v| *v != job.version) {
+            say(&format!("  · {} {v}", l("Windows пока показывает версию", "Windows still shows version")));
+            reboot = true;
+        }
+        reboot |= restore_irq(&job.irq, &j);
+        reboot |= step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
 
         say(l("\nТвики драйвера:", "\nDriver tweaks:"));
-        let j = Journal::default();
         if job.mpo {
             if let Some(t) = tweaks::catalog().into_iter().find(|t| t.id == "mpo_off") {
                 reboot |= step("Multiplane Overlay (MPO) off", tweaks::apply(&t, &j));
@@ -316,15 +444,21 @@ pub fn finish() -> i32 {
         if job.ansel {
             step("Ansel off", ansel_off());
         }
-        let ras = PathBuf::from(std::env::var("ProgramW6432").unwrap_or_else(|_| r"C:\Program Files".into())).join(r"NVIDIA Corporation\DisplayDriverRAS");
-        step(
-            l("Телеметрия драйвера (плагин RAS) не установлена", "Driver telemetry (RAS plugin) not installed"),
-            if ras.exists() { Err(l("папка DisplayDriverRAS есть", "the DisplayDriverRAS folder exists").into()) } else { Ok(()) },
-        );
+        match telemetry_tweak() {
+            Some(t) => reboot |= step(l("Телеметрия драйвера выключена", "Driver telemetry off"), tweaks::apply(&t, &j)),
+            None => say(l("  · Служба NVIDIA не найдена, телеметрию выключать не в чем", "  · NVIDIA's service was not found, there is no telemetry to turn off")),
+        }
     }
     if job.ddu_ours {
         crate::ddu::uninstall();
         say(l("  ✓ DDU удалён", "  ✓ DDU removed"));
+    }
+
+    if job.ddu {
+        say(l(
+            "  · Твик «Windows не ставит драйверы сама» остался включён, чтобы Windows не подменила драйвер. Выключить можно во вкладке «Твики».",
+            "  · The tweak \"Windows does not install drivers by itself\" stays on, so Windows does not swap the driver. You can turn it off on the Tweaks page.",
+        ));
     }
 
     say("");
@@ -356,10 +490,56 @@ mod tests {
     }
 
     #[test]
+    fn control_panel_needs_package_and_license() {
+        let root = std::env::temp_dir().join("ferrotune-cpl-test");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("Display.Driver").join("NVCPL");
+        assert!(control_panel_files(&root).is_none());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("7e01.appx"), b"x").unwrap();
+        assert!(control_panel_files(&root).is_none());
+        std::fs::write(dir.join("7e01_License1.xml"), b"x").unwrap();
+        std::fs::write(dir.join("AUMIDs.txt"), b"x").unwrap();
+        let (a, b) = control_panel_files(&root).unwrap();
+        assert!(a.ends_with("7e01.appx") && b.ends_with("7e01_License1.xml"));
+        std::fs::remove_dir_all(&root).unwrap();
+        // The package prepared on this PC, if there is one.
+        if let Ok(rd) = std::fs::read_dir(r"C:\ProgramData\FerroTune\nvidia") {
+            for d in rd.flatten().filter(|d| d.path().join("setup.exe").exists()) {
+                eprintln!("{:?}", control_panel_files(&d.path()));
+            }
+        }
+    }
+
+    /// Read-only: the switch sits next to the plugin settings NVIDIA's INF writes.
+    #[test]
+    fn telemetry_tweak_uses_the_service_key() {
+        if let Some(t) = telemetry_tweak() {
+            assert!(t.reg[0].path.ends_with(r"Parameters\LocalSystem\_DisplayDriverRAS") && t.reg[0].value == Some(Value::Dword(1)));
+        }
+    }
+
+    #[test]
     fn job_roundtrip() {
-        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, ddu_ours: false };
+        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, ddu_ours: false, irq: vec![("PCI\\VEN_10DE".into(), irq::Settings { msi: Some(true), priority: 3, cpus: 64 })] };
         let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
         assert_eq!(back.version, "617.42");
         assert!(back.ddu && !back.official);
+        assert_eq!(back.irq, j.irq);
+        // A job saved by 0.2.0 has no "irq": it must still load after the restart.
+        let mut old = serde_json::to_value(&j).unwrap();
+        old.as_object_mut().unwrap().remove("irq");
+        assert!(serde_json::from_value::<Job>(old).unwrap().irq.is_empty());
+    }
+
+    /// Read-only: only NVIDIA devices with a journal entry are remembered, with their live settings.
+    #[test]
+    fn saved_irq_matches_the_devices() {
+        let devs = irq::devices();
+        for (id, s) in saved_irq() {
+            eprintln!("{id}: {s:?}");
+            assert!(devs.iter().any(|d| d.instance == id && d.settings == s));
+        }
+        assert!(!restore_irq(&saved_irq(), &Journal::default())); // nothing lost, nothing written
     }
 }

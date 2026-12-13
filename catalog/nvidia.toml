@@ -1,7 +1,7 @@
 # Recommended NVIDIA driver per GPU family.
 #
 # Picked from what players report, not from NVIDIA's "latest" (the newest drivers are often the buggiest).
-# Table from the FerroTune author, 2026-12-11: 617.42 only for RTX 50; older cards run best on older drivers.
+# Table from the FerroTune author, 2026-12-13: 617.14 for RTX 50; older cards run best on older drivers.
 # Every version is checked against NVIDIA's own driver list for each series.
 # FerroTune always downloads the official package from NVIDIA's own servers and never redistributes drivers.
 #
@@ -11,9 +11,10 @@
 
 [[recommend]]
 families = ["blackwell"]
-version = "617.42"
-note_en = "617.42 is the most stable and smoothest driver for RTX 50 right now, the FerroTune author runs it too (CS2, RTX 5060). The newer 621 drivers have a lot of bugs: don't chase the newest. If a DisplayPort monitor goes black on 617.42, pick 610.88 on the left."
-note_ru = "617.42 сейчас самая стабильная и плавная для RTX 50, автор FerroTune тоже на ней (CS2, RTX 5060). В более новых 621 очень много багов: за новейшей не гонись. Если монитор по DisplayPort гаснет на 617.42, выбери слева 610.88."
+version = "617.14"
+alt = "617.42"
+note_en = "617.14 is what the FerroTune author runs now (CS2, RTX 5060), after 617.42. 617.42 is the second choice: it was stable and smooth too. The newer 621 drivers have a lot of bugs: don't chase the newest. If a DisplayPort monitor goes black on 617.42, pick 610.88 on the left."
+note_ru = "617.14 сейчас стоит у автора FerroTune (CS2, RTX 5060), перешёл на неё с 617.42. Запасная 617.42: тоже стабильная и плавная. В более новых 621 очень много багов: за новейшей не гонись. Если монитор по DisplayPort гаснет на 617.42, выбери слева 610.88."
 
 [[recommend]]
 families = ["ada", "ampere"]

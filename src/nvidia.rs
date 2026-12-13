@@ -319,7 +319,8 @@ fn ready_file(out: &Path) -> PathBuf {
 fn parts(extras: &[&str], official: bool) -> String {
     let mut v = if official { vec!["official"] } else { extras.to_vec() };
     v.sort();
-    format!("driver {}", v.join(" "))
+    // "2": without the installer's online ads (folders from FerroTune 0.2.0 are prepared again).
+    format!("driver2 {}", v.join(" "))
 }
 
 /// Is this folder fully extracted, with exactly these parts?
@@ -373,9 +374,37 @@ pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Resul
             return Err(format!("unexpected {bad} in the prepared folder"));
         }
     }
+    if !official {
+        no_installer_ads(&out.join("NVI2").join("presentations.cfg"))?;
+    }
     trust::require_signer(&out.join("setup.exe"), SIGNER)?;
     std::fs::write(ready_file(out), parts(extras, official)).map_err(|e| e.to_string())?;
     Ok(dir_size(out))
+}
+
+/// The installer's own settings file has two NVIDIA links: ads shown while installing, and a report
+/// of the parts that were picked. Both are emptied (NVCleanstall does the same). The file is plain
+/// text without a signature; the driver itself is not touched.
+fn no_installer_ads(cfg: &Path) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", cfg.display());
+    if !cfg.exists() {
+        return Ok(());
+    }
+    let text = String::from_utf8(std::fs::read(cfg).map_err(err)?).map_err(|e| format!("{}: {e}", cfg.display()))?;
+    std::fs::write(cfg, without_ads(&text)).map_err(err)
+}
+
+fn without_ads(text: &str) -> String {
+    let mut out = text.to_string();
+    for name in ["ProgressPresentationUrl", "ProgressPresentationSelectedPackageUrl"] {
+        let key = format!("name=\"{name}\" value=\"");
+        if let Some(from) = out.find(&key).map(|i| i + key.len()) {
+            if let Some(len) = out[from..].find('"') {
+                out.replace_range(from..from + len, "");
+            }
+        }
+    }
+    out
 }
 
 fn dir_size(p: &Path) -> u64 {
@@ -473,6 +502,15 @@ mod tests {
         assert!(!official_url("https://evil.com/Windows/466.47/466.47-x.exe", "466.47"));
     }
 
+    #[test]
+    fn installer_links_are_emptied() {
+        let a = r#"<string name="ProgressPresentationUrl" value="https://a/b?c"/><string name="X" value="y"/><string name="ProgressPresentationSelectedPackageUrl" value="https://d/"/>"#;
+        let b = r#"<string name="ProgressPresentationUrl" value=""/><string name="X" value="y"/><string name="ProgressPresentationSelectedPackageUrl" value=""/>"#;
+        assert_eq!(without_ads(a), b);
+        assert_eq!(without_ads(b), b);
+        assert_eq!(without_ads("<x/>"), "<x/>");
+    }
+
     /// Runs only when a real package is given: FERROTUNE_NV_PKG=path\to\617.42.exe
     #[test]
     fn prepare_real_package() {
@@ -483,6 +521,8 @@ mod tests {
         assert!(!out.join("PhysX").exists());
         assert!(!out.join("NvApp/NvApp.nvi").exists());
         assert!(out.join("NvApp/Unified_EULA").exists());
+        let cfg = std::fs::read_to_string(out.join("NVI2/presentations.cfg")).unwrap();
+        assert!(!cfg.contains("http") && cfg.contains("ProgressPresentationUrl"), "{cfg}");
         assert!(size > 1 << 30);
         std::fs::remove_dir_all(&out).unwrap();
     }

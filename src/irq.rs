@@ -24,7 +24,7 @@ pub enum Kind {
     Other,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     /// MSISupported: None = not set (driver default).
     pub msi: Option<bool>,
@@ -129,10 +129,15 @@ pub fn display_keys() -> Vec<String> {
 /// The interrupt tweak of a device that is not connected any more, to put its values back.
 /// None when Windows has no trace of it: nothing to restore.
 pub fn gone_tweak(instance: &str) -> Option<Tweak> {
+    bare_device(instance).map(|d| as_tweak(&d, &Settings::default()))
+}
+
+/// A device known to Windows by its registry key only (not started yet, or unplugged).
+pub fn bare_device(instance: &str) -> Option<Device> {
     if !reg::key_exists(Hive::Hklm, &format!(r"SYSTEM\CurrentControlSet\Enum\{instance}")) {
         return None;
     }
-    let dev = Device {
+    Some(Device {
         instance: instance.to_string(),
         name: instance.to_string(),
         kind: Kind::Other,
@@ -144,9 +149,8 @@ pub fn gone_tweak(instance: &str) -> Option<Tweak> {
         usb_children: vec![],
         has_mouse: false,
         has_keyboard: false,
-        settings: Settings::default(),
-    };
-    Some(as_tweak(&dev, &Settings::default()))
+        settings: read_settings(instance),
+    })
 }
 
 fn instance_id(dev: u32) -> String {

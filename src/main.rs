@@ -691,6 +691,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             .cloned()
                             .or_else(|| nv_job::hdcp_tweak().filter(|t| t.id == id))
                             .or_else(|| nv_job::hda_sleep_tweak().filter(|t| t.id == id))
+                            .or_else(|| nv_job::telemetry_tweak().filter(|t| t.id == id))
                     };
                     // The device and its registry key are gone (card swapped, driver wiped): nothing left to undo.
                     if t.is_none() && (id.starts_with("irq:") || id.starts_with("nv_")) && j.forget(&id).is_ok() {
