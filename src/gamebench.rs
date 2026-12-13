@@ -258,7 +258,8 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
         unsafe {
             let mut device = None;
             let mut ctx = None;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
+            let (adapter, kind) = crate::bench::game_adapter();
+            D3D11CreateDevice(adapter.as_ref(), kind, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
                 .map_err(e)?;
             let device: ID3D11Device = device.ok_or("no device")?;
             let ctx: ID3D11DeviceContext = ctx.ok_or("no context")?;

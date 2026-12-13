@@ -54,6 +54,8 @@ pub fn family(name: &str) -> Family {
     };
     if let Some(m) = model("RTX") {
         return match m / 1000 {
+            // The RTX 2050 (laptops) is an Ampere chip, GA107, despite its name.
+            _ if m == 2050 => Family::Ampere,
             5 => Family::Blackwell,
             4 => Family::Ada,
             3 => Family::Ampere,
@@ -450,6 +452,12 @@ mod tests {
         assert!(p[0].version.starts_with("58"), "{}", p[0].version);
         let last = &p[p.len() - 1].version;
         assert!(!super::package_url(last, false).contains("win11"), "{}", super::package_url(last, false));
+        // Laptop card: notebook package, and the recommended version is really offered for it.
+        let n = super::driver_list("NVIDIA GeForce RTX 2050", true).unwrap();
+        let rec = super::recommend(super::family("NVIDIA GeForce RTX 2050")).unwrap().version;
+        eprintln!("RTX 2050: {} drivers, {} .. {}, recommended {rec}", n.len(), n[0].version, n[n.len() - 1].version);
+        assert!(n.iter().any(|d| d.version == rec));
+        assert!(super::package_url(&rec, true).contains("-notebook-"), "{}", super::package_url(&rec, true));
     }
 
     use super::*;
@@ -460,6 +468,7 @@ mod tests {
         assert_eq!(family("NVIDIA GeForce RTX 4090 Laptop GPU"), Family::Ada);
         assert_eq!(family("NVIDIA GeForce RTX 3060 Ti"), Family::Ampere);
         assert_eq!(family("NVIDIA GeForce RTX 2080 SUPER"), Family::Turing);
+        assert_eq!(family("NVIDIA GeForce RTX 2050"), Family::Ampere);
         assert_eq!(family("NVIDIA GeForce GTX 1660 SUPER"), Family::Turing);
         assert_eq!(family("NVIDIA GeForce GTX 1080 Ti"), Family::Pascal);
         assert_eq!(family("NVIDIA GeForce GTX 970"), Family::Maxwell);

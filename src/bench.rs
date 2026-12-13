@@ -162,6 +162,19 @@ pub(crate) fn window() -> std::result::Result<(HWND, u32, u32), String> {
     }
 }
 
+/// The card games run on. Windows' default adapter is the one the screen hangs on: on a laptop with two
+/// GPUs that is the integrated one, and the benchmark would measure the wrong card.
+pub fn game_adapter() -> (Option<IDXGIAdapter>, D3D_DRIVER_TYPE) {
+    let best = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByGpuPreference::<IDXGIAdapter>(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE))
+            .ok()
+    };
+    // With a given adapter the driver type must be UNKNOWN.
+    let kind = if best.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+    (best, kind)
+}
+
 /// Run the benchmark: `warmup` + `secs` of measured frames.
 pub fn run(secs: u64) -> std::result::Result<Result, String> {
     let (hwnd, width, height) = window()?;
@@ -169,7 +182,8 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
     unsafe {
         let mut device = None;
         let mut ctx = None;
-        D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
+        let (adapter, kind) = game_adapter();
+        D3D11CreateDevice(adapter.as_ref(), kind, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut ctx))
             .map_err(e)?;
         let device: ID3D11Device = device.ok_or("no device")?;
         let ctx: ID3D11DeviceContext = ctx.ok_or("no context")?;
@@ -297,6 +311,32 @@ pub fn run_child(secs: u64) -> std::result::Result<Result, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The benchmark's device opens on the fast card and can present (no window, nothing is drawn).
+    #[test]
+    fn device_opens_on_the_game_adapter() {
+        unsafe {
+            let (adapter, kind) = game_adapter();
+            let Some(a) = &adapter else { return }; // no graphics card (CI)
+            let d = a.GetDesc().unwrap();
+            let name = String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string();
+            eprintln!("game adapter: {name}, {} MB", d.DedicatedVideoMemory >> 20);
+            let mut device: Option<ID3D11Device> = None;
+            D3D11CreateDevice(a, kind, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0), Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None).unwrap();
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                ..Default::default()
+            };
+            factory.CreateSwapChainForComposition(&device.unwrap(), &desc, None).unwrap();
+        }
+    }
 
     #[test]
     fn lows_follow_slow_frames() {
