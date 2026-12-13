@@ -57,6 +57,8 @@ const DEVPKEY_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_
 const DEVPKEY_CLASS: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 9 };
 const DEVPKEY_DRIVER: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 11 };
 const DEVPKEY_BUS_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x540b947e_8b40_45bc_a8a2_6a0b894cbda2), pid: 4 };
+/// Bluetooth devices: is the link up.
+const DEVPKEY_CONNECTED: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29), pid: 15 };
 const DEVPKEY_INT_SUPPORT: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 14 };
 const DEVPKEY_INT_MAX: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x3ab22e31_8264_4b4e_9af5_a8d2d8e33e62), pid: 15 };
 
@@ -89,6 +91,7 @@ fn prop_u32(dev: u32, key: &DEVPROPKEY) -> Option<u32> {
 }
 
 /// A device that is in the PC right now (removed cards and boards leave entries in the registry).
+#[derive(Clone, Debug)]
 pub struct Node {
     pub instance: String,
     pub name: String,
@@ -276,6 +279,28 @@ pub fn is_started(instance: &str) -> bool {
         }
         status & DN_STARTED != 0 && problem == 0
     }
+}
+
+/// Switched off by hand in Device Manager.
+pub fn is_disabled(instance: &str) -> bool {
+    let id = crate::sys::wide(instance);
+    let (mut dev, mut status, mut problem) = (0u32, 0u32, 0u32);
+    unsafe {
+        CM_Locate_DevNodeW(&mut dev, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS
+            && CM_Get_DevNode_Status(&mut status, &mut problem, dev, 0) == CR_SUCCESS
+            && status & DN_HAS_PROBLEM != 0
+            && problem == CM_PROB_DISABLED
+    }
+}
+
+/// Is a paired Bluetooth device connected right now? None = Windows does not say.
+pub fn is_connected(instance: &str) -> Option<bool> {
+    let id = crate::sys::wide(instance);
+    let mut dev = 0u32;
+    if unsafe { CM_Locate_DevNodeW(&mut dev, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return Some(false); // gone in the meantime
+    }
+    prop_bytes(dev, &DEVPKEY_CONNECTED)?.first().map(|&x| x != 0)
 }
 
 /// Restart a device so new interrupt settings take effect without a reboot

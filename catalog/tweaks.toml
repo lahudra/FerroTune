@@ -571,6 +571,41 @@ svc = [
 ]
 
 [[tweak]]
+id = "wifi_off"
+tags = ["background"]
+category = "system"
+level = "safe"
+restart = "reboot"
+special = "wifi"
+title_en = "Turn off Wi-Fi services"
+title_ru = "Выключить службы Wi-Fi"
+desc_en = "For a PC on a cable: the Wi-Fi service stops running in the background and no longer looks for networks, together with the services for the mobile hotspot, WPS and wireless displays. Cable internet and Bluetooth keep working. Lost until you switch it back: Wi-Fi, sharing the internet from this PC, a wireless display (Miracast). Adds no FPS, it only removes what you do not use. Not on a laptop you take with you."
+desc_ru = "Для ПК на кабеле: служба Wi-Fi больше не работает в фоне и не ищет сети, вместе с ней выключаются службы мобильного хот-спота, WPS и беспроводного экрана. Интернет по кабелю и Bluetooth работают как раньше. Пока твик включён, не будет Wi-Fi, раздачи интернета с этого ПК и беспроводного экрана (Miracast). FPS не добавляет, просто убирает лишнее. На ноутбуке, который берёшь с собой, не включай."
+svc = [
+  { name = "WlanSvc", start = "Disabled", undo = "Automatic" },
+  { name = "WFDSConMgrSvc", start = "Disabled", undo = "Manual" },
+  { name = "icssvc", start = "Disabled", undo = "Manual" },
+  { name = "wcncsvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "bluetooth_off"
+tags = ["background"]
+category = "system"
+level = "safe"
+restart = "reboot"
+special = "bluetooth"
+title_en = "Turn off Bluetooth services"
+title_ru = "Выключить службы Bluetooth"
+desc_en = "For a PC where nothing is connected over Bluetooth: its services no longer start. Wi-Fi keeps working, and so do wireless mice, keyboards and headsets with their own USB receiver. Lost until you switch it back: Bluetooth headphones, gamepads, mice, keyboards and phones. Adds no FPS, it only removes what you do not use."
+desc_ru = "Для ПК, к которому ничего не подключено по Bluetooth: его службы больше не запускаются. Wi-Fi работает как раньше, беспроводные мыши, клавиатуры и наушники со своим USB-приёмником тоже. Пока твик включён, не подключатся Bluetooth-наушники, геймпады, мыши, клавиатуры и телефон. FPS не добавляет, просто убирает лишнее."
+svc = [
+  { name = "bthserv", start = "Disabled", undo = "Manual" },
+  { name = "BTAGService", start = "Disabled", undo = "Manual" },
+  { name = "BthAvctpSvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
 id = "search_off"
 tags = ["background"]
 category = "system"

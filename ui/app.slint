@@ -1283,6 +1283,7 @@ export component AppWindow inherits Window {
                     vertical-stretch: 1;
                     VerticalLayout {
                         padding-right: 12px;
+                        alignment: start; // a short list must not stretch its cards to fill the window
                         if root.filter == "all" : SectionHead {
                             title: L.t("Общие · полезны на любом ПК", "Common · useful on any PC");
                             note: L.t("Приватность и мусор: телеметрия, лишнее в Edge и Windows. «Включить общие» отмечает их все.",
@@ -1362,7 +1363,7 @@ export component AppWindow inherits Window {
                 ScrollView {
                     vertical-stretch: 1;
                     VerticalLayout {
-                        padding-right: 12px; spacing: 10px;
+                        padding-right: 12px; spacing: 10px; alignment: start;
                         for d[i] in root.irq-rows : IrqCard {
                             d: d;
                             threads: root.irq-threads;

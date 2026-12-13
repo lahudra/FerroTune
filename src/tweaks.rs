@@ -542,6 +542,23 @@ mod tests {
         let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
     }
 
+    /// Wi-Fi and Bluetooth are separate, share no service, and never come with one click.
+    #[test]
+    fn radio_tweaks_are_separate() {
+        let c = catalog();
+        let get = |id: &str| c.iter().find(|t| t.id == id).unwrap();
+        let (w, b) = (get("wifi_off"), get("bluetooth_off"));
+        assert!(!w.oneclick && !b.oneclick && !w.common && !b.common);
+        assert!(w.svc.iter().all(|x| !b.svc.iter().any(|y| y.name == x.name)));
+        for t in [w, b] {
+            for s in &t.svc {
+                assert!(!c.iter().any(|o| o.id != t.id && o.svc.iter().any(|x| x.name == s.name)), "{} in two tweaks", s.name);
+                eprintln!("{}: {:?}", s.name, svc::get(&s.name));
+            }
+            eprintln!("{}: {:?}, blocked: {:?}", t.id, status(t), t.unavailable(&crate::hw::detect()));
+        }
+    }
+
     /// 4 cores: interrupt moderation stays on. 6 cores: allowed.
     #[test]
     fn moderation_needs_cores() {

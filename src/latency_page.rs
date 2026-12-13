@@ -90,7 +90,15 @@ fn verify(r: &Report) -> String {
             format!("{} CPU {}", l("задано", "set to"), cpus.join("+"))
         };
         let inside: f64 = per_cpu.iter().filter(|(c, _)| *c < 64 && mask >> c & 1 == 1).map(|(_, v)| v).sum();
-        let mark = if mask == 0 { "·" } else if inside / total >= 0.95 { "✓" } else { "✗" };
+        // Wdf01000 is shared: a network card or a USB controller nobody pinned adds its own work to this
+        // group. While most of it runs where it was asked to, the rest is explained, not called a failure.
+        let mostly = mods.contains(&"wdf01000") && inside / total >= 0.5;
+        let mark = if mask == 0 { "·" } else if inside / total >= 0.95 { "✓" } else if mostly { "·" } else { "✕" };
+        let wanted = if mark == "·" && mask != 0 {
+            format!("{wanted} · {}", l("остальное могут занимать сетевая карта и незакреплённые порты USB", "the rest may be the network card and USB ports that are not pinned"))
+        } else {
+            wanted
+        };
         lines.push(format!("{mark} {name}: {actual} · {wanted}"));
     }
     lines.join("\n")

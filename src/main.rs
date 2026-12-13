@@ -21,6 +21,7 @@ mod latency;
 mod latency_page;
 mod net;
 mod nic;
+mod radio;
 mod ram;
 mod nvidia;
 mod nv_job;

@@ -8,6 +8,7 @@
 //! - `dxprefs`: windowed games optimization inside DirectX's shared settings string.
 //! - `shadercache`: shader cache folders added to (and removed from) Defender exclusions.
 //! - `nicpower`, `nicmod`: options of the wired network adapter's driver, then an adapter restart (`nic.rs`).
+//! - `wifi`, `bluetooth`: plain services, refused while the radio is in use (`radio.rs`).
 //! - `xbox`: plain services, the description says whether they run now.
 //! - `clock`: Windows forced onto the motherboard's slow timer by an old guide (`clock.rs`).
 //! - `wpbt`, `hags`, `vbs`: plain registry values, but the status also looks at the hardware: a BIOS
@@ -75,6 +76,21 @@ pub fn adjust(t: &mut Tweak) {
             if !names.is_empty() {
                 t.desc_ru.push_str(&format!(" На этом ПК: {names}."));
                 t.desc_en.push_str(&format!(" On this PC: {names}."));
+            }
+        }
+        "wifi" if crate::tweaks::status(t) != Status::Applied => {
+            let now = crate::radio::wifi_now(crate::svc::running("WlanSvc"));
+            t.desc_ru.push_str(now.0);
+            t.desc_en.push_str(now.1);
+        }
+        "bluetooth" if crate::tweaks::status(t) != Status::Applied => {
+            let now = crate::radio::bluetooth_now(t.svc.iter().any(|s| crate::svc::running(&s.name)));
+            t.desc_ru.push_str(now.0);
+            t.desc_en.push_str(now.1);
+            let names = crate::radio::paired();
+            if !names.is_empty() {
+                t.desc_ru.push_str(&format!(" Перестанут подключаться: {}.", names.join(", ")));
+                t.desc_en.push_str(&format!(" These will stop connecting: {}.", names.join(", ")));
             }
         }
         // Stopped is not the same as off: people see nothing running and wonder why the switch is off.
@@ -192,12 +208,22 @@ const TIMER_RUN: &str = "FerroTune Timer";
 /// Why a tweak has nothing to do on this PC right now.
 pub fn unavailable(t: &Tweak) -> Option<String> {
     match kind(t) {
+        // Switched on earlier: the way back must stay open whatever is connected now.
+        "wifi" | "bluetooth" if crate::tweaks::Journal::default().has(&t.id) => None,
+        "wifi" | "bluetooth" => radio_needed(t),
         "nicpower" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
         "clock" if !crate::clock::readable() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),
         "clock" if crate::clock::forced().is_empty() && !crate::clock::repaired() => Some(l("таймер Windows в порядке, чинить нечего", "the Windows timer is fine, nothing to repair").into()),
         "shadercache" if !defender_running() => Some(l("Microsoft Defender не работает: исключения не нужны", "Microsoft Defender is not running: no exclusions needed").into()),
         _ => None,
     }
+}
+
+fn radio_needed(t: &Tweak) -> Option<String> {
+    if crate::tweaks::status(t) == Status::Applied {
+        return None;
+    }
+    if kind(t) == "wifi" { crate::radio::wifi_needed() } else { crate::radio::bluetooth_needed() }
 }
 
 /// `cur` with the bits switched off that the tweak switches off (on in `default`, off in `want`).
@@ -299,6 +325,9 @@ pub fn hags_runtime() -> Option<bool> {
 
 pub fn before_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        // Looked at again: the cable may have been pulled since the list was drawn, or the service put
+        // back by hand after an earlier apply.
+        "wifi" | "bluetooth" => radio_needed(t).map_or(Ok(()), Err),
         "nicpower" | "nicmod" => {
             crate::nic::before(t);
             Ok(())

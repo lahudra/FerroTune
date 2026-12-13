@@ -235,7 +235,7 @@ fn step(name: &str, r: Result<(), String>) -> bool {
             true
         }
         Err(e) => {
-            say(&format!("  ✗ {name}: {e}"));
+            say(&format!("  ✕ {name}: {e}"));
             false
         }
     }
