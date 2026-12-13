@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::irq::{self, Device, Kind, Settings};
 use crate::latency::{self, Report};
+use crate::reserve;
 use crate::sys::l;
 use crate::tweaks::{self, Journal};
 
@@ -55,10 +56,45 @@ pub struct Plan {
     pub mice: Vec<(Device, Vec<u32>)>,
     /// Cores Windows keeps for the game (its preferred cores): devices stay off them.
     pub game: Vec<usize>,
+    /// The fastest core of all except core 0, the game's included: where the GPU goes when that core
+    /// is reserved for it.
+    pub fastest: Option<u32>,
     pub latency: Report,
 }
 
-pub fn topology() -> Vec<Core> {
+impl Plan {
+    /// The same plan with the GPU alone on the fastest core. Windows moves the game off a reserved core,
+    /// so it does not matter that the game runs there now.
+    pub fn reserved(&self) -> Option<Plan> {
+        let best = self.fastest?;
+        let mut p = self.clone();
+        let (_, gpu) = p.gpu.as_mut()?;
+        let left = std::mem::replace(gpu, vec![best]);
+        // A controller that was to sit there takes the core the GPU gives up.
+        for (_, cpus) in p.mice.iter_mut().filter(|(_, c)| c.contains(&best)) {
+            *cpus = left.iter().copied().filter(|&c| c != best).take(1).collect();
+            if cpus.is_empty() {
+                return None;
+            }
+        }
+        let core = p.cores.iter().find(|c| c.logical.contains(&best))?.index;
+        p.game.retain(|&g| g != core);
+        Some(p)
+    }
+}
+
+/// One logical CPU as Windows' scheduler sees it.
+pub struct CpuSet {
+    pub cpu: u32,
+    core: usize,
+    sched: u8,
+    efficiency: u8,
+    /// Reserved at boot (`ReservedCpuSets`): kept free of ordinary threads.
+    pub real_time: bool,
+}
+
+/// Every logical CPU of the first processor group.
+pub fn cpu_sets() -> Vec<CpuSet> {
     use windows_sys::Win32::System::SystemInformation::*;
     let mut len = 0u32;
     unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0) };
@@ -69,7 +105,7 @@ pub fn topology() -> Vec<Core> {
     if unsafe { GetSystemCpuSetInformation(buf.as_mut_ptr() as *mut _, len, &mut len, std::ptr::null_mut(), 0) } == 0 {
         return vec![];
     }
-    let mut cores: Vec<Core> = Vec::new();
+    let mut out = Vec::new();
     let mut off = 0usize;
     let base = buf.as_ptr() as *const u8;
     while off + 8 <= len as usize {
@@ -80,23 +116,36 @@ pub fn topology() -> Vec<Core> {
         if item.Type == CpuSetInformation {
             let cs = unsafe { &item.Anonymous.CpuSet };
             if cs.Group == 0 {
-                let idx = cs.CoreIndex as usize;
-                let sched = unsafe { cs.Anonymous2.SchedulingClass };
-                match cores.iter_mut().find(|c| c.index == idx) {
-                    Some(c) => c.logical.push(cs.LogicalProcessorIndex as u32),
-                    None => cores.push(Core {
-                        index: idx,
-                        logical: vec![cs.LogicalProcessorIndex as u32],
-                        sched_class: sched,
-                        efficiency: cs.EfficiencyClass,
-                        score: 0.0,
-                        irq_load: 0.0,
-                        rank: 0.0,
-                    }),
-                }
+                out.push(CpuSet {
+                    cpu: cs.LogicalProcessorIndex as u32,
+                    core: cs.CoreIndex as usize,
+                    sched: unsafe { cs.Anonymous2.SchedulingClass },
+                    efficiency: cs.EfficiencyClass,
+                    // AllFlags: Parked 1, Allocated 2, AllocatedToTargetProcess 4, RealTime 8.
+                    real_time: unsafe { cs.Anonymous1.AllFlags } & 8 != 0,
+                });
             }
         }
         off += item.Size as usize;
+    }
+    out
+}
+
+pub fn topology() -> Vec<Core> {
+    let mut cores: Vec<Core> = Vec::new();
+    for s in cpu_sets() {
+        match cores.iter_mut().find(|c| c.index == s.core) {
+            Some(c) => c.logical.push(s.cpu),
+            None => cores.push(Core {
+                index: s.core,
+                logical: vec![s.cpu],
+                sched_class: s.sched,
+                efficiency: s.efficiency,
+                score: 0.0,
+                irq_load: 0.0,
+                rank: 0.0,
+            }),
+        }
     }
     for c in &mut cores {
         c.logical.sort();
@@ -148,12 +197,26 @@ pub fn gpu_pinned() -> Option<Vec<u32>> {
 }
 
 fn pick_gpu(devs: &[Device]) -> Option<Device> {
-    let gpus: Vec<&Device> = devs.iter().filter(|d| d.kind == Kind::Gpu).collect();
-    let discrete = |d: &Device| {
-        let n = d.name.to_lowercase();
-        n.contains("nvidia") || n.contains("radeon rx") || n.contains("arc")
-    };
-    gpus.iter().copied().find(|d| discrete(d)).or(gpus.first().copied()).cloned()
+    // Equal ones: the first in the list.
+    devs.iter().filter(|d| d.kind == Kind::Gpu).rev().max_by_key(|d| gpu_class(&d.name)).cloned()
+}
+
+/// Which graphics adapter games run on: higher wins. Laptops have two, and the one inside the CPU may be
+/// called "Intel(R) Arc(TM) Graphics" or "AMD Radeon RX Vega 10 Graphics" too.
+fn gpu_class(name: &str) -> u8 {
+    let n = name.to_lowercase();
+    let word = |w: &str| n.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+    if n.contains("nvidia") || n.contains("geforce") {
+        4
+    } else if (n.contains("radeon rx") && !n.ends_with("graphics")) || n.contains("radeon pro") {
+        3
+    } else if word("arc") {
+        // A card has a model: A770, B580. The built-in one is "Arc Graphics" or "Arc 140V GPU".
+        let card = n.split(|c: char| !c.is_alphanumeric()).any(|x| x.len() >= 4 && x.starts_with(['a', 'b']) && x[1..4].bytes().all(|c| c.is_ascii_digit()));
+        if card { 3 } else { 1 }
+    } else {
+        u8::from(n.contains("radeon"))
+    }
 }
 
 /// Speed gaps below this (percent) are measurement noise.
@@ -246,7 +309,8 @@ pub fn plan(latency_secs: u64, cancel: &AtomicBool, mut progress: impl FnMut(Str
         .collect();
     progress(l("Готово", "Done").into(), 1.0);
     let game = game.iter().map(|&i| cores[i].index).collect();
-    Ok(Plan { cores, gpu, mice, game, latency })
+    let fastest = order.first().map(|&i| cores[i].target());
+    Ok(Plan { cores, gpu, mice, game, fastest, latency })
 }
 
 /// USB controller with a mouse or keyboard behind it.
@@ -272,10 +336,23 @@ fn want(dev: &Device, cpus: &[u32]) -> Settings {
 pub fn apply(p: &Plan) -> Result<usize, String> {
     let j = Journal::default();
     let mut n = 0;
+    // First, so a failure below cannot leave a core reserved that the GPU no longer uses. Without the
+    // checkbox nothing stays reserved, even if the GPU got the same core again.
+    reserve::release()?;
     for (dev, cpus) in p.gpu.iter().chain(p.mice.iter()) {
         tweaks::apply(&irq::as_tweak(dev, &want(dev, cpus)), &j).map_err(|e| format!("{}: {e}", dev.name))?;
         n += 1;
     }
+    Ok(n)
+}
+
+/// Apply `Plan::reserved` and keep the game off the GPU's core (see `reserve`).
+pub fn apply_reserved(p: &Plan) -> Result<usize, String> {
+    let p = p.reserved().ok_or(l("Видеокарта не найдена", "No GPU found"))?;
+    let cpus = p.gpu.as_ref().map(|(_, c)| c.clone()).unwrap_or_default();
+    let mask = reserve::check(&p.cores, &cpus)?; // refuse before anything is written
+    let n = apply(&p)?;
+    reserve::apply(mask).map_err(|e| format!("{}: {e}", l("Прерывания сохранены, а ядро зарезервировать не вышло", "Interrupts are saved, but the core could not be reserved")))?;
     Ok(n)
 }
 
@@ -284,14 +361,25 @@ pub fn undo() -> Result<usize, String> {
     let j = Journal::default();
     let devs = irq::devices();
     let mut n = 0;
+    // One failure must not keep the rest from coming back.
+    let mut errors = Vec::new();
+    let released = reserve::release().unwrap_or_else(|e| {
+        errors.push(e);
+        false
+    });
     for dev in devs.iter().filter(|d| d.kind == Kind::Gpu || is_input(d)) {
         let t = irq::as_tweak(dev, &dev.settings);
         if j.has(&t.id) {
-            tweaks::undo(&t, &j)?;
-            n += 1;
+            match tweaks::undo(&t, &j) {
+                Ok(()) => n += 1,
+                Err(e) => errors.push(format!("{}: {e}", dev.name)),
+            }
         }
     }
-    Ok(n)
+    if !errors.is_empty() {
+        return Err(errors.join(" | "));
+    }
+    Ok(if released { n.max(1) } else { n })
 }
 
 // ───────────────────────────── precise mode ─────────────────────────────
@@ -306,10 +394,29 @@ pub struct CoreBench {
     pub result: crate::bench::Result,
 }
 
+/// The search compares cores by FPS: one that the game may not use would spoil the comparison.
+pub fn search_blocked() -> Option<&'static str> {
+    if reserve::foreign() {
+        return Some(l(
+            "Ядра резервирует другая программа (ReservedCpuSets), сравнение будет нечестным. Убери резервацию в ней, перезагрузись и запусти подбор.",
+            "Another tool reserves cores (ReservedCpuSets), so comparing them would be unfair. Undo it there, restart the PC and run the search.",
+        ));
+    }
+    reserve::active().then(|| {
+        l(
+            "Сейчас одно ядро зарезервировано под видеокарту, сравнение ядер будет нечестным. Нажми «Откатить» в автоаффинити, перезагрузись и запусти подбор.",
+            "One core is reserved for the GPU now, so comparing cores would be unfair. Press Undo in AutoAffinity, restart the PC and run the search.",
+        )
+    })
+}
+
 /// Precise search: GPU interrupts on each physical core (except core 0) in turn, device restart,
 /// smoothness benchmark. The original setting is restored at the end, whatever happens.
 /// Returns runs sorted best first (1% low, then 0.1% low).
 pub fn precise(secs: u64, cancel: &AtomicBool, mut progress: impl FnMut(String, f32)) -> Result<Vec<CoreBench>, String> {
+    if let Some(why) = search_blocked() {
+        return Err(why.into());
+    }
     let devs = irq::devices();
     let gpu = pick_gpu(&devs).ok_or(l("Видеокарта не найдена", "No GPU found"))?;
     let cores: Vec<Core> = topology().into_iter().filter(|c| c.index != 0).collect();
@@ -485,6 +592,7 @@ pub fn apply_assign(assign: &[(String, String, Vec<u32>)]) -> Result<usize, Stri
     let devs = irq::devices();
     let j = Journal::default();
     let mut n = 0;
+    reserve::release()?;
     for (inst, what, cpus) in assign {
         let dev = devs.iter().find(|d| &d.instance == inst).ok_or_else(|| format!("{what}: {}", l("устройство не найдено", "device not found")))?;
         tweaks::apply(&irq::as_tweak(dev, &want(dev, cpus)), &j).map_err(|e| format!("{what}: {e}"))?;
@@ -590,7 +698,9 @@ pub fn recover_interrupted() -> Option<String> {
         return None;
     }
     let r = if m.had_journal { tweaks::apply(&t, &j) } else { tweaks::undo(&t, &j) };
-    let _ = std::fs::remove_file(&p);
+    if r.is_ok() {
+        let _ = std::fs::remove_file(&p); // otherwise the next start tries again
+    }
     Some(match r {
         Ok(()) => l(
             "Прошлый подбор прервался: исходная настройка видеокарты возвращена, заработает после перезагрузки.",
@@ -654,6 +764,9 @@ fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(
 /// on every free core and on the best pair (at most 2 cores), then one core each for the USB controllers
 /// with the mouse / keyboard. The GPU's original setting is restored at the end; nothing is applied.
 pub fn precise_full(secs: u64, game_cores: &[usize], cancel: &AtomicBool, mut progress: impl FnMut(String, f32)) -> Result<FullResult, String> {
+    if let Some(why) = search_blocked() {
+        return Err(why.into());
+    }
     let devs = irq::devices();
     let gpu = pick_gpu(&devs).ok_or(l("Видеокарта не найдена", "No GPU found"))?;
     let inputs: Vec<Device> = devs.iter().filter(|d| is_input(d)).cloned().collect();
@@ -780,7 +893,7 @@ pub fn precise_full(secs: u64, game_cores: &[usize], cancel: &AtomicBool, mut pr
     runs.sort_by(|a, b| b.result.low1.total_cmp(&a.result.low1).then(b.result.low01.total_cmp(&a.result.low01)));
     progress(l("Готово", "Done").into(), 1.0);
     let game = kept_for_game;
-    Ok(FullResult { plan: Plan { cores, gpu: Some((gpu, gpu_cpus)), mice, game, latency }, runs, note, keep })
+    Ok(FullResult { plan: Plan { cores, gpu: Some((gpu, gpu_cpus)), mice, game, fastest: None, latency }, runs, note, keep })
 }
 
 #[cfg(test)]
@@ -794,6 +907,43 @@ mod tests {
         assert!((gain - 0.3).abs() < 0.05 && (noise - 8.3).abs() < 0.1, "{gain} {noise}");
         let (gain, noise) = compare(&[200.0, 199.8], 210.0);
         assert!(gain > noise && noise == 1.0, "{gain} {noise}");
+    }
+
+    #[test]
+    fn games_run_on_the_discrete_gpu() {
+        let dev = |name: &str| Device { name: name.into(), kind: Kind::Gpu, ..blank() };
+        for (list, want) in [
+            (vec!["Intel(R) UHD Graphics", "NVIDIA GeForce RTX 2050"], 1),
+            (vec!["Intel(R) Arc(TM) Graphics", "NVIDIA GeForce RTX 5070 Laptop GPU"], 1),
+            (vec!["AMD Radeon RX Vega 10 Graphics", "NVIDIA GeForce GTX 1650"], 1),
+            (vec!["AMD Radeon(TM) Graphics", "AMD Radeon RX 7900 XTX"], 1),
+            (vec!["Intel(R) Arc(TM) Graphics", "Intel(R) Arc(TM) A370M Graphics"], 1),
+            (vec!["Intel(R) UHD Graphics 770", "Intel(R) Arc(TM) B580 Graphics"], 1),
+            (vec!["Intel(R) Arc(TM) 140V GPU (16GB)", "AMD Radeon RX 9070 XT"], 1),
+            (vec!["NVIDIA GeForce RTX 5060", "AMD Radeon(TM) Graphics"], 0),
+            (vec!["Intel(R) UHD Graphics"], 0),
+        ] {
+            let devs: Vec<Device> = list.iter().map(|n| dev(n)).collect();
+            assert_eq!(pick_gpu(&devs).unwrap().name, list[want]);
+        }
+        assert!(pick_gpu(&[]).is_none());
+    }
+
+    fn blank() -> Device {
+        Device {
+            instance: String::new(),
+            name: String::new(),
+            kind: Kind::Other,
+            msi_capable: false,
+            msix_capable: false,
+            max_messages: 0,
+            msi_active: false,
+            irq_count: 0,
+            usb_children: vec![],
+            has_mouse: false,
+            has_keyboard: false,
+            settings: Settings::default(),
+        }
     }
 
     #[test]
@@ -812,6 +962,44 @@ mod tests {
         for d in devs.iter().filter(|d| is_input(d)) {
             eprintln!("mouse on: {} ({:?})", d.name, d.usb_children);
         }
+    }
+
+    /// With a reserved core the GPU takes the fastest one, and no controller is left sharing it.
+    #[test]
+    fn reserved_plan_takes_the_fastest_core() {
+        let dev = |kind| Device {
+            instance: String::new(),
+            name: String::new(),
+            kind,
+            msi_capable: true,
+            msix_capable: false,
+            max_messages: 1,
+            msi_active: true,
+            irq_count: 1,
+            usb_children: vec![],
+            has_mouse: kind == Kind::Usb,
+            has_keyboard: false,
+            settings: Settings::default(),
+        };
+        let cores: Vec<Core> = (0..6).map(|i| Core { index: i as usize, logical: vec![i * 2, i * 2 + 1], sched_class: 0, efficiency: 0, score: 0.0, irq_load: 0.0, rank: 0.0 }).collect();
+        let plan = |gpu: Vec<u32>, mice: Vec<u32>, fastest: u32| Plan {
+            cores: cores.clone(),
+            gpu: Some((dev(Kind::Gpu), gpu)),
+            mice: mice.into_iter().map(|m| (dev(Kind::Usb), vec![m])).collect(),
+            game: vec![2, 5],
+            fastest: Some(fastest),
+            latency: Report::default(),
+        };
+        let cpus = |p: &Plan| (p.gpu.as_ref().unwrap().1.clone(), p.mice.iter().map(|m| m.1[0]).collect::<Vec<_>>());
+        // The fastest core (CPU 4) belonged to the game: it becomes the GPU's.
+        let r = plan(vec![6], vec![8, 10], 4).reserved().unwrap();
+        assert_eq!(cpus(&r), (vec![4], vec![8, 10]));
+        assert_eq!(r.game, [5]);
+        // A controller sat there: it takes the GPU's old core.
+        assert_eq!(cpus(&plan(vec![6], vec![8, 4], 4).reserved().unwrap()), (vec![4], vec![8, 6]));
+        // Two equal cores: the GPU keeps only the fastest.
+        assert_eq!(cpus(&plan(vec![6, 8], vec![10], 6).reserved().unwrap()), (vec![6], vec![10]));
+        assert!(Plan { gpu: None, ..plan(vec![6], vec![], 4) }.reserved().is_none());
     }
 
     /// Noise and the place where the GPU sits now must not change the ranking.
@@ -851,6 +1039,9 @@ mod tests {
         for n in 0..5 {
             let p = plan(10, &AtomicBool::new(false), |_, _| {}).unwrap();
             eprintln!("run {n}: gpu {:?} usb {:?} game {:?}", p.gpu.as_ref().map(|g| &g.1), p.mice.iter().map(|m| &m.1).collect::<Vec<_>>(), p.game);
+            let r = p.reserved().unwrap();
+            let g = &r.gpu.as_ref().unwrap().1;
+            eprintln!("  reserved: gpu {g:?} usb {:?} game {:?} mask {:?}", r.mice.iter().map(|m| &m.1).collect::<Vec<_>>(), r.game, reserve::check(&r.cores, g));
             for c in &p.cores {
                 let mut m: Vec<(String, f64)> = c.logical.iter().flat_map(|&i| p.latency.cpu_modules.get(i as usize).into_iter().flatten()).map(|(k, v)| (k.clone(), *v)).collect();
                 m.sort_by(|a, b| b.1.total_cmp(&a.1));

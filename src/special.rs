@@ -349,7 +349,25 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
     }
 }
 
+/// "On" without FerroTune: the user's own power plan, a PC without a hypervisor, the driver's default.
+/// Undo would change nothing (or write values nobody asked for) and the switch would jump back.
+fn on_by_itself(t: &Tweak) -> bool {
+    let untouched = match kind(t) {
+        "power" => active_scheme().is_some_and(|s| s != PLAN),
+        "wpbt" | "hags" | "vbs" | "delivery" => t.reg.iter().all(|o| reg::read(o.hive, &o.path, &o.name).is_none()),
+        _ => return false,
+    };
+    untouched && status(t) == Some(Status::Applied) && !crate::tweaks::Journal::default().has(&t.id)
+}
+
 pub fn before_undo(t: &Tweak) -> Result<(), String> {
+    if on_by_itself(t) {
+        return Err(l(
+            "FerroTune этого не менял: на этом ПК так уже настроено, возвращать нечего.",
+            "FerroTune did not change this: the PC is already set up this way, there is nothing to undo.",
+        )
+        .into());
+    }
     match kind(t) {
         "nicpower" | "nicmod" => {
             crate::nic::before(t);

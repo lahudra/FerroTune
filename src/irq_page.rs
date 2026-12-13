@@ -177,6 +177,10 @@ pub fn setup(ui: &AppWindow, threads: usize) {
                             errors.push(format!("{}: {e}", d.name));
                         }
                     }
+                    // The GPU may have left the core AutoAffinity reserved for it.
+                    if let Err(e) = crate::reserve::drop_if_unused() {
+                        errors.push(e);
+                    }
                     if errors.is_empty() {
                         Ok(format!(
                             "✓ {} · {}",
@@ -210,6 +214,7 @@ pub fn setup(ui: &AppWindow, threads: usize) {
             let ui = weak.unwrap();
             rebuild(&ui, &mut s);
             show_pinned(&ui);
+            crate::latency_page::show_reserve(&ui);
         });
     }
 }

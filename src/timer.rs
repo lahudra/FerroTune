@@ -6,7 +6,7 @@
 //! autostart entry; this file is the process itself.
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
+use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 
 use crate::sys::wide;
 
@@ -78,6 +78,17 @@ pub fn stop() {
         if !h.is_null() {
             SetEvent(h);
             CloseHandle(h);
+        }
+        // Wait until it is really gone: a copy started right after would see it and quit.
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        let m = wide(MUTEX);
+        for _ in 0..50 {
+            let h = OpenMutexW(SYNCHRONIZE, 0, m.as_ptr());
+            if h.is_null() {
+                break;
+            }
+            CloseHandle(h);
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 }

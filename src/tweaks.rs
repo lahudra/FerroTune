@@ -233,8 +233,8 @@ struct Entry {
 
 /// Where the undo journal lives. Production: HKLM (admin-only). Tests: HKCU.
 pub struct Journal {
-    hive: Hive,
-    path: String,
+    pub(crate) hive: Hive,
+    pub(crate) path: String,
 }
 
 impl Default for Journal {
@@ -378,7 +378,7 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
 
 /// Built at run time for a device, not from the catalog.
 fn is_one_off(id: &str) -> bool {
-    id.starts_with("irq:") || id.starts_with("nv_")
+    id.starts_with("irq:") || id.starts_with("nv_") || id == crate::reserve::ID
 }
 
 /// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.

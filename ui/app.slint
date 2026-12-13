@@ -129,6 +129,15 @@ export struct CoreRow {
     skipped: bool,
 }
 
+export struct FanPoint {
+    n: int,
+    temp: int,
+    duty: int,
+    // Place on the chart, 0..1 from the left and the top.
+    x: float,
+    y: float,
+}
+
 export struct IrqRow {
     name: string,
     kind: string,
@@ -174,7 +183,7 @@ global C {
 component Icon inherits Image {
     in property <string> name;
     in property <color> tint: C.text;
-    source: name == "cpu" ? @image-url("icons/cpu.svg") : name == "gpu" ? @image-url("icons/gpu.svg") : name == "ram" ? @image-url("icons/ram.svg") : name == "board" ? @image-url("icons/board.svg") : name == "bios" ? @image-url("icons/bios.svg") : name == "windows" ? @image-url("icons/windows.svg") : name == "desktop" ? @image-url("icons/desktop.svg") : name == "overview" ? @image-url("icons/overview.svg") : name == "tweaks" ? @image-url("icons/tweaks.svg") : name == "bolt" ? @image-url("icons/bolt.svg") : name == "irq" ? @image-url("icons/irq.svg") : name == "driver" ? @image-url("icons/driver.svg") : name == "info" ? @image-url("icons/info.svg") : name == "startup" ? @image-url("icons/startup.svg") : name == "package" ? @image-url("icons/package.svg") : name == "clean" ? @image-url("icons/clean.svg") : name == "gauge" ? @image-url("icons/gauge.svg") : @image-url("icons/check.svg");
+    source: name == "cpu" ? @image-url("icons/cpu.svg") : name == "gpu" ? @image-url("icons/gpu.svg") : name == "ram" ? @image-url("icons/ram.svg") : name == "board" ? @image-url("icons/board.svg") : name == "bios" ? @image-url("icons/bios.svg") : name == "windows" ? @image-url("icons/windows.svg") : name == "desktop" ? @image-url("icons/desktop.svg") : name == "overview" ? @image-url("icons/overview.svg") : name == "tweaks" ? @image-url("icons/tweaks.svg") : name == "bolt" ? @image-url("icons/bolt.svg") : name == "irq" ? @image-url("icons/irq.svg") : name == "driver" ? @image-url("icons/driver.svg") : name == "info" ? @image-url("icons/info.svg") : name == "startup" ? @image-url("icons/startup.svg") : name == "package" ? @image-url("icons/package.svg") : name == "clean" ? @image-url("icons/clean.svg") : name == "gauge" ? @image-url("icons/gauge.svg") : name == "fan" ? @image-url("icons/fan.svg") : @image-url("icons/check.svg");
     colorize: tint;
     width: 18px; height: 18px;
 }
@@ -846,6 +855,19 @@ export component AppWindow inherits Window {
     callback auto-reload();
     callback auto-filter();
 
+    in property <bool> fan-laptop;
+    in property <string> fan-board;
+    in property <string> fan-path;
+    in-out property <int> fan-mode: 1;
+    in-out property <bool> fan-case;
+    in-out property <bool> fan-dc;
+    in-out property <int> fan-count: 5;
+    // Highest temperature this BIOS takes, 0 = no limit.
+    in-out property <int> fan-limit-cpu;
+    in-out property <int> fan-limit-case;
+    in property <string> fan-line;
+    in property <[FanPoint]> fan-points;
+    callback fan-update();
     in property <[LatRow]> lat-rows;
     in property <bool> lat-busy;
     in property <string> lat-status;
@@ -867,6 +889,10 @@ export component AppWindow inherits Window {
     in property <string> aa-status;
     in property <string> aa-gpu;
     in property <string> aa-mice;
+    in-out property <bool> aa-reserve;
+    in property <string> aa-reserve-no;
+    in property <string> aa-reserve-state;
+    in property <bool> aa-reserve-bad;
     in property <[BenchRow]> pb-rows;
     in property <bool> pb-busy;
     in property <float> pb-progress;
@@ -885,6 +911,7 @@ export component AppWindow inherits Window {
     callback gs-run();
     callback aa-run();
     callback aa-apply();
+    callback aa-reserve-toggled();
     callback aa-undo();
 
     callback toggle(int);
@@ -903,6 +930,7 @@ export component AppWindow inherits Window {
             background: C.panel;
             Rectangle { x: parent.width - 1px; width: 1px; background: C.line; }
             VerticalLayout {
+                x: 0; y: 0; width: 100%; height: 100%; // sized by the window, not the other way round (nav-k)
                 padding: 14px; padding-top: 20px; spacing: 0px;
                 HorizontalLayout {
                     padding-left: 8px; padding-bottom: 22px; spacing: 11px;
@@ -919,34 +947,35 @@ export component AppWindow inherits Window {
                 }
                 // Fixed positions so the active marker can glide between items.
                 nav := Rectangle {
-                    height: 518px;
-                    property <length> h: 36px;
+                    height: 556px * root.nav-k;
+                    property <length> h: 36px * root.nav-k;
                     marker := Rectangle {
                         x: 0; width: parent.width; height: nav.h;
                         // Glides from the old item to the new one (own clock: works with Windows animations off too).
-                        y: root.nav-from < 0 || root.nav-to < 0 ? max(root.nav-to, 0px) : root.nav-from + (root.nav-to - root.nav-from) * root.mv-e;
+                        y: root.nav-from < 0 || root.nav-to < 0 ? max(root.nav-to, 0px) * root.nav-k : (root.nav-from + (root.nav-to - root.nav-from) * root.mv-e) * root.nav-k;
                         border-radius: 10px;
                         background: C.card-hover;
                         opacity: root.nav-to < 0 ? 0 : 1;
                         Rectangle {
-                            x: 0; y: 8px; width: 3px; height: parent.height - 16px; border-radius: 2px;
+                            x: 0; y: 8px * root.nav-k; width: 3px; height: parent.height - 16px * root.nav-k; border-radius: 2px;
                             background: @linear-gradient(180deg, C.accent2 0%, C.accent 50%, C.violet 100%);
                         }
                     }
-                    NavItem { width: nav.width; y: 0px; icon: "overview"; text: L.t("Обзор", "Overview"); active: root.page == 0; clicked => { root.page = 0; } }
-                    Text { x: 14px; y: 52px; text: "Windows"; color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
-                    NavItem { width: nav.width; y: 72px; icon: "tweaks"; text: L.t("Твики Windows", "Windows tweaks"); active: root.page == 1; clicked => { root.page = 1; } }
-                    NavItem { width: nav.width; y: 110px; icon: "startup"; text: L.t("Автозагрузка", "Startup"); active: root.page == 7; clicked => { root.page = 7; } }
-                    NavItem { width: nav.width; y: 148px; icon: "package"; text: L.t("Удаление мусора", "Remove bloat"); active: root.page == 8; clicked => { root.page = 8; } }
-                    NavItem { width: nav.width; y: 186px; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
-                    Text { x: 14px; y: 238px; text: L.t("Железо", "Hardware"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
-                    NavItem { width: nav.width; y: 258px; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
-                    NavItem { width: nav.width; y: 296px; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
-                    NavItem { width: nav.width; y: 334px; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
-                    NavItem { width: nav.width; y: 372px; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
-                    Text { x: 14px; y: 424px; text: L.t("Драйверы", "Drivers"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
-                    NavItem { width: nav.width; y: 444px; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
-                    NavItem { width: nav.width; y: 482px; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
+                    NavItem { width: nav.width; height: nav.h; y: 0px * root.nav-k; icon: "overview"; text: L.t("Обзор", "Overview"); active: root.page == 0; clicked => { root.page = 0; } }
+                    Text { x: 14px; y: 52px * root.nav-k; text: "Windows"; color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 72px * root.nav-k; icon: "tweaks"; text: L.t("Твики Windows", "Windows tweaks"); active: root.page == 1; clicked => { root.page = 1; } }
+                    NavItem { width: nav.width; height: nav.h; y: 110px * root.nav-k; icon: "startup"; text: L.t("Автозагрузка", "Startup"); active: root.page == 7; clicked => { root.page = 7; } }
+                    NavItem { width: nav.width; height: nav.h; y: 148px * root.nav-k; icon: "package"; text: L.t("Удаление мусора", "Remove bloat"); active: root.page == 8; clicked => { root.page = 8; } }
+                    NavItem { width: nav.width; height: nav.h; y: 186px * root.nav-k; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
+                    Text { x: 14px; y: 238px * root.nav-k; text: L.t("Железо", "Hardware"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 258px * root.nav-k; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
+                    NavItem { width: nav.width; height: nav.h; y: 296px * root.nav-k; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
+                    NavItem { width: nav.width; height: nav.h; y: 334px * root.nav-k; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
+                    NavItem { width: nav.width; height: nav.h; y: 372px * root.nav-k; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
+                    NavItem { width: nav.width; height: nav.h; y: 410px * root.nav-k; icon: "fan"; text: L.t("Вентиляторы", "Fans"); active: root.page == 12; clicked => { root.page = 12; } }
+                    Text { x: 14px; y: 462px * root.nav-k; text: L.t("Драйверы", "Drivers"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 482px * root.nav-k; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
+                    NavItem { width: nav.width; height: nav.h; y: 520px * root.nav-k; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
                 }
                 Rectangle { vertical-stretch: 1; }
                 NavItem { icon: "info"; text: L.t("О программе", "About"); active: root.page == 6; clicked => { root.page = 6; } }
@@ -1951,27 +1980,6 @@ export component AppWindow inherits Window {
                 }
               }
             }
-            if false : VerticalLayout {
-                padding: 32px; spacing: 12px; alignment: center;
-                Text {
-                    horizontal-alignment: center;
-                    text: root.page == 2 ? L.t("Андервольт CPU", "CPU undervolt")
-                        : root.page == 3 ? L.t("Тайминги RAM", "RAM timings")
-                        : root.page == 4 ? L.t("Прерывания / MSI", "Interrupts / MSI")
-                        : L.t("Драйвер NVIDIA", "NVIDIA driver");
-                    color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded";
-                }
-                Text {
-                    horizontal-alignment: center; wrap: word-wrap;
-                    text: root.page == 2 ? L.t("Сюда переедет CoTuner: автоматический поядерный Curve Optimizer для Ryzen.", "CoTuner moves here: automatic per-core Curve Optimizer for Ryzen.")
-                        : root.page == 3 ? L.t("Просмотр таймингов памяти, как в ZenTimings.", "Memory timings viewer, like ZenTimings.")
-                        : root.page == 4 ? L.t("MSI mode, распределение прерываний по ядрам, какое устройство на каком USB-контроллере.", "MSI mode, interrupt affinity, which device sits on which USB controller.")
-                        : L.t("Подбор лучшей версии драйвера и чистая установка без телеметрии.", "Best driver version pick and a clean install without telemetry.");
-                    color: C.dim; font-size: 14px;
-                }
-                Text { horizontal-alignment: center; text: L.t("В разработке", "In development"); color: C.accent2; font-size: 13px; }
-            }
-
             // Startup
             if root.page == 7 : VerticalLayout {
                 padding: 32px; padding-bottom: 16px; spacing: 14px;
@@ -2248,6 +2256,144 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Fan curves for the BIOS
+            if root.page == 12 : ScrollView {
+                VerticalLayout {
+                    padding: 32px; spacing: 16px; alignment: start;
+                    Text { text: L.t("Вентиляторы", "Fans"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                    Text {
+                        text: L.t("Готовая кривая для BIOS: выбери, что важнее, и впиши точки сам. Плата крутит вентиляторы без программ, поэтому в фоне ничего не работает. FerroTune здесь ничего не меняет.",
+                                  "A ready fan curve for your BIOS: choose what matters more and enter the points yourself. The board runs the fans on its own, so nothing works in the background. FerroTune changes nothing here.");
+                        color: C.dim; font-size: 13px; wrap: word-wrap;
+                    }
+                    if root.fan-laptop : Card {
+                        HorizontalLayout {
+                            padding: 18px;
+                            Text {
+                                text: L.t("Это ноутбук: кривой вентиляторов в его BIOS обычно нет. Ищи режим охлаждения в фирменной программе ноутбука. От перегрева помогают чистка от пыли и новая термопаста.",
+                                          "This is a laptop: its BIOS usually has no fan curve. Look for a cooling mode in the maker's own app. Cleaning out dust and new thermal paste help against overheating.");
+                                color: C.warn; font-size: 13px; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if !root.fan-laptop : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 14px;
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                Text { text: L.t("Важнее", "Priority"); color: C.dim; font-size: 12px; vertical-alignment: center; width: 88px; }
+                                Seg { text: L.t("Тишина", "Quiet"); active: root.fan-mode == 0; clicked => { root.fan-mode = 0; root.fan-update(); } }
+                                Seg { text: L.t("Баланс", "Balanced"); active: root.fan-mode == 1; clicked => { root.fan-mode = 1; root.fan-update(); } }
+                                Seg { text: L.t("Холод", "Cold"); active: root.fan-mode == 2; clicked => { root.fan-mode = 2; root.fan-update(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                Text { text: L.t("Вентилятор", "Fan"); color: C.dim; font-size: 12px; vertical-alignment: center; width: 88px; }
+                                Seg { text: L.t("Процессор", "CPU"); active: !root.fan-case; clicked => { root.fan-case = false; root.fan-update(); } }
+                                Seg { text: L.t("Корпус", "Case"); active: root.fan-case; clicked => { root.fan-case = true; root.fan-update(); } }
+                                Rectangle { width: 14px; }
+                                Text { text: L.t("Провод", "Plug"); color: C.dim; font-size: 12px; vertical-alignment: center; }
+                                Seg { text: L.t("4 контакта (PWM)", "4 pins (PWM)"); active: !root.fan-dc; clicked => { root.fan-dc = false; root.fan-update(); } }
+                                Seg { text: L.t("3 контакта (DC)", "3 pins (DC)"); active: root.fan-dc; clicked => { root.fan-dc = true; root.fan-update(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                Text { text: L.t("Точек в BIOS", "Points in BIOS"); color: C.dim; font-size: 12px; vertical-alignment: center; width: 88px; }
+                                for n in [4, 5, 7, 8] : Seg { text: n; active: root.fan-count == n; clicked => { root.fan-count = n; root.fan-update(); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                Text { text: L.t("Предел BIOS", "BIOS limit"); color: C.dim; font-size: 12px; vertical-alignment: center; width: 88px; }
+                                for t in [0, 80, 75, 70, 65, 60, 55, 50] : Seg {
+                                    text: t == 0 ? L.t("Нет", "None") : t + "°";
+                                    active: (root.fan-case ? root.fan-limit-case : root.fan-limit-cpu) == t;
+                                    clicked => { if (root.fan-case) { root.fan-limit-case = t; } else { root.fan-limit-cpu = t; } root.fan-update(); }
+                                }
+                            }
+                            Text {
+                                text: L.t("Если BIOS не даёт поставить точку правее какой-то температуры, выбери её здесь: на ней будет 100%. Для процессора и корпуса предел свой. Windows эти пределы не видит, поэтому FerroTune не может узнать их сам.",
+                                          "If the BIOS does not let a point go past some temperature, choose it here: the fan reaches 100% there. CPU and case have their own limits. Windows cannot see them, so FerroTune cannot find them out by itself.");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            // Chart: CPU temperature to the right, fan speed up.
+                            HorizontalLayout {
+                                spacing: 10px;
+                                VerticalLayout {
+                                    width: 34px; padding-bottom: 22px; alignment: space-between;
+                                    for v in ["100%", "50%", "0%"] : Text { text: v; color: C.dim; font-size: 10px; horizontal-alignment: right; }
+                                }
+                                VerticalLayout {
+                                    spacing: 6px; horizontal-stretch: 1;
+                                    chart := Rectangle {
+                                        height: self.width * 0.28; border-radius: 10px; background: C.bg; border-width: 1px; border-color: C.line;
+                                        for i in 3 : Rectangle { x: 0; y: parent.height * (i + 1) / 4; width: parent.width; height: 1px; background: C.line.with-alpha(0.5); }
+                                        for i in 6 : Rectangle { x: parent.width * (i + 1) / 7; y: 0; width: 1px; height: parent.height; background: C.line.with-alpha(0.5); }
+                                        Path {
+                                            x: 0; y: 0; width: 100%; height: 100%;
+                                            viewbox-width: 100; viewbox-height: 28;
+                                            commands: root.fan-line + " L 100 28 L 0 28 Z";
+                                            fill: @linear-gradient(180deg, C.accent.with-alpha(0.28) 0%, C.accent.with-alpha(0.02) 100%);
+                                        }
+                                        Path {
+                                            x: 0; y: 0; width: 100%; height: 100%;
+                                            viewbox-width: 100; viewbox-height: 28;
+                                            commands: root.fan-line;
+                                            stroke: C.accent2; stroke-width: 2.5px;
+                                        }
+                                        for p in root.fan-points : Rectangle {
+                                            x: parent.width * p.x - 5px; y: clamp(parent.height * p.y - 5px, 1px, parent.height - 11px);
+                                            width: 10px; height: 10px; border-radius: 5px; background: C.accent; border-width: 2px; border-color: C.bg;
+                                        }
+                                    }
+                                    Rectangle {
+                                        height: 14px;
+                                        for i in 8 : Text { x: min(max(parent.width * i / 7 - self.width / 2, 0px), parent.width - self.width); y: 0; text: (30 + i * 10) + "°"; color: C.dim; font-size: 10px; }
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                for p in root.fan-points : Rectangle {
+                                    horizontal-stretch: 1; height: 62px; border-radius: 10px; background: C.bg; border-width: 1px; border-color: C.line;
+                                    VerticalLayout {
+                                        alignment: center; spacing: 2px;
+                                        Text { text: p.temp + " °C"; color: C.dim; font-size: 12px; horizontal-alignment: center; }
+                                        Text { text: p.duty + "%"; color: C.accent2; font-size: 17px; font-weight: 800; horizontal-alignment: center; }
+                                    }
+                                }
+                            }
+                            if (root.fan-case ? root.fan-limit-case : root.fan-limit-cpu) > 0 : Text {
+                                text: L.t("Выше предела вентиляторы крутятся на 100%. Если в игре процессор постоянно горячее и стало шумно, посмотри, от какого датчика работает вентилятор: у другого (CPU вместо System) предел может быть выше.",
+                                          "Above the limit the fans run at 100%. If the CPU is hotter than that all the time in games and it gets loud, look which sensor the fan follows: another one (CPU instead of System) may have a higher limit.");
+                                color: C.warn; font-size: 12px; wrap: word-wrap;
+                            }
+                            Text {
+                                text: L.t("Не даёт поставить такой низкий процент? Ставь самый низкий, какой разрешает BIOS.", "The BIOS does not take such a low percentage? Enter the lowest it allows.");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                            Text {
+                                text: root.fan-case
+                                    ? L.t("Корпусные вентиляторы охлаждают и видеокарту, а BIOS обычно видит только температуру процессора, поэтому минимум у них выше.", "Case fans cool the graphics card too, while the BIOS usually sees only the CPU temperature, so their minimum is higher.")
+                                    : L.t("Для водянки это кривая вентиляторов на радиаторе. Саму помпу оставь на 100% (Full Speed).", "With liquid cooling this curve is for the radiator fans. Leave the pump itself at 100% (Full Speed).");
+                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                            }
+                        }
+                    }
+                    if !root.fan-laptop : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 10px;
+                            Text { text: L.t("Где это в BIOS", "Where it is in the BIOS"); color: C.text; font-size: 16px; font-weight: 700; }
+                            Text { text: root.fan-board; color: C.accent2; font-size: 12px; font-weight: 600; }
+                            Text { text: L.t("1. Сфотографируй точки на телефон. Перезагрузи ПК и нажимай Delete, пока не откроется BIOS.", "1. Take a photo of the points. Restart the PC and keep pressing Delete until the BIOS opens."); color: C.text; font-size: 13px; wrap: word-wrap; }
+                            Text { text: "2. " + root.fan-path; color: C.text; font-size: 13px; wrap: word-wrap; }
+                            Text { text: L.t("3. Режим разъёма: PWM для 4 контактов, DC (Voltage) для 3. Источник температуры: CPU. Остановку вентилятора (Fan Stop) не включай.", "3. Header mode: PWM for 4 pins, DC (Voltage) for 3. Temperature source: CPU. Leave Fan Stop off."); color: C.text; font-size: 13px; wrap: word-wrap; }
+                            Text { text: L.t("4. Сохрани и выйди (Save & Exit). Названия в твоём BIOS могут немного отличаться.", "4. Save and exit (Save & Exit). Names in your BIOS may differ a little."); color: C.text; font-size: 13px; wrap: word-wrap; }
+                            Text { text: L.t("После этого проверь, что все вентиляторы крутятся, и посмотри температуру в игре. Если процессор держится выше 85 °C, возьми кривую «Холод», а если не помогло, проверь пыль, термопасту и крепление кулера.", "Then check that every fan spins and watch the temperature in a game. If the CPU stays above 85 °C, take the Cold curve; if that does not help, check dust, thermal paste and the cooler's mounting."); color: C.warn; font-size: 12px; wrap: word-wrap; }
+                        }
+                    }
+                }
+            }
+
             // Latency & cores
             if root.page == 10 : ScrollView {
               VerticalLayout {
@@ -2294,7 +2440,18 @@ export component AppWindow inherits Window {
                             spacing: 4px;
                             Text { text: L.t("Видеокарта: ", "GPU: ") + root.aa-gpu; color: C.text; font-size: 12px; wrap: word-wrap; }
                             Text { text: L.t("Мышь и клавиатура: ", "Mouse & keyboard: ") + root.aa-mice; color: C.text; font-size: 12px; wrap: word-wrap; }
+                            Rectangle { height: 6px; }
+                            CheckRow {
+                                checked <=> root.aa-reserve;
+                                enabled: root.aa-reserve-no == "" && !root.aa-busy;
+                                toggled => { root.aa-reserve-toggled(); }
+                                title: L.t("Отдать видеокарте самое быстрое ядро целиком (эксперимент)", "Give the GPU the fastest core for itself (experiment)");
+                                note: root.aa-reserve-no != "" ? L.t("Здесь нельзя: ", "Not possible here: ") + root.aa-reserve-no
+                                    : L.t("Даже если на нём сейчас игра: Windows переведёт её на остальные ядра. Минус: ядер у игры станет на одно меньше, и на 6 ядрах FPS может упасть. Сделай замер FPS до и после, стало хуже: «Откатить».",
+                                          "Even if the game runs there now: Windows moves it to the other cores. The price: the game has one core less, and with 6 cores FPS may drop. Run the FPS benchmark before and after; if it got worse, press Undo.");
+                            }
                         }
+                        if root.aa-reserve-state != "" : Text { text: root.aa-reserve-state; color: root.aa-reserve-bad ? C.warn : C.ok; font-size: 12px; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 10px;
                             Btn { text: L.t("Подобрать", "Find best cores"); primary: !root.aa-ready; enabled: !root.aa-busy && !root.lat-busy && root.elevated; clicked => { root.aa-run(); } }
@@ -2495,9 +2652,11 @@ export component AppWindow inherits Window {
     // read only while something moves: an idle window does not redraw.
     pure function nav-target(p: int) -> length {
         return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 9 ? 186px :
-               p == 2 ? 258px : p == 3 ? 296px : p == 4 ? 334px : p == 10 ? 372px :
-               p == 5 ? 444px : p == 11 ? 482px : -100px;
+               p == 2 ? 258px : p == 3 ? 296px : p == 4 ? 334px : p == 10 ? 372px : p == 12 ? 410px :
+               p == 5 ? 482px : p == 11 ? 520px : -100px;
     }
+    // A low window (a laptop with 150% scaling): the list gets denser instead of losing its last items.
+    property <float> nav-k: clamp((root.height - 150px) / 556px, 0.75, 1);
     property <length> nav-from: -1px;
     property <length> nav-to;
     init => { root.nav-to = nav-target(root.page); }

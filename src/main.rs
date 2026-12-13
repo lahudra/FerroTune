@@ -11,6 +11,7 @@ mod clock;
 mod cotuner_page;
 mod debloat;
 mod drivers;
+mod fan;
 mod ddu;
 mod gamebench;
 mod gamescan;
@@ -27,6 +28,7 @@ mod nvidia;
 mod nv_job;
 mod nvidia_page;
 mod reg;
+mod reserve;
 mod restore;
 mod safety;
 mod special;
@@ -341,6 +343,7 @@ fn main() -> Result<(), slint::PlatformError> {
     amd_page::setup(&ui, &hw);
     tools_page::setup(&ui, &hw);
     latency_page::setup(&ui);
+    fan::setup(&ui, &hw);
     latency_page::setup_precise(&ui);
     if let Some(msg) = recovered {
         ui.set_pb_status(msg.into());
@@ -692,6 +695,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             .or_else(|| nv_job::hdcp_tweak().filter(|t| t.id == id))
                             .or_else(|| nv_job::hda_sleep_tweak().filter(|t| t.id == id))
                             .or_else(|| nv_job::telemetry_tweak().filter(|t| t.id == id))
+                            .or_else(|| (id == reserve::ID).then(reserve::tweak))
                     };
                     // The device and its registry key are gone (card swapped, driver wiped): nothing left to undo.
                     if t.is_none() && (id.starts_with("irq:") || id.starts_with("nv_")) && j.forget(&id).is_ok() {

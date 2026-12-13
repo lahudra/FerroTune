@@ -174,7 +174,15 @@ fn countdown(steps: u64, cancel: &AtomicBool, step: std::time::Duration, tick: i
     !cancel.load(Ordering::SeqCst)
 }
 
+/// The line about the reserved core. Refreshed with every interrupt change (`irq_reload`).
+pub fn show_reserve(ui: &AppWindow) {
+    let (text, bad) = crate::reserve::state();
+    ui.set_aa_reserve_state(text.into());
+    ui.set_aa_reserve_bad(bad);
+}
+
 pub fn setup(ui: &AppWindow) {
+    show_reserve(ui);
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let cancel = cancel.clone();
@@ -240,6 +248,9 @@ pub fn setup(ui: &AppWindow) {
                     match r {
                         Ok(p) => {
                             show_plan(&ui, &p);
+                            let alone = p.reserved().and_then(|r| r.gpu).map(|(_, c)| c).unwrap_or_default();
+                            ui.set_aa_reserve(false);
+                            ui.set_aa_reserve_no(crate::reserve::check(&p.cores, &alone).err().unwrap_or_default().into());
                             show_report(&ui, &p.latency);
                             ui.set_aa_ready(p.gpu.is_some() || !p.mice.is_empty());
                             ui.set_aa_status(l("Подбор готов. Ничего ещё не изменено: проверь и нажми «Применить».", "Done. Nothing changed yet: check it and press Apply.").into());
@@ -255,10 +266,23 @@ pub fn setup(ui: &AppWindow) {
         });
     }
     {
+        // The checkbox changes which cores the devices get: show that before anything is applied.
+        let weak = ui.as_weak();
+        ui.on_aa_reserve_toggled(move || {
+            let ui = weak.unwrap();
+            PENDING.with(|c| {
+                if let Some(p) = c.borrow().as_ref() {
+                    let alone = if ui.get_aa_reserve() { p.reserved() } else { None };
+                    show_plan(&ui, alone.as_ref().unwrap_or(p));
+                }
+            });
+        });
+    }
+    {
         let weak = ui.as_weak();
         ui.on_aa_apply(move || {
             let ui = weak.unwrap();
-            let r = PENDING.with(|c| c.borrow().as_ref().map(autoaffinity::apply));
+            let r = PENDING.with(|c| c.borrow().as_ref().map(if ui.get_aa_reserve() { autoaffinity::apply_reserved } else { autoaffinity::apply }));
             ui.set_aa_status(
                 match r {
                     Some(Ok(n)) => format!("✓ {} {n}. {}", l("Настроено устройств:", "Devices set:"), l("Заработает после перезагрузки. Откатить можно здесь или на странице «Прерывания».", "Takes effect after a reboot. Undo here or on the Interrupts page.")),
@@ -354,6 +378,11 @@ pub fn setup_precise(ui: &AppWindow) {
         ui.on_pb_run(move || {
             let ui = weak.unwrap();
             let secs = ui.get_pb_secs().clamp(5, 60) as u64;
+            // Before this window closes for the search.
+            if let Some(why) = autoaffinity::search_blocked() {
+                ui.set_pb_status(why.into());
+                return;
+            }
             if let Some(p) = autoaffinity::search_path() {
                 let _ = std::fs::remove_file(p);
             }

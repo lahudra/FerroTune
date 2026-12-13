@@ -33,7 +33,10 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   installers, shader caches, Recycle Bin, with sizes before you clean.
 - **Interrupts / MSI.** MSI mode, priority and CPU affinity per device, plus a precise per-core search: it
   looks at which cores your game uses, then benchmarks the GPU on the free ones.
-- **Latency and cores.** DPC/ISR latency per core and driver, core speed ranking.
+- **Latency and cores.** DPC/ISR latency per core and driver, core speed ranking. AutoAffinity can also reserve
+  the fastest core for the graphics card (experimental, off by default, needs 6 or more fast cores).
+- **Fans.** A ready fan curve to enter in the BIOS yourself, fitted to its number of points and temperature
+  limit. Nothing runs in the background.
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner): automatic per-core Curve Optimizer for Ryzen 7000.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
