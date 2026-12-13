@@ -378,7 +378,7 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
 
 /// Built at run time for a device, not from the catalog.
 fn is_one_off(id: &str) -> bool {
-    id.starts_with("irq:") || id.starts_with("nv_") || id == crate::reserve::ID
+    id.starts_with("irq:") || id.starts_with("nv_") || id.starts_with(crate::browser::PREFIX) || id == crate::reserve::ID
 }
 
 /// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.

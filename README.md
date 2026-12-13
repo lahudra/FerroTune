@@ -31,6 +31,9 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   can be put back from the Microsoft Store.
 - **Disk cleanup.** Temp files, Windows Update and Delivery Optimization caches, crash dumps, extracted driver
   installers, shader caches, Recycle Bin, with sizes before you clean.
+- **Browsers.** Finds the installed browsers and the default one, then sets their own official policies: nothing in
+  the background after closing, idle tabs free memory, no news feed or local AI model. Chrome, Edge, Firefox, Yandex,
+  Brave and Vivaldi; Opera takes no policies, so it gets tips only.
 - **Interrupts / MSI.** MSI mode, priority and CPU affinity per device, plus a precise per-core search: it
   looks at which cores your game uses, then benchmarks the GPU on the free ones.
 - **Latency and cores.** DPC/ISR latency per core and driver, core speed ranking. AutoAffinity can also reserve

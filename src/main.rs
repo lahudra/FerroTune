@@ -6,6 +6,7 @@ mod autoaffinity;
 mod autostart;
 mod autoruns;
 mod bench;
+mod browser;
 mod cleanup;
 mod clock;
 mod cotuner_page;
@@ -136,7 +137,7 @@ fn refresh_rows(model: &VecModel<TweakRow>, hw: &hw::HwInfo, j: &Journal, done: 
 }
 
 /// The same from another page, when it changed a tweak.
-fn reload_rows(ui: &AppWindow) {
+pub(crate) fn reload_rows(ui: &AppWindow) {
     let m = ui.get_tweaks();
     if let Some(m) = m.as_any().downcast_ref::<VecModel<TweakRow>>() {
         refresh_rows(m, &hw::detect(), &Journal::default(), &[]);
@@ -344,6 +345,7 @@ fn main() -> Result<(), slint::PlatformError> {
     tools_page::setup(&ui, &hw);
     latency_page::setup(&ui);
     fan::setup(&ui, &hw);
+    browser::setup(&ui);
     latency_page::setup_precise(&ui);
     if let Some(msg) = recovered {
         ui.set_pb_status(msg.into());
@@ -696,6 +698,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             .or_else(|| nv_job::hda_sleep_tweak().filter(|t| t.id == id))
                             .or_else(|| nv_job::telemetry_tweak().filter(|t| t.id == id))
                             .or_else(|| (id == reserve::ID).then(reserve::tweak))
+                            .or_else(|| browser::tweak_by_id(&id))
                     };
                     // The device and its registry key are gone (card swapped, driver wiped): nothing left to undo.
                     if t.is_none() && (id.starts_with("irq:") || id.starts_with("nv_")) && j.forget(&id).is_ok() {
@@ -738,6 +741,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.set_ua_count(Journal::default().ids().len() as i32);
                     ui.invoke_oc_refresh();
                     ui.invoke_irq_reload();
+                    ui.invoke_br_refresh();
                 });
             });
         });
@@ -745,7 +749,11 @@ fn main() -> Result<(), slint::PlatformError> {
     {
         // One click adds journal entries too.
         let weak = ui.as_weak();
-        ui.on_ua_refresh(move || ua_count(&weak.unwrap()));
+        ui.on_ua_refresh(move || {
+            let ui = weak.unwrap();
+            ua_count(&ui);
+            ui.invoke_br_refresh();
+        });
     }
 
     ui.run()

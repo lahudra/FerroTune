@@ -129,6 +129,18 @@ export struct CoreRow {
     skipped: bool,
 }
 
+export struct BrowserRow {
+    title: string,
+    is-default: bool,
+    supported: bool,
+    on: bool,
+}
+
+export struct BrowserItem {
+    text: string,
+    on: bool,
+}
+
 export struct FanPoint {
     n: int,
     temp: int,
@@ -183,7 +195,7 @@ global C {
 component Icon inherits Image {
     in property <string> name;
     in property <color> tint: C.text;
-    source: name == "cpu" ? @image-url("icons/cpu.svg") : name == "gpu" ? @image-url("icons/gpu.svg") : name == "ram" ? @image-url("icons/ram.svg") : name == "board" ? @image-url("icons/board.svg") : name == "bios" ? @image-url("icons/bios.svg") : name == "windows" ? @image-url("icons/windows.svg") : name == "desktop" ? @image-url("icons/desktop.svg") : name == "overview" ? @image-url("icons/overview.svg") : name == "tweaks" ? @image-url("icons/tweaks.svg") : name == "bolt" ? @image-url("icons/bolt.svg") : name == "irq" ? @image-url("icons/irq.svg") : name == "driver" ? @image-url("icons/driver.svg") : name == "info" ? @image-url("icons/info.svg") : name == "startup" ? @image-url("icons/startup.svg") : name == "package" ? @image-url("icons/package.svg") : name == "clean" ? @image-url("icons/clean.svg") : name == "gauge" ? @image-url("icons/gauge.svg") : name == "fan" ? @image-url("icons/fan.svg") : @image-url("icons/check.svg");
+    source: name == "cpu" ? @image-url("icons/cpu.svg") : name == "gpu" ? @image-url("icons/gpu.svg") : name == "ram" ? @image-url("icons/ram.svg") : name == "board" ? @image-url("icons/board.svg") : name == "bios" ? @image-url("icons/bios.svg") : name == "windows" ? @image-url("icons/windows.svg") : name == "desktop" ? @image-url("icons/desktop.svg") : name == "overview" ? @image-url("icons/overview.svg") : name == "tweaks" ? @image-url("icons/tweaks.svg") : name == "bolt" ? @image-url("icons/bolt.svg") : name == "irq" ? @image-url("icons/irq.svg") : name == "driver" ? @image-url("icons/driver.svg") : name == "info" ? @image-url("icons/info.svg") : name == "startup" ? @image-url("icons/startup.svg") : name == "package" ? @image-url("icons/package.svg") : name == "clean" ? @image-url("icons/clean.svg") : name == "gauge" ? @image-url("icons/gauge.svg") : name == "fan" ? @image-url("icons/fan.svg") : name == "globe" ? @image-url("icons/globe.svg") : @image-url("icons/check.svg");
     colorize: tint;
     width: 18px; height: 18px;
 }
@@ -855,6 +867,19 @@ export component AppWindow inherits Window {
     callback auto-reload();
     callback auto-filter();
 
+    in property <[BrowserRow]> br-rows;
+    in property <[BrowserItem]> br-items;
+    in-out property <int> br-sel;
+    in property <bool> br-on;
+    in property <bool> br-can-undo;
+    in property <string> br-manual;
+    in property <string> br-usage;
+    in property <string> br-status;
+    callback br-select(int);
+    callback br-apply(bool);
+    callback br-apply-all();
+    callback br-refresh();
+    callback br-tick();
     in property <bool> fan-laptop;
     in property <string> fan-board;
     in property <string> fan-path;
@@ -947,7 +972,7 @@ export component AppWindow inherits Window {
                 }
                 // Fixed positions so the active marker can glide between items.
                 nav := Rectangle {
-                    height: 556px * root.nav-k;
+                    height: 594px * root.nav-k;
                     property <length> h: 36px * root.nav-k;
                     marker := Rectangle {
                         x: 0; width: parent.width; height: nav.h;
@@ -967,15 +992,16 @@ export component AppWindow inherits Window {
                     NavItem { width: nav.width; height: nav.h; y: 110px * root.nav-k; icon: "startup"; text: L.t("Автозагрузка", "Startup"); active: root.page == 7; clicked => { root.page = 7; } }
                     NavItem { width: nav.width; height: nav.h; y: 148px * root.nav-k; icon: "package"; text: L.t("Удаление мусора", "Remove bloat"); active: root.page == 8; clicked => { root.page = 8; } }
                     NavItem { width: nav.width; height: nav.h; y: 186px * root.nav-k; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
-                    Text { x: 14px; y: 238px * root.nav-k; text: L.t("Железо", "Hardware"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
-                    NavItem { width: nav.width; height: nav.h; y: 258px * root.nav-k; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
-                    NavItem { width: nav.width; height: nav.h; y: 296px * root.nav-k; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
-                    NavItem { width: nav.width; height: nav.h; y: 334px * root.nav-k; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
-                    NavItem { width: nav.width; height: nav.h; y: 372px * root.nav-k; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
-                    NavItem { width: nav.width; height: nav.h; y: 410px * root.nav-k; icon: "fan"; text: L.t("Вентиляторы", "Fans"); active: root.page == 12; clicked => { root.page = 12; } }
-                    Text { x: 14px; y: 462px * root.nav-k; text: L.t("Драйверы", "Drivers"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
-                    NavItem { width: nav.width; height: nav.h; y: 482px * root.nav-k; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
-                    NavItem { width: nav.width; height: nav.h; y: 520px * root.nav-k; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
+                    NavItem { width: nav.width; height: nav.h; y: 224px * root.nav-k; icon: "globe"; text: L.t("Браузеры", "Browsers"); active: root.page == 13; clicked => { root.page = 13; } }
+                    Text { x: 14px; y: 276px * root.nav-k; text: L.t("Железо", "Hardware"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 296px * root.nav-k; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
+                    NavItem { width: nav.width; height: nav.h; y: 334px * root.nav-k; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
+                    NavItem { width: nav.width; height: nav.h; y: 372px * root.nav-k; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
+                    NavItem { width: nav.width; height: nav.h; y: 410px * root.nav-k; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
+                    NavItem { width: nav.width; height: nav.h; y: 448px * root.nav-k; icon: "fan"; text: L.t("Вентиляторы", "Fans"); active: root.page == 12; clicked => { root.page = 12; } }
+                    Text { x: 14px; y: 500px * root.nav-k; text: L.t("Драйверы", "Drivers"); color: C.dim.with-alpha(0.75); font-size: 11.5px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 520px * root.nav-k; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
+                    NavItem { width: nav.width; height: nav.h; y: 558px * root.nav-k; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
                 }
                 Rectangle { vertical-stretch: 1; }
                 NavItem { icon: "info"; text: L.t("О программе", "About"); active: root.page == 6; clicked => { root.page = 6; } }
@@ -2256,6 +2282,67 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // Browsers
+            if root.page == 13 : ScrollView {
+                VerticalLayout {
+                    padding: 32px; spacing: 16px; alignment: start;
+                    Timer { interval: 3s; running: true; triggered => { root.br-tick(); } }
+                    Text { text: L.t("Браузеры", "Browsers"); color: C.text; font-size: 24px; font-weight: 700; font-family: "Unbounded"; }
+                    Text {
+                        text: L.t("Чтобы браузер меньше занимал память и не работал в фоне, пока ты играешь. Настройки официальные, от самих браузеров, и откатываются точно. Закладки, пароли, расширения и обновления не трогаются. Браузер будет писать «управляется организацией»: так работают эти настройки.",
+                                  "Less memory for the browser and nothing in the background while you play. These are the browsers' own official settings and they undo exactly. Bookmarks, passwords, extensions and updates are left alone. The browser will say \"managed by your organization\": that is how these settings work.");
+                        color: C.dim; font-size: 13px; wrap: word-wrap;
+                    }
+                    if root.br-rows.length == 0 : Text { text: L.t("Знакомых браузеров не нашёл.", "No known browsers found."); color: C.dim; font-size: 13px; }
+                    if root.br-rows.length > 0 : Card {
+                        VerticalLayout {
+                            padding: 18px; spacing: 14px;
+                            Text { text: root.br-rows.length > 1 ? L.t("Каким браузером пользуешься?", "Which browser do you use?") : L.t("Твой браузер", "Your browser"); color: C.text; font-size: 16px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 8px; alignment: start;
+                                for b[i] in root.br-rows : Chip {
+                                    text: (b.on ? "✓ " : "") + b.title + (b.is-default ? L.t(" · по умолчанию", " · default") : "");
+                                    active: root.br-sel == i;
+                                    clicked => { root.br-select(i); }
+                                }
+                            }
+                            Text { text: root.br-usage; color: C.accent2; font-size: 13px; font-weight: 600; }
+                            if root.br-manual != "" : Text { text: root.br-manual; color: C.text; font-size: 13px; wrap: word-wrap; }
+                            for it in root.br-items : HorizontalLayout {
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: start; padding-top: 4px;
+                                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: it.on ? C.ok : C.line; }
+                                }
+                                Text { horizontal-stretch: 1; text: it.text; color: it.on ? C.text : C.dim; font-size: 13px; wrap: word-wrap; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px; alignment: start;
+                                if root.br-manual == "" : Btn {
+                                    text: root.br-on ? L.t("Уже настроен", "Already set up") : L.t("Оптимизировать", "Optimize");
+                                    primary: true; enabled: root.elevated && !root.br-on;
+                                    clicked => { root.br-apply(true); }
+                                }
+                                if root.br-manual == "" : Btn {
+                                    text: L.t("Откатить", "Undo"); enabled: root.elevated && root.br-can-undo;
+                                    clicked => { root.br-apply(false); }
+                                }
+                                if root.br-rows.length > 1 : Btn {
+                                    text: L.t("Оптимизировать все", "Optimize all"); enabled: root.elevated;
+                                    clicked => { root.br-apply-all(); }
+                                }
+                            }
+                            if root.br-status != "" : Text { text: root.br-status; color: C.text; font-size: 13px; wrap: word-wrap; }
+                        }
+                    }
+                    Text {
+                        text: L.t("Больше всего браузер грузит ПК открытыми вкладками и видео: перед игрой лучше его закрыть. Аппаратное ускорение не выключай, без него видео и прокрутка лягут на процессор.",
+                                  "Open tabs and video are what load the PC most: closing the browser before a game helps best. Keep hardware acceleration on, without it video and scrolling move to the CPU.");
+                        color: C.dim; font-size: 12px; wrap: word-wrap;
+                    }
+                }
+            }
+
             // Fan curves for the BIOS
             if root.page == 12 : ScrollView {
                 VerticalLayout {
@@ -2651,12 +2738,12 @@ export component AppWindow inherits Window {
     // "Animation effects" is off (which gamers often do), so the main motion uses animation-tick(),
     // read only while something moves: an idle window does not redraw.
     pure function nav-target(p: int) -> length {
-        return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 9 ? 186px :
-               p == 2 ? 258px : p == 3 ? 296px : p == 4 ? 334px : p == 10 ? 372px : p == 12 ? 410px :
-               p == 5 ? 482px : p == 11 ? 520px : -100px;
+        return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 9 ? 186px : p == 13 ? 224px :
+               p == 2 ? 296px : p == 3 ? 334px : p == 4 ? 372px : p == 10 ? 410px : p == 12 ? 448px :
+               p == 5 ? 520px : p == 11 ? 558px : -100px;
     }
     // A low window (a laptop with 150% scaling): the list gets denser instead of losing its last items.
-    property <float> nav-k: clamp((root.height - 150px) / 556px, 0.75, 1);
+    property <float> nav-k: clamp((root.height - 150px) / 594px, 0.74, 1);
     property <length> nav-from: -1px;
     property <length> nav-to;
     init => { root.nav-to = nav-target(root.page); }

@@ -10,6 +10,7 @@
 //! - `nicpower`, `nicmod`: options of the wired network adapter's driver, then an adapter restart (`nic.rs`).
 //! - `wifi`, `bluetooth`: plain services, refused while the radio is in use (`radio.rs`).
 //! - `xbox`: plain services, the description says whether they run now.
+//! - `browser`: built by `browser.rs`; undo also removes the policy keys it left empty.
 //! - `clock`: Windows forced onto the motherboard's slow timer by an old guide (`clock.rs`).
 //! - `wpbt`, `hags`, `vbs`: plain registry values, but the status also looks at the hardware: a BIOS
 //!   without a WPBT table, a driver with HAGS on by default, a PC without a hypervisor.
@@ -424,6 +425,10 @@ pub fn after_apply(t: &Tweak) -> Result<(), String> {
 pub fn after_undo(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "power" => power_undo(),
+        "browser" => {
+            crate::browser::clean_keys(t);
+            Ok(())
+        }
         "nicpower" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::unrepair(),
         "timer" => {

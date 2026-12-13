@@ -47,6 +47,8 @@ impl Acc {
 
 #[derive(Default)]
 struct Collector {
+    /// Clock when the measurement started.
+    since: u64,
     routines: HashMap<(u64, Kind), Acc>,
     /// Per logical CPU: (DPC ticks, ISR ticks).
     cpus: Vec<(u64, u64)>,
@@ -111,6 +113,18 @@ fn same_guid(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
+/// How long a routine ran. None for a broken event: now and then Windows reports one with no start time
+/// (zero), which would count as a routine running ever since the PC was switched on.
+fn run_time(since: u64, start: u64, end: u64) -> Option<u64> {
+    (start >= since).then(|| end.checked_sub(start)).flatten()
+}
+
+fn qpc_now() -> u64 {
+    let mut t = 0i64;
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
+    t.max(0) as u64
+}
+
 unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let r = &*rec;
     if !same_guid(&r.EventHeader.ProviderId, &PERFINFO) || r.UserData.is_null() || r.UserContext.is_null() {
@@ -128,12 +142,8 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let data = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
     let initial = u64::from_le_bytes(data[0..8].try_into().unwrap());
     let routine = u64::from_le_bytes(data[8..16].try_into().unwrap());
-    let now = r.EventHeader.TimeStamp as u64;
-    if now < initial {
-        return;
-    }
-    let ticks = now - initial;
     let c = &mut *(r.UserContext as *mut Collector);
+    let Some(ticks) = run_time(c.since, initial, r.EventHeader.TimeStamp as u64) else { return };
     c.routines.entry((routine, kind)).or_default().add(ticks);
     let cpu = r.BufferContext.Anonymous.ProcessorIndex as usize;
     if c.cpus.len() <= cpu {
@@ -243,6 +253,7 @@ fn qpc_freq() -> u64 {
 /// Measure for `secs` seconds (or until `cancel`). Needs administrator rights.
 pub fn measure(secs: u64, cancel: &AtomicBool) -> Result<Report, String> {
     let _ = stop_session(SESSION); // left over from a crash
+    let since = qpc_now();
     let name = wide(SESSION);
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut props = Props::new(true);
@@ -266,7 +277,7 @@ pub fn measure(secs: u64, cancel: &AtomicBool) -> Result<Report, String> {
     }
     let _ = err;
 
-    let mut collector = Box::new(Collector::default());
+    let mut collector = Box::new(Collector { since, ..Default::default() });
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = session_name.as_ptr() as *mut u16;
     logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
@@ -392,6 +403,16 @@ pub fn verdict(max_us: f64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real case: "30409765683 us", the PC's whole uptime, from one event without a start time.
+    #[test]
+    fn events_without_a_start_time_are_dropped() {
+        let since = 300_000_000_000;
+        assert_eq!(run_time(since, 0, since + 5_000), None);
+        assert_eq!(run_time(since, since - 1, since + 5_000), None); // began before the measurement
+        assert_eq!(run_time(since, since + 100, since + 50), None); // ends before it starts
+        assert_eq!(run_time(since, since + 100, since + 2_370), Some(2_270));
+    }
 
     #[test]
     fn report_from_synthetic_events() {
