@@ -304,12 +304,9 @@ fn snapshot(t: &Tweak) -> Result<Entry, String> {
 
 fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut legacy_hubs = None;
     for p in &e.reg {
         // Only restore what this tweak declares (journal tampering guard).
-        let matches_op = |op: &RegOp| op.hive == p.hive && op.path == p.path && op.name == p.name;
-        if !t.reg.iter().any(matches_op) && !(t.special.as_deref() == Some("usbpower")
-            && legacy_hubs.get_or_insert_with(|| crate::nic::usb_power_ops(true)).iter().any(matches_op)) {
+        if !t.reg.iter().any(|op| op.hive == p.hive && op.path == p.path && op.name == p.name) {
             if matches!(t.special.as_deref(), Some("nicpower" | "nicflow" | "nicmod" | "usbpower")) {
                 errors.push(format!("{}: {} ({})", crate::sys::l(
                     "Устройство или параметр недоступны. Повторите откат после подключения",
@@ -562,7 +559,8 @@ mod tests {
         let t = catalog().into_iter().find(|t| t.id == "usb_power").unwrap();
         let description = crate::nic::usb_description(&t);
         eprintln!("USB {:?} · {} settings · {description}", status(&t), t.reg.len());
-        assert!(t.reg.iter().all(|op| !op.path.to_ascii_uppercase().contains(r"\USB\ROOT_HUB")));
+        assert!(t.reg.iter().all(|op| matches!(op.name.as_str(), "EnhancedPowerManagementEnabled"
+            | "SelectiveSuspendEnabled" | "SelectiveSuspendOn" | "IdleInWorkingState" | "WaitWakeEnabled")));
         if let Some(op) = t.reg.iter().find(|op| reg::read(op.hive, &op.path, &op.name) != op.value) {
             assert!(description.contains(&op.name));
         }

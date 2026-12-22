@@ -1,6 +1,6 @@
 [package]
 name = "ferrotune"
-version = "0.5.0"
+version = "1.0.0"
 edition = "2021"
 description = "All-in-one PC optimizer for Windows, written in Rust"
 license = "MIT"
@@ -13,7 +13,7 @@ serde_json = "1"
 sha2 = "0.10"
 wmi = { version = "0.18", default-features = false }
 # Our own CoTuner, used as a library (its command line runs inside `ferrotune --cotuner ...`).
-cotuner = { git = "https://github.com/lahudra/CoTuner", rev = "d85e3050a6b2ac6d8ae55febf59876bf96ccc05b" }
+cotuner = { git = "https://github.com/lahudra/CoTuner", rev = "a855ba3b2c6f75296c64898d585e7f2fd191c596" }
 toml = "0.9"
 windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D",

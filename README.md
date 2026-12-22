@@ -52,7 +52,7 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   limit. Nothing runs in the background.
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner): automatic per-core Curve Optimizer for Ryzen 7000.
 - **Intel diagnostics.** Core identification and built-in stress tests with WHEA monitoring. Voltage control is unavailable.
-- **USB.** The optional device tweak skips standard and root hubs. The separate FerroTune power plan disables USB selective suspend on AC.
+- **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo restores saved settings. The separate FerroTune power plan disables USB selective suspend on AC.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the

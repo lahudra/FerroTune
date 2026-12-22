@@ -37,7 +37,7 @@ fn kind(t: &Tweak) -> &str {
 /// Called once per catalog load: fill in values that depend on this PC.
 pub fn adjust(t: &mut Tweak) {
     match kind(t) {
-        "usbpower" => t.reg = crate::nic::usb_power_ops(false),
+        "usbpower" => t.reg = crate::nic::usb_power_ops(),
         "dxprefs" => {
             let cur = reg::read_string(Hive::Hkcu, DX_PATH, DX_NAME).unwrap_or_default();
             // (dx_with leaves the string alone when the entry is already there, whatever its position.)
@@ -218,7 +218,7 @@ pub fn unavailable(t: &Tweak) -> Option<String> {
         // Switched on earlier: the way back must stay open whatever is connected now.
         "wifi" | "bluetooth" if crate::tweaks::Journal::default().has(&t.id) => None,
         "wifi" | "bluetooth" => radio_needed(t),
-        "usbpower" if t.reg.is_empty() => Some(l("нет доступных устройств USB", "no available USB devices").into()),
+        "usbpower" if t.reg.is_empty() => Some(l("нет доступных устройств USB, HID, PCI или ACPI", "no available USB, HID, PCI or ACPI devices").into()),
         "nicpower" if t.reg.is_empty() => Some(l("нет подходящего адаптера Ethernet или Wi-Fi", "no eligible Ethernet or Wi-Fi adapter").into()),
         "nicflow" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
         "clock" if !crate::clock::readable() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),

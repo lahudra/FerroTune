@@ -198,29 +198,24 @@ pub fn usb_description(t: &Tweak) -> String {
             .or_else(|| reg::read_string(op.hive, key, "DeviceDesc"))
             .unwrap_or_default();
         let id = key.rsplit('\\').nth(1).unwrap_or("");
-        text.push_str(&format!(" {} · {id} · {}.", name.rsplit(';').next().unwrap_or("USB"), op.name));
+        text.push_str(&format!(" {} · {id} · {}.", name.rsplit(';').next().unwrap_or("Device"), op.name));
     }
     text
 }
 
-fn is_usb_hub(id: &str, service: &str) -> bool {
-    id.starts_with(r"USB\ROOT_HUB")
-        || ["usbhub", "usbhub3", "usbhub20"].iter().any(|s| service.eq_ignore_ascii_case(s))
+fn power_device(id: &str, class: &str) -> bool {
+    matches!(id.split('\\').next(), Some("USB" | "HID" | "PCI" | "ACPI"))
+        || class.eq_ignore_ascii_case("USB")
 }
 
-// Hub entries are only needed to restore snapshots made by older versions.
-pub fn usb_power_ops(hubs_only: bool) -> Vec<RegOp> {
+// FR33THY Device Manager Power Savings & Wake, limited to present devices.
+pub fn usb_power_ops() -> Vec<RegOp> {
     let mut ops = Vec::new();
     for node in crate::irq::present() {
-        let id = node.instance.to_ascii_uppercase();
-        if !(id.starts_with(r"USB\") || id.starts_with(r"HID\VID_") || node.class.eq_ignore_ascii_case("USB")) {
+        if !power_device(&node.instance.to_ascii_uppercase(), &node.class) {
             continue;
         }
         let key = format!(r"SYSTEM\CurrentControlSet\Enum\{}", node.instance);
-        let service = reg::read_string(Hive::Hklm, &key, "Service").unwrap_or_default();
-        if is_usb_hub(&id, &service) != hubs_only {
-            continue;
-        }
         let base = format!(r"{key}\Device Parameters");
         for (path, names) in [
             (base.clone(), &["EnhancedPowerManagementEnabled", "SelectiveSuspendEnabled", "SelectiveSuspendOn", "WaitWakeEnabled"][..]),
@@ -397,14 +392,11 @@ mod tests {
     fn usb_targets_and_types() {
         assert_eq!(zero_like(Value::Binary(vec![1])), Some(Value::Binary(vec![0])));
         assert_eq!(zero_like(Value::Dword(1)), Some(Value::Dword(0)));
-        assert!(is_usb_hub(r"USB\VID_05E3&PID_0608", "USBHUB3"));
-        assert!(is_usb_hub(r"USB\VID_1234", "usbhub"));
-        assert!(is_usb_hub(r"USB\ROOT_HUB30\1", ""));
-        assert!(!is_usb_hub(r"USB\VID_1234", "HidUsb"));
-        assert!(!is_usb_hub(r"PCI\VEN_1234", "USBXHCI"));
-        let hubs = usb_power_ops(true);
-        for op in usb_power_ops(false) {
-            assert!(!hubs.iter().any(|hub| hub.path == op.path));
+        for id in [r"USB\VID_1234&PID_5678", r"USB\ROOT_HUB30\1", r"HID\DEVICE", r"PCI\VEN_1234", r"ACPI\PNP"] {
+            assert!(power_device(id, ""));
+        }
+        assert!(!power_device(r"ROOT\VIRTUAL", ""));
+        for op in usb_power_ops() {
             assert!(op.path.starts_with(r"SYSTEM\CurrentControlSet\Enum\"));
             assert!(op.path.ends_with(r"\Device Parameters") || op.path.ends_with(r"\Device Parameters\WDF"));
             assert_eq!(op.value.clone().and_then(zero_like), op.value);

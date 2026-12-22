@@ -85,7 +85,7 @@ fn refresh(ui: &AppWindow) {
                 g += &format!(" · {} {:.0}°C → {:.0}°C", l("температура", "temperature"), a, b);
             }
             let clocks = s.effective_mhz.iter()
-                .map(|v| v.map_or_else(|| "—".into(), |mhz| format!("{mhz:.0}")))
+                .map(|v| v.map_or_else(|| "—".into(), |mhz| format!("{mhz:.2}")))
                 .collect::<Vec<_>>();
             g += &format!("\nT0 Effective ({}) · {}", l("МГц по ядрам", "MHz per core"), clocks.join(" · "));
             if s.effective_mhz.iter().any(Option::is_none) {
