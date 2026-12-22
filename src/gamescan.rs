@@ -39,7 +39,7 @@ unsafe extern "system" {
 }
 
 /// Per-logical-CPU (idle, total, interrupt + DPC) times, 100 ns units.
-fn cpu_times() -> Vec<(i64, i64, i64)> {
+pub fn cpu_times() -> Vec<(i64, i64, i64)> {
     const SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION: u32 = 8;
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).max(1);
     let mut buf = vec![PerfInfo::default(); n.max(64)];
@@ -94,7 +94,7 @@ fn not_a_game(exe: &str) -> bool {
 }
 
 /// Thread busy share of every CPU between two samples, percent; interrupt and DPC time left out.
-fn busy(t0: &[(i64, i64, i64)], t1: &[(i64, i64, i64)]) -> Vec<f64> {
+pub fn busy(t0: &[(i64, i64, i64)], t1: &[(i64, i64, i64)]) -> Vec<f64> {
     t0.iter()
         .zip(t1)
         .map(|((i0, a0, q0), (i1, a1, q1))| {

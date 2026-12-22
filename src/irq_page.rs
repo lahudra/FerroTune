@@ -169,6 +169,7 @@ pub fn setup(ui: &AppWindow, threads: usize) {
             std::thread::spawn(move || {
                 let msg = (|| {
                     let j = Journal::default();
+                    let followed = crate::reserve::follows_gpu();
                     let mut errors = Vec::new();
                     for (d, w) in &jobs {
                         let t = irq::as_tweak(d, w);
@@ -177,8 +178,12 @@ pub fn setup(ui: &AppWindow, threads: usize) {
                             errors.push(format!("{}: {e}", d.name));
                         }
                     }
-                    // The GPU may have left the core AutoAffinity reserved for it.
-                    if let Err(e) = crate::reserve::drop_if_unused() {
+                    if !reset {
+                        let touched: Vec<String> = jobs.iter().map(|(d, _)| d.instance.clone()).collect();
+                        crate::autoaffinity::changed_by_hand(&touched);
+                    }
+                    // The GPU may have left the CPU that is closed for it.
+                    if let Err(e) = crate::reserve::drop_if_unused(followed) {
                         errors.push(e);
                     }
                     if errors.is_empty() {
@@ -214,7 +219,7 @@ pub fn setup(ui: &AppWindow, threads: usize) {
             let ui = weak.unwrap();
             rebuild(&ui, &mut s);
             show_pinned(&ui);
-            crate::latency_page::show_reserve(&ui);
+            crate::latency_page::show_now(&ui);
         });
     }
 }

@@ -269,6 +269,11 @@ impl Journal {
         self.load(id).is_some()
     }
 
+    /// What a value was before `id` first changed it. None = `id` never touched it, Some(None) = it did not exist.
+    pub fn before(&self, id: &str, path: &str, name: &str) -> Option<Option<Value>> {
+        self.load(id)?.reg.into_iter().find(|p| p.path.eq_ignore_ascii_case(path) && p.name == name).map(|p| p.old)
+    }
+
     /// Ids of everything that is changed right now (one journal entry each).
     pub fn ids(&self) -> Vec<String> {
         match reg::Key::open(self.hive, &self.path, false) {
@@ -299,9 +304,18 @@ fn snapshot(t: &Tweak) -> Result<Entry, String> {
 
 fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
     let mut errors = Vec::new();
+    let mut legacy_hubs = None;
     for p in &e.reg {
         // Only restore what this tweak declares (journal tampering guard).
-        if !t.reg.iter().any(|op| op.hive == p.hive && op.path == p.path && op.name == p.name) {
+        let matches_op = |op: &RegOp| op.hive == p.hive && op.path == p.path && op.name == p.name;
+        if !t.reg.iter().any(matches_op) && !(t.special.as_deref() == Some("usbpower")
+            && legacy_hubs.get_or_insert_with(|| crate::nic::usb_power_ops(true)).iter().any(matches_op)) {
+            if matches!(t.special.as_deref(), Some("nicpower" | "nicflow" | "nicmod" | "usbpower")) {
+                errors.push(format!("{}: {} ({})", crate::sys::l(
+                    "Устройство или параметр недоступны. Повторите откат после подключения",
+                    "Device or setting unavailable. Reconnect it and retry undo"
+                ), p.name, p.path));
+            }
             continue;
         }
         if let Err(err) = reg::write(p.hive, &p.path, &p.name, p.old.as_ref()) {
@@ -341,36 +355,42 @@ fn write_target(t: &Tweak) -> Result<(), String> {
 pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_apply(t)?;
     // Re-applying keeps the original snapshot, so undo still returns to the real "before".
-    let entry = match j.load(&t.id) {
-        Some(mut e) => {
+    let now = snapshot(t)?;
+    let prior = j.load(&t.id);
+    match prior.as_ref() {
+        Some(old) => {
+            let mut e = old.clone();
             // The tweak may have more to change than last time (a new FerroTune version, another
             // network card): remember the "before" of those values too, or undo would miss them.
-            let now = snapshot(t)?;
             let (regs, svcs) = (e.reg.len(), e.svc.len());
-            for p in now.reg {
+            for p in &now.reg {
                 if !e.reg.iter().any(|x| x.hive == p.hive && x.path == p.path && x.name == p.name) {
-                    e.reg.push(p);
+                    e.reg.push(p.clone());
                 }
             }
-            for p in now.svc {
+            for p in &now.svc {
                 if !e.svc.iter().any(|x| x.name == p.name) {
-                    e.svc.push(p);
+                    e.svc.push(p.clone());
                 }
             }
             if (regs, svcs) != (e.reg.len(), e.svc.len()) {
                 j.save(&t.id, &e)?;
             }
-            e
         }
-        None => {
-            let e = snapshot(t)?;
-            j.save(&t.id, &e)?;
-            e
-        }
-    };
+        None => j.save(&t.id, &now)?,
+    }
     if let Err(err) = write_target(t) {
-        let _ = restore(t, &entry);
-        let _ = j.remove(&t.id);
+        // Failed re-apply must return to the state immediately before this attempt.
+        // Retain the expanded recovery journal if even one write could not be undone.
+        let errors = restore(t, &now);
+        if !errors.is_empty() {
+            return Err(format!("{err}; {}: {}", crate::sys::l("Откат не завершён", "Rollback incomplete"), errors.join("; ")));
+        }
+        let reset = match prior {
+            Some(old) => j.save(&t.id, &old),
+            None => j.remove(&t.id),
+        };
+        reset.map_err(|e| format!("{err}; {e}"))?;
         return Err(err);
     }
     crate::special::after_apply(t)
@@ -388,6 +408,9 @@ pub fn undo(t: &Tweak, j: &Journal) -> Result<(), String> {
         Some(e) => restore(t, &e),
         // One-off tweaks (interrupts, driver keys) have no defaults: no journal entry means FerroTune
         // changed nothing, and writing "nothing" would erase the user's or the driver's own values.
+        None if matches!(t.special.as_deref(), Some("usbpower" | "nicpower" | "nicflow")) => {
+            return Err(crate::sys::l("Нет сохранённых исходных настроек устройств", "No original device settings saved").into());
+        }
         None if is_one_off(&t.id) => return Ok(()),
         None => {
             let mut errors = Vec::new();
@@ -513,6 +536,59 @@ mod tests {
     /// The network tweaks on test keys: on, then off gives back exactly what was there
     /// (a value that was missing is missing again). No adapter is touched or restarted.
     #[test]
+    fn manual_device_switches() {
+        let list = catalog();
+        for id in ["usb_power", "nic_power", "nic_flow_control", "ipv4_only"] {
+            let t = list.iter().find(|t| t.id == id).unwrap();
+            assert!(!t.oneclick);
+            if id == "ipv4_only" {
+                assert!(t.desc_ru.contains("принтер") && t.desc_en.contains("printer"));
+            }
+        }
+    }
+
+    #[test]
+    fn flow_control_is_independent() {
+        let t = catalog().into_iter().find(|t| t.id == "nic_flow_control").unwrap();
+        assert_eq!(t.special.as_deref(), Some("nicflow"));
+        assert_eq!(t.reg.len(), crate::nic::off_ops(crate::nic::FLOW_CONTROL).len());
+        assert!(t.reg.iter().all(|op| op.name == "*FlowControl" && op.value == Some(Value::Sz("0".into()))));
+        assert!(!crate::nic::POWER.contains(&"*FlowControl"));
+        assert!(!crate::nic::MODERATION.contains(&"*FlowControl"));
+    }
+
+    #[test]
+    fn usb_diagnostics() {
+        let t = catalog().into_iter().find(|t| t.id == "usb_power").unwrap();
+        let description = crate::nic::usb_description(&t);
+        eprintln!("USB {:?} · {} settings · {description}", status(&t), t.reg.len());
+        assert!(t.reg.iter().all(|op| !op.path.to_ascii_uppercase().contains(r"\USB\ROOT_HUB")));
+        if let Some(op) = t.reg.iter().find(|op| reg::read(op.hive, &op.path, &op.name) != op.value) {
+            assert!(description.contains(&op.name));
+        }
+    }
+
+    #[test]
+    fn usb_undo_requires_snapshot() {
+        let j = test_journal("UsbUndo");
+        let mut t = fake("usb_power");
+        t.special = Some("usbpower".into());
+        t.svc.clear();
+        t.reg.truncate(1);
+        t.reg[0].path = format!("{P}UsbUndo");
+        t.reg[0].value = Some(Value::Binary(vec![0]));
+        let op = &t.reg[0];
+        let read = || reg::read(op.hive, &op.path, &op.name);
+        let original = read();
+        assert!(undo(&t, &j).is_err());
+        assert_eq!(read(), original);
+        apply(&t, &j).unwrap();
+        assert_eq!(read(), op.value);
+        undo(&t, &j).unwrap();
+        assert_eq!(read(), original);
+    }
+
+    #[test]
     fn network_tweak_round_trip() {
         let j = test_journal("Nic");
         let path = format!(r"{P}Nic");
@@ -539,6 +615,59 @@ mod tests {
         assert_eq!(reg::read(Hive::Hkcu, &path, "PowerSavingMode"), None);
         assert!(!j.has(&t.id));
         reg::write(Hive::Hkcu, &path, "*EEE", None).unwrap();
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
+    }
+
+    #[test]
+    fn flow_control_keeps_snapshot_until_adapter_returns() {
+        let j = test_journal("Flow");
+        let mut t = fake("nic_flow_control");
+        t.special = Some("nicflow".into());
+        t.reg.truncate(1);
+        let path = format!("{P}Flow");
+        let name = "*FlowControl";
+        t.reg[0].path = path.clone();
+        t.reg[0].name = name.into();
+        t.reg[0].value = Some(Value::Sz("0".into()));
+        for old in [Some(Value::Sz("3".into())), Some(Value::Sz("0".into())), None] {
+            reg::write(Hive::Hkcu, &path, name, old.as_ref()).unwrap();
+            assert!(undo(&t, &j).is_err());
+            assert_eq!(reg::read(Hive::Hkcu, &path, name), old);
+            apply(&t, &j).unwrap();
+            apply(&t, &j).unwrap();
+            assert_eq!(reg::read(Hive::Hkcu, &path, name), t.reg[0].value);
+            let mut disconnected = t.clone();
+            disconnected.reg.clear();
+            assert!(undo(&disconnected, &j).is_err());
+            assert!(j.has(&t.id));
+            undo(&t, &j).unwrap();
+            assert_eq!(reg::read(Hive::Hkcu, &path, name), old);
+            assert!(!j.has(&t.id));
+        }
+        let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
+    }
+
+    #[test]
+    fn failure_preserves_recovery_journal() {
+        let j = test_journal("FlowError");
+        let mut t = fake("flow_error");
+        t.special = Some("nicflow".into());
+        let path = format!("{P}FlowError");
+        t.reg[0].path = path.clone();
+        // Simulate an adapter disappearing before the second registry write.
+        let mut missing = t.reg.pop().unwrap();
+        missing.path = format!(r"{}\{}", path, "X".repeat(300));
+        reg::write(Hive::Hkcu, &path, "A", Some(&Value::Dword(7))).unwrap();
+        apply(&t, &j).unwrap();
+        let mut broken = t.clone();
+        broken.reg.push(missing);
+        assert!(apply(&broken, &j).is_err());
+        assert_eq!(reg::read(Hive::Hkcu, &path, "A"), t.reg[0].value);
+        assert_eq!(j.before(&t.id, &path, "A"), Some(Some(Value::Dword(7))));
+        let _ = undo(&t, &j);
+        assert_eq!(reg::read(Hive::Hkcu, &path, "A"), Some(Value::Dword(7)));
+        j.remove(&t.id).unwrap();
+        reg::write(Hive::Hkcu, &path, "A", None).unwrap();
         let _ = reg::delete_key_if_empty(Hive::Hkcu, &path);
     }
 

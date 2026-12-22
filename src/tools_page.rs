@@ -477,7 +477,7 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
                     )));
                     DEB_GONE.with(|g| *g.borrow_mut() = gone.into_iter().map(|(_, p)| p).collect());
                     deb_summary(&ui);
-                    ui.set_deb_status(if !done.is_empty() { done.into() } else if n == 0 && !onedrive { l("Мусора не найдено ✓", "No bloat found ✓").into() } else { SharedString::new() });
+                    ui.set_deb_status(if !done.is_empty() { done.into() } else if n == 0 && !onedrive { l("Мусора не найдено", "No bloat found").into() } else { SharedString::new() });
                 }
                 Err(e) => ui.set_deb_status(e.into()),
             }

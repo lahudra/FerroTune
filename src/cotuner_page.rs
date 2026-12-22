@@ -67,6 +67,9 @@ fn refresh(ui: &AppWindow) {
         let found = s.cores.iter().filter(|c| c.0.is_some()).count();
         stage += &format!(" · {} {found}/{}", l("ядер готово", "cores done"), s.cores.len());
     }
+    if let Some(order) = &s.preference {
+        stage += &format!("\n{} · {order}", l("Приоритет ядер", "Core preference"));
+    }
     ui.set_co_stage_text(stage.into());
     let gains = match s.gains {
         Some((fma, ntt, single, t0, t1)) => {
@@ -81,6 +84,13 @@ fn refresh(ui: &AppWindow) {
             if let (Some(a), Some(b)) = (t0, t1) {
                 g += &format!(" · {} {:.0}°C → {:.0}°C", l("температура", "temperature"), a, b);
             }
+            let clocks = s.effective_mhz.iter()
+                .map(|v| v.map_or_else(|| "—".into(), |mhz| format!("{mhz:.0}")))
+                .collect::<Vec<_>>();
+            g += &format!("\nT0 Effective ({}) · {}", l("МГц по ядрам", "MHz per core"), clocks.join(" · "));
+            if s.effective_mhz.iter().any(Option::is_none) {
+                g += l("\n— нет показаний частоты, проверена только скорость вычислений.", "\n— no clock readings, only throughput checked.");
+            }
             g
         }
         None => String::new(),
@@ -89,13 +99,14 @@ fn refresh(ui: &AppWindow) {
 }
 
 /// Start `ferrotune --cotuner <cmd> ...` in a new console window.
-fn start(cmd: &str, preset: i32) -> Result<(), String> {
+fn start(cmd: &str, preset: i32, align: bool) -> Result<(), String> {
     if !ALLOWED.contains(&cmd) {
         return Err(format!("unknown command {cmd}"));
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut args = vec![FLAG.to_string(), cmd.to_string()];
     if cmd == "tune" {
+        if align { args.push("--align".into()); }
         args.push("--preset".into());
         args.push(["quick", "normal", "thorough"][preset.clamp(0, 2) as usize].into());
     }
@@ -112,7 +123,9 @@ pub fn setup(ui: &AppWindow, cores: usize) {
     cotuner::api::set_lang(sys::ru());
     let cpu = cotuner::api::cpu_support();
     ui.set_co_supported(cpu.supported);
-    ui.set_co_cpu(format!("{} · {}", cpu.brand, cpu.codename).into());
+    ui.set_co_intel(cotuner::api::is_intel());
+    ui.set_co_cpu(cpu.brand.trim().trim_end_matches(" Processor").into());
+    ui.set_co_arch(if ui.get_co_intel() { "Intel".into() } else { cpu.codename.into() });
     let est: Vec<SharedString> = ["quick", "normal", "thorough"]
         .iter()
         .map(|p| cotuner::api::estimate_secs(cores, p).map(|s| format!("~{}", fmt_secs(s))).unwrap_or_default().into())
@@ -127,7 +140,7 @@ pub fn setup(ui: &AppWindow, cores: usize) {
         let weak = ui.as_weak();
         ui.on_co_run(move |cmd| {
             let ui = weak.unwrap();
-            let msg = match start(cmd.as_str(), ui.get_co_preset()) {
+            let msg = match start(cmd.as_str(), ui.get_co_preset(), ui.get_co_align()) {
                 Ok(()) => l("Открыл окно CoTuner. Следи за ним там; эта страница обновится сама.", "CoTuner window opened. Follow it there; this page updates by itself.").to_string(),
                 Err(e) => format!("{} {e}", l("Не удалось запустить:", "Could not start:")),
             };

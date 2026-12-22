@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
@@ -45,10 +46,53 @@ impl Acc {
     }
 }
 
+/// How often each run time came up, in steps of about 6%: enough for "99.9% are shorter than", at a fixed size however
+/// long the measurement runs.
+struct Histogram(Vec<u64>);
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Histogram(vec![0; 61 * 16])
+    }
+}
+
+impl Histogram {
+    fn slot(ticks: u64) -> usize {
+        if ticks < 16 {
+            return ticks as usize;
+        }
+        let e = ticks.ilog2() as usize;
+        (e - 3) * 16 + (ticks >> (e - 4) & 15) as usize
+    }
+
+    /// The longest run time that lands in this slot.
+    fn top(slot: usize) -> u64 {
+        if slot < 16 { slot as u64 } else { ((((slot % 16 + 17) as u128) << (slot / 16 - 1)) - 1) as u64 }
+    }
+
+    fn add(&mut self, ticks: u64) {
+        self.0[Self::slot(ticks)] += 1;
+    }
+
+    /// `share` (0..1) of all runs were not longer than this.
+    fn percentile(&self, share: f64) -> u64 {
+        let all: u64 = self.0.iter().sum();
+        let need = (all as f64 * share).ceil() as u64;
+        let mut seen = 0;
+        self.0.iter().position(|n| { seen += n; all > 0 && seen >= need }).map_or(0, Self::top)
+    }
+}
+
 #[derive(Default)]
 struct Collector {
     /// Clock when the measurement started.
     since: u64,
+    /// Longer than this is not a run time (the PC slept meanwhile): Windows itself stops with a blue screen long before.
+    broken: u64,
+    /// From here on a run is long enough to be felt (`FELT_US`).
+    felt: u64,
+    long_runs: u64,
+    dpcs: Histogram,
     routines: HashMap<(u64, Kind), Acc>,
     /// Per logical CPU: (DPC ticks, ISR ticks).
     cpus: Vec<(u64, u64)>,
@@ -87,6 +131,10 @@ pub struct Report {
     pub cpus: Vec<CpuLoad>,
     pub max_dpc_us: f64,
     pub max_isr_us: f64,
+    /// 99.9% of the DPCs were shorter.
+    pub dpc999_us: f64,
+    /// DPCs and ISRs of at least `FELT_US`.
+    pub long_runs: u64,
     pub lost: u32,
     /// Per logical CPU: milliseconds per driver module (lower-case file name).
     pub cpu_modules: Vec<HashMap<String, f64>>,
@@ -119,6 +167,10 @@ fn run_time(since: u64, start: u64, end: u64) -> Option<u64> {
     (start >= since).then(|| end.checked_sub(start)).flatten()
 }
 
+/// `verdict` starts to complain here.
+const FELT_US: u64 = 500;
+const BROKEN_SECS: u64 = 10;
+
 fn qpc_now() -> u64 {
     let mut t = 0i64;
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
@@ -142,8 +194,14 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     let data = std::slice::from_raw_parts(r.UserData as *const u8, r.UserDataLength as usize);
     let initial = u64::from_le_bytes(data[0..8].try_into().unwrap());
     let routine = u64::from_le_bytes(data[8..16].try_into().unwrap());
-    let c = &mut *(r.UserContext as *mut Collector);
-    let Some(ticks) = run_time(c.since, initial, r.EventHeader.TimeStamp as u64) else { return };
+    // Never waits long: the other side only takes it once a second to copy the numbers.
+    let Ok(mut c) = (*(r.UserContext as *const Mutex<Collector>)).lock() else { return };
+    let c = &mut *c;
+    let Some(ticks) = run_time(c.since, initial, r.EventHeader.TimeStamp as u64).filter(|&t| t < c.broken) else { return };
+    c.long_runs += u64::from(ticks >= c.felt);
+    if kind == Kind::Dpc {
+        c.dpcs.add(ticks);
+    }
     c.routines.entry((routine, kind)).or_default().add(ticks);
     let cpu = r.BufferContext.Anonymous.ProcessorIndex as usize;
     if c.cpus.len() <= cpu {
@@ -250,18 +308,35 @@ fn qpc_freq() -> u64 {
     f.max(1) as u64
 }
 
+/// The running session, for `stop_at_exit`.
+static RUNNING: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// The program closes in the middle of a measurement: without this Windows would go on tracing until the next start.
+pub fn stop_at_exit() {
+    if let Some(name) = RUNNING.lock().ok().and_then(|mut r| r.take()) {
+        stop_session(name);
+    }
+}
+
 /// Measure for `secs` seconds (or until `cancel`). Needs administrator rights.
 pub fn measure(secs: u64, cancel: &AtomicBool) -> Result<Report, String> {
+    measure_live(Some(secs), cancel, |_, _| {})
+}
+
+/// The same with a look at the numbers on the way: `tick` gets the seconds so far once a second, and a function that
+/// builds the report up to now. `secs` None = until `cancel`.
+pub fn measure_live(secs: Option<u64>, cancel: &AtomicBool, mut tick: impl FnMut(f64, &dyn Fn() -> Report)) -> Result<Report, String> {
     let _ = stop_session(SESSION); // left over from a crash
     let since = qpc_now();
     let name = wide(SESSION);
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut props = Props::new(true);
     let mut err = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
-    let mut session_name = name.clone();
+    let (mut session_name, mut running) = (name.clone(), SESSION);
     if err != 0 {
         // Older Windows: fall back to the classic NT Kernel Logger (fails if another tool holds it).
-        let kname = wide("NT Kernel Logger");
+        running = "NT Kernel Logger";
+        let kname = wide(running);
         let mut kprops = Props::new(false);
         let e2 = unsafe { StartTraceW(&mut handle, kname.as_ptr(), kprops.ptr()) };
         if e2 != 0 {
@@ -277,34 +352,51 @@ pub fn measure(secs: u64, cancel: &AtomicBool) -> Result<Report, String> {
     }
     let _ = err;
 
-    let mut collector = Box::new(Collector { since, ..Default::default() });
+    if let Ok(mut r) = RUNNING.lock() {
+        *r = Some(running);
+    }
+
+    let freq = qpc_freq();
+    let collector = Arc::new(Mutex::new(Collector { since, broken: BROKEN_SECS * freq, felt: FELT_US * freq / 1_000_000, ..Default::default() }));
     let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
     logfile.LoggerName = session_name.as_ptr() as *mut u16;
     logfile.Anonymous1.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_RAW_TIMESTAMP;
     logfile.Anonymous2.EventRecordCallback = Some(on_event);
-    logfile.Context = &mut *collector as *mut Collector as *mut _;
+    logfile.Context = Arc::as_ptr(&collector) as *mut _;
     let trace = unsafe { OpenTraceW(&mut logfile) };
     if trace.Value == u64::MAX {
         unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP) };
+        RUNNING.lock().ok().and_then(|mut r| r.take());
         return Err("OpenTrace failed".into());
     }
-    // ProcessTrace blocks until the session stops; the collector is only touched on that thread.
+    // ProcessTrace blocks until the session stops. `collector` lives on this side until that thread is done.
     let worker = std::thread::spawn(move || unsafe {
         ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null());
     });
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(secs) && !cancel.load(Ordering::SeqCst) {
+    let mods = std::cell::OnceCell::new();
+    let snapshot = |secs: f64, lost: u32, mods: &[(u64, String)]| build_report(&collector.lock().unwrap_or_else(|e| e.into_inner()), mods, freq, secs, lost);
+    let mut next = 1.0;
+    while secs.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) && !cancel.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
+        let t = start.elapsed().as_secs_f64();
+        if t >= next {
+            next = t.floor() + 1.0;
+            tick(t, &|| snapshot(t, 0, mods.get_or_init(modules)));
+        }
     }
     let elapsed = start.elapsed().as_secs_f64();
     let lost = unsafe {
         ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP);
-        (*props.ptr()).EventsLost
+        // Events that never made it into a buffer, and buffers that came too fast for us.
+        (*props.ptr()).EventsLost.saturating_add((*props.ptr()).RealTimeBuffersLost)
     };
+    RUNNING.lock().ok().and_then(|mut r| r.take());
     let _ = worker.join();
     unsafe { CloseTrace(trace) };
 
-    Ok(build_report(&collector, &modules(), qpc_freq(), elapsed, lost))
+    // Drivers may have been loaded meanwhile: the list is read anew.
+    Ok(snapshot(elapsed, lost, &modules()))
 }
 
 fn build_report(c: &Collector, mods: &[(u64, String)], freq: u64, secs: f64, lost: u32) -> Report {
@@ -344,6 +436,8 @@ fn build_report(c: &Collector, mods: &[(u64, String)], freq: u64, secs: f64, los
         secs,
         max_dpc_us: drivers.iter().map(|d| d.dpc_max_us).fold(0.0, f64::max),
         max_isr_us: drivers.iter().map(|d| d.isr_max_us).fold(0.0, f64::max),
+        dpc999_us: us(c.dpcs.percentile(0.999)).min(drivers.iter().map(|d| d.dpc_max_us).fold(0.0, f64::max)),
+        long_runs: c.long_runs,
         drivers,
         cpus,
         lost,
@@ -434,6 +528,39 @@ mod tests {
         assert!(!friendly("nvlddmkm.sys").is_empty());
     }
 
+    #[test]
+    fn percentiles_are_close_enough() {
+        for t in (0..5000).chain([1 << 20, (1 << 20) + 12345, u64::MAX / 3, u64::MAX]) {
+            let top = Histogram::top(Histogram::slot(t));
+            assert!(top >= t && (top - t) as f64 <= t as f64 / 16.0, "{t} -> {top}");
+        }
+        let mut h = Histogram::default();
+        assert_eq!(h.percentile(0.999), 0);
+        (0..9990).for_each(|_| h.add(40));
+        (0..10).for_each(|_| h.add(9000)); // 0.1%: just not in
+        assert!((40..=42).contains(&h.percentile(0.999)));
+        h.add(9000);
+        assert!(h.percentile(0.999) >= 9000);
+    }
+
+    /// Without a limit, stopped from outside, with live numbers on the way. As administrator.
+    #[test]
+    #[ignore]
+    fn latency_until_stopped() {
+        let cancel = AtomicBool::new(false);
+        let mut seen = Vec::new();
+        let r = measure_live(None, &cancel, |t, now| {
+            let r = now();
+            seen.push((t, r.drivers.iter().map(|d| d.dpc_count + d.isr_count).sum::<u64>()));
+            cancel.store(t > 4.0, Ordering::SeqCst);
+        })
+        .unwrap();
+        eprintln!("{seen:?}; {:.1} s, max {:.1} us, 99.9% {:.1} us, long {}, lost {}", r.secs, r.max_dpc_us, r.dpc999_us, r.long_runs, r.lost);
+        assert!(seen.len() >= 4 && seen.windows(2).all(|w| w[1].1 >= w[0].1) && seen.last().unwrap().1 > 0);
+        assert!(r.dpc999_us > 0.0 && r.dpc999_us <= r.max_dpc_us && r.lost == 0);
+        assert_eq!(stop_session(SESSION), 4201, "the session is gone"); // ERROR_WMI_INSTANCE_NOT_FOUND
+    }
+
     /// Only meaningful as administrator: `cargo test latency_live -- --ignored`.
     #[test]
     #[ignore]
@@ -446,3 +573,18 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod dump {
+    /// Read-only: which driver works on which CPU. `cargo test per_cpu_dump -- --ignored --nocapture` as administrator.
+    #[test]
+    #[ignore]
+    fn per_cpu_dump() {
+        let r = super::measure(15, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        for (cpu, m) in r.cpu_modules.iter().enumerate() {
+            let mut v: Vec<_> = m.iter().filter(|x| *x.1 > 0.02).collect();
+            v.sort_by(|a, b| b.1.total_cmp(a.1));
+            eprintln!("CPU {cpu}: {}", v.iter().map(|(k, t)| format!("{k} {t:.2}")).collect::<Vec<_>>().join(", "));
+        }
+    }
+}

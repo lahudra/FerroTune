@@ -10,7 +10,7 @@
 # requires: desktop | laptop | win11 | nvidia | amd_cpu | intel_cpu | cores6 (more than 4 physical cores)
 # restart:  none | explorer | logoff | reboot
 # level:    safe | advanced | risky (lowers protection on purpose: red, asks first)
-# special:  power | timer | hibernate | defender | dxprefs | shadercache | nicpower | nicmod | clock | xbox (extra work in src/special.rs)
+# special:  power | timer | hibernate | defender | dxprefs | shadercache | nicpower | nicflow | nicmod | clock | xbox (extra work in src/special.rs)
 # extra:    (on a registry op or a service) written on apply, not required to count as applied
 # absent_ok: (on a registry op) a missing value already means the wanted state (Windows' default)
 # same_as:  (on a registry op) other places where Windows or a policy keeps the same switch
@@ -323,16 +323,52 @@ desc_ru = "Старые гайды «как поднять FPS» переклю�
 
 # The values of the next two come from the adapter's own driver (src/nic.rs).
 [[tweak]]
+id = "usb_power"
+tags = ["input"]
+category = "system"
+level = "advanced"
+restart = "reboot"
+special = "usbpower"
+title_ru = "Отключить энергосбережение USB, кроме хабов"
+title_en = "Disable USB power saving except on hubs"
+desc_ru = "Для проблем с USB после простоя. Меняет настройки USB-устройств, HID и контроллеров. Пропускает стандартные и корневые USB-хабы. План питания отдельно управляет выборочной приостановкой USB. Мышь и клавиатура могут перестать будить ПК. Расход энергии может вырасти. Перезагрузи ПК после изменения."
+desc_en = "For USB problems after idle. Changes USB device, HID and controller settings. Skips standard and root USB hubs. The power plan controls USB selective suspend separately. Mouse and keyboard wake may stop working. Power use may rise. Restart after changing this."
+
+[[tweak]]
 id = "nic_power"
 tags = ["stable"]
 category = "system"
-level = "safe"
-restart = "none"
+level = "advanced"
+restart = "reboot"
 special = "nicpower"
 title_en = "Network adapter: no power saving"
 title_ru = "Сетевая карта без энергосбережения"
-desc_en = "The wired network adapter no longer dozes off between packets (Energy-Efficient Ethernet, Green Ethernet and similar), so it does not need time to wake up and the link is steadier. Adds no FPS. Slightly more power use. The internet drops for a few seconds when switching: not in the middle of a match."
-desc_ru = "Проводная сетевая карта больше не дремлет между пакетами (Energy-Efficient Ethernet, Green Ethernet и похожее): ей не нужно время на пробуждение, связь ровнее. FPS не добавляет. Расход энергии чуть выше. При переключении интернет пропадёт на несколько секунд: не включай посреди матча."
+desc_en = "Disables supported power saving and wake settings on physical Ethernet and Wi-Fi adapters, including EEE, Green Ethernet and Wake-on-LAN. Switching briefly disconnects the network. Power consumption may rise. Some drivers need a reboot."
+desc_ru = "Отключает доступные режимы экономии и пробуждения на физических адаптерах Ethernet и Wi-Fi, включая EEE, Green Ethernet и Wake-on-LAN. Сеть ненадолго отключится. Расход энергии может вырасти. Для некоторых драйверов нужна перезагрузка."
+
+[[tweak]]
+id = "ipv4_only"
+tags = ["stable"]
+category = "system"
+level = "advanced"
+restart = "none"
+special = "ipv4only"
+title_ru = "Только IPv4"
+title_en = "IPv4 only"
+desc_ru = "Не для всех ПК. На физических Ethernet и Wi-Fi с включённым IPv4 отключает IPv6, общий доступ к файлам и принтерам, клиент сетей Microsoft, обнаружение устройств, мультиплексор и планировщик QoS. Могут перестать работать сетевые принтеры, общие папки и сервисы IPv6. Связь прервётся на время переключения. Откат возвращает только отключённые программой компоненты."
+desc_en = "Not suitable for every PC. On physical Ethernet and Wi-Fi adapters using IPv4, disables IPv6, file and printer sharing, the Microsoft Networks client, discovery, multiplexing and the QoS scheduler. Network printers, shared folders and IPv6 services may stop working. Connectivity may drop briefly. Undo restores only bindings disabled by FerroTune."
+
+[[tweak]]
+id = "nic_flow_control"
+tags = ["input"]
+category = "system"
+level = "advanced"
+restart = "none"
+special = "nicflow"
+title_ru = "Ethernet без Flow Control"
+title_en = "Disable Ethernet Flow Control"
+desc_ru = "Отключает управление потоком Ethernet (кадры PAUSE) на проводных адаптерах с поддержкой этой настройки. При перегрузке возможны потери пакетов. Сравни задержку и потери под нагрузкой. При изменении связь ненадолго прервётся. Откат вернёт сохранённые значения."
+desc_en = "Disables Ethernet PAUSE frames on supported wired adapters. Congestion may cause packet loss. Compare latency and loss under load. Changing this option briefly disconnects the adapter. Undo restores saved values."
 
 [[tweak]]
 id = "nic_moderation"
@@ -371,8 +407,8 @@ requires = ["desktop"]
 special = "power"
 title_en = "FerroTune power plan"
 title_ru = "План питания FerroTune"
-desc_en = "A copy of your current power plan (same sleep and screen timeouts) tuned for response: energy performance preference 0 instead of 25, full boost, no core parking, USB, PCIe, SATA and NVMe never drop into power saving. The CPU and devices answer at once instead of waking up first: fewer micro-stutters, steadier input. Undo switches back to your old plan and deletes this one."
-desc_ru = "Копия твоего текущего плана питания (те же сон и отключение экрана), настроенная на отклик: приоритет производительности 0 вместо 25, полный буст, без парковки ядер, USB, PCIe, SATA и NVMe никогда не уходят в энергосбережение. Процессор и устройства отвечают сразу, а не просыпаются: меньше микрофризов, ровнее ввод. «Откатить» вернёт старый план и удалит этот."
+desc_en = "Copies the Ryzen 7500F Pro settings supported by this PC, including AC and battery values. On AC it disables USB selective suspend, PCIe link savings and automatic sleep. Screen timeout is 15 minutes. Power use and heat can rise. Undo switches back to your previous plan."
+desc_ru = "Копирует поддерживаемые на этом ПК настройки Ryzen 7500F Pro для сети и батареи. От сети отключает выборочную приостановку USB, экономию PCIe и автоматический сон. Экран гаснет через 15 минут. Расход энергии и нагрев могут вырасти. Откат вернёт предыдущий план."
 
 [[tweak]]
 id = "hags"

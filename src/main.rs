@@ -9,6 +9,7 @@ mod bench;
 mod browser;
 mod cleanup;
 mod clock;
+mod coresearch;
 mod cotuner_page;
 mod debloat;
 mod drivers;
@@ -16,6 +17,7 @@ mod fan;
 mod ddu;
 mod gamebench;
 mod gamescan;
+mod hotkey;
 mod hw;
 mod irq;
 mod irq_page;
@@ -30,6 +32,7 @@ mod nv_job;
 mod nvidia_page;
 mod reg;
 mod reserve;
+mod reserve_page;
 mod restore;
 mod safety;
 mod special;
@@ -106,7 +109,9 @@ fn make_row(t: &Tweak, hw: &hw::HwInfo, j: &Journal, selected: bool) -> TweakRow
     TweakRow {
         id: t.id.as_str().into(),
         title: t.title().into(),
-        desc: t.desc().into(),
+        desc: if t.special.as_deref() == Some("usbpower") && st == Status::Partial {
+            crate::nic::usb_description(t).into()
+        } else { t.desc().into() },
         category: category_key(t).into(),
         advanced: t.level == Level::Advanced,
         risky: t.level == Level::Risky,
@@ -163,9 +168,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // `ferrotune --cotuner <args>`: run CoTuner's command line in a console window.
     // The GUI starts this for the "CPU undervolt" page, and so does CoTuner's after-crash task.
     let argv: Vec<String> = std::env::args().collect();
-    // `ferrotune --bench <secs>`: smoothness benchmark window (used by precise AutoAffinity).
+    // `ferrotune --bench <secs>`: smoothness benchmark window. `--bench-cores`: its variant for the precise affinity search.
     if argv.get(1).map(String::as_str) == Some(gamebench::FLAG) {
         std::process::exit(gamebench::main(&argv[2..]));
+    }
+    if argv.get(1).map(String::as_str) == Some(bench::CORES_FLAG) {
+        std::process::exit(bench::main_cores(&argv[2..]));
     }
     if argv.get(1).map(String::as_str) == Some(bench::FLAG) {
         std::process::exit(bench::main(&argv[2..]));
@@ -197,11 +205,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         match autoaffinity::plan(10, &cancel, |t, _| println!("{t}")) {
             Ok(p) => {
-                println!("game cores (Windows): {:?}", p.game);
-                for (d, c) in p.gpu.iter().chain(p.mice.iter()) {
-                    println!("{} -> CPU {:?}", d.name, c);
-                }
-                match autoaffinity::apply(&p) {
+                println!("{}", p.reason());
+                let a = p.assign(&autoaffinity::Live::read());
+                a.set.iter().map(autoaffinity::Seat::line).chain(a.stay.iter().cloned()).for_each(|x| println!("{x}"));
+                match autoaffinity::apply(&a, p.stays_closed()) {
                     Ok(n) => println!("applied: {n} devices, reboot needed"),
                     Err(e) => {
                         eprintln!("{e}");
@@ -216,33 +223,35 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     }
-    // `ferrotune --aa-search <secs>`: the full precise search, started by the window, which closes
+    // `ferrotune --aa-search <mode> [--skip-game-cores] [--try-close]`: the full precise search, started by the window, which closes
     // meanwhile (a graphics driver restart would take it down). Reopens the window with the result.
     if argv.get(1).map(String::as_str) == Some(autoaffinity::SEARCH_FLAG) {
         sys::init_lang();
         sys::ensure_console("FerroTune · AutoAffinity");
-        let secs = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
-        std::process::exit(autoaffinity::run_search(secs));
+        let asked = |flag: &str| argv.iter().any(|a| a == flag);
+        std::process::exit(autoaffinity::run_search(argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(1), asked(autoaffinity::SKIP_GAME_FLAG), asked(autoaffinity::TRY_CLOSE_FLAG)));
     }
-    // `ferrotune --aa-precise <secs>`: precise GPU core search from a console (prints a table).
+    // `ferrotune --aa-precise <mode 0-2> [--try-close]`: the same search, printed as a table. Nothing is applied.
     if argv.get(1).map(String::as_str) == Some("--aa-precise") {
         sys::init_lang();
-        let secs = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(20u64);
+        let mode = argv.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let r = autoaffinity::precise(secs, &cancel, |t, p| println!("[{:>3.0}%] {t}", p * 100.0));
-        match r {
-            Ok(runs) => {
-                println!("{}", autoaffinity::precise_verdict(&runs));
-                println!("{:<26} {:>16} {:>9} {:>10} {:>16}", "", "1% low", "0.1% low", "stdev", "avg");
-                for b in &runs {
-                    let label = match (b.core, b.cpu) {
-                        (Some(c), Some(cpu)) => format!("core {c} · CPU {cpu}"),
-                        (None, Some(_)) => format!("pair · {}", b.label()),
-                        _ => "current (control)".into(),
-                    };
-                    let x = &b.result;
-                    println!("{label:<26} {:>6.0} ({:>5.2} ms) {:>9.0} {:>7.3} ms {:>6.0} ({:>4.2} ms)  game on CPU {} ({:.0}%)", x.low1, x.low1_ms, x.low01, x.stdev_ms, x.avg_fps, x.avg_ms, x.main_cpu, x.main_cpu_share);
+        match autoaffinity::precise(mode, &[], argv.iter().any(|a| a == autoaffinity::TRY_CLOSE_FLAG), &cancel, |t, p| println!("[{:>3.0}%] {t}", p * 100.0)) {
+            Ok(out) => {
+                println!("\n{}\n", out.note);
+                for (i, r) in out.rows.iter().enumerate() {
+                    let name = if r.current { format!("{} (now)", autoaffinity::cpu_list(&r.cpus)) } else { autoaffinity::cpu_list(&r.cpus) };
+                    println!(
+                        "{} {name:<24} {:>+5.1}% ±{:.1}%  1% low {:>4.0}  avg {:>4.0}  response {:>5.1} µs (99%: {:.0})  longest {:>4.0} µs  runs {}  on {:.0?}",
+                        if i == out.pick { '*' } else { ' ' }, r.gain, r.margin, r.low1_fps, r.avg_fps, r.resp_us, r.resp99_us, r.longest_us, r.runs, r.split
+                    );
                 }
+                if let Some(c) = out.closed {
+                    println!("CPU {} closed to the game: {:+.1}% ±{:.1}%", c.cpu, c.gain, c.margin);
+                }
+                let a = out.assign(out.pick, &autoaffinity::Live::read());
+                println!();
+                a.set.iter().map(autoaffinity::Seat::line).chain(a.stay).for_each(|x| println!("{x}"));
                 std::process::exit(0);
             }
             Err(e) => {
@@ -343,15 +352,20 @@ fn main() -> Result<(), slint::PlatformError> {
     nvidia_page::setup(&ui, &hw);
     amd_page::setup(&ui, &hw);
     tools_page::setup(&ui, &hw);
+    reserve_page::setup(&ui);
     latency_page::setup(&ui);
     fan::setup(&ui, &hw);
     browser::setup(&ui);
-    latency_page::setup_precise(&ui);
     if let Some(msg) = recovered {
-        ui.set_pb_status(msg.into());
+        ui.set_aa_status(msg.into());
     }
     if std::env::args().any(|a| a == "--run-aa") {
         ui.invoke_aa_run(); // preview / screenshots
+    }
+    if std::env::args().any(|a| a == "--hk-capture") {
+        // For checks, once the window is in front.
+        let weak = ui.as_weak();
+        slint::Timer::single_shot(std::time::Duration::from_secs(5), move || weak.unwrap().invoke_hk_capture());
     }
 
     // Apply and Undo run on a worker thread so the window stays responsive.
@@ -607,11 +621,13 @@ fn main() -> Result<(), slint::PlatformError> {
                     let w = weak.clone();
                     let _ = w.upgrade_in_event_loop(move |ui| ui.set_oc_status(l("AutoAffinity: замеряю ядра…", "AutoAffinity: measuring cores…").into()));
                     let cancel = std::sync::atomic::AtomicBool::new(false);
-                    match autoaffinity::plan(10, &cancel, |_, _| {}).and_then(|p| autoaffinity::apply(&p).map(|n| (p, n))) {
+                    let found = autoaffinity::plan(10, &cancel, |_, _| {});
+                    match found.and_then(|p| autoaffinity::apply(&p.assign(&autoaffinity::Live::read()), p.stays_closed()).map(|n| (p, n))) {
                         Ok((p, n)) => {
-                            restart = Restart::Reboot;
-                            let gpu: Vec<String> = p.gpu.iter().map(|(_, c)| format!("{c:?}")).collect();
-                            aa_text = format!(" {} {n} {} {}", l("Прерывания:", "Interrupts:"), l("устройств, видеокарта на CPU", "devices, GPU on CPU"), gpu.join(", "));
+                            if n > 0 {
+                                restart = Restart::Reboot;
+                            }
+                            aa_text = format!(" {} {n}, {} {}.", l("Прерывания: настроено устройств", "Interrupts: devices set"), l("видеокарта на", "GPU on"), autoaffinity::cpu_list(&p.gpu));
                         }
                         Err(e) => errors.push(format!("AutoAffinity: {e}")),
                     }
@@ -756,5 +772,7 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    ui.run()
+    let done = ui.run();
+    latency::stop_at_exit();
+    done
 }

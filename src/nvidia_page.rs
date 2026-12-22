@@ -69,7 +69,7 @@ fn load_list(ui: &AppWindow, g: &Gpu, laptop: bool) {
                         alt: d.version == alt,
                         installed: d.version == installed,
                         version: d.version.into(),
-                        date: d.date.into(),
+                        date: local_date(&d.date).into(),
                     })
                     .collect();
                 if ui.get_nv_version().is_empty() {
@@ -304,5 +304,18 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
             });
             update_cache(&ui);
         });
+    }
+}
+
+/// NVIDIA writes "Dec 01, 2026"; in Russian that is "1 дек 2026".
+fn local_date(d: &str) -> String {
+    const M: [(&str, &str); 12] = [
+        ("Jan", "янв"), ("Feb", "фев"), ("Mar", "мар"), ("Apr", "апр"), ("May", "мая"), ("Jun", "июн"),
+        ("Jul", "июл"), ("Aug", "авг"), ("Sep", "сен"), ("Oct", "окт"), ("Nov", "ноя"), ("Dec", "дек"),
+    ];
+    let p: Vec<&str> = d.split([' ', ',']).filter(|x| !x.is_empty()).collect();
+    match (p.as_slice(), M.iter().find(|m| d.starts_with(m.0))) {
+        ([_, day, year], Some(m)) if crate::sys::ru() => format!("{} {} {year}", day.trim_start_matches('0'), m.1),
+        _ => d.to_string(),
     }
 }

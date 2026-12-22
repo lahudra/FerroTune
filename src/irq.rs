@@ -45,6 +45,8 @@ pub struct Device {
     /// What the device uses right now (after the last boot).
     pub msi_active: bool,
     pub irq_count: usize,
+    /// CPUs its interrupts may use since the last start: what Windows really made of `settings.cpus`. 0 = not known.
+    pub live_cpus: u64,
     pub usb_children: Vec<String>,
     /// A mouse / keyboard hangs somewhere under this (USB) controller.
     pub has_mouse: bool,
@@ -56,6 +58,7 @@ const DEVPKEY_NAME: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_
 const DEVPKEY_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 2 };
 const DEVPKEY_CLASS: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 9 };
 const DEVPKEY_DRIVER: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 11 };
+const DEVPKEY_COMPATIBLE: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 4 };
 const DEVPKEY_BUS_DESC: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x540b947e_8b40_45bc_a8a2_6a0b894cbda2), pid: 4 };
 /// Bluetooth devices: is the link up.
 const DEVPKEY_CONNECTED: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0x83da6326_97a6_4088_9453_a1923f573b29), pid: 15 };
@@ -146,6 +149,7 @@ pub fn bare_device(instance: &str) -> Option<Device> {
         max_messages: 0,
         msi_active: false,
         irq_count: 0,
+        live_cpus: 0,
         usb_children: vec![],
         has_mouse: false,
         has_keyboard: false,
@@ -186,13 +190,78 @@ fn walk(dev: u32, f: &mut impl FnMut(u32)) {
     }
 }
 
-/// (number of allocated interrupts, any of them message-signaled).
-fn interrupts(dev: u32) -> (usize, bool) {
-    let (mut count, mut msi) = (0usize, false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Input {
+    Mouse = 0,
+    Keyboard = 1,
+}
+
+/// Is this USB device a mouse or a keyboard? Windows often says both: gaming keyboards have a mouse interface for
+/// macros and gaming mice a keyboard one.
+fn input_of(dev: u32, name: &str) -> Option<Input> {
+    let (mut mouse, mut keyboard) = (false, false);
+    // (interface number, HID boot protocol: 1 = keyboard, 2 = mouse)
+    let mut first: Option<(String, u8)> = None;
+    let mut look = |x: u32| {
+        match prop_string(x, &DEVPKEY_CLASS).unwrap_or_default().to_ascii_lowercase().as_str() {
+            "mouse" => mouse = true,
+            "keyboard" => keyboard = true,
+            _ => {}
+        }
+        let id = instance_id(x).to_ascii_uppercase();
+        if !id.starts_with("USB\\VID_") {
+            return;
+        }
+        let part = id.split_once("&MI_").map(|p| p.1.chars().take(2).collect()).unwrap_or_default();
+        let ids = prop_bytes(x, &DEVPKEY_COMPATIBLE).map(|b| from_list(&b)).unwrap_or_default();
+        let protocol = |n: u8| ids.contains(&format!("Class_03&SubClass_01&Prot_0{n}"));
+        if let Some(p) = [1, 2].into_iter().find(|&n| protocol(n)) {
+            if first.as_ref().is_none_or(|f| part < f.0) {
+                first = Some((part, p));
+            }
+        }
+    };
+    look(dev);
+    walk(dev, &mut look);
+    input_kind(name, first.map(|f| f.1), mouse, keyboard)
+}
+
+/// A list of strings as one text.
+fn from_list(b: &[u8]) -> String {
+    let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).map(|c| if c == 0 { 32 } else { c }).collect();
+    String::from_utf16_lossy(&w)
+}
+
+/// The name decides, then the device's first interface: that is what the device is for.
+fn input_kind(name: &str, first: Option<u8>, mouse: bool, keyboard: bool) -> Option<Input> {
+    if !mouse && !keyboard {
+        return None;
+    }
+    let n = name.to_ascii_lowercase();
+    let says = |words: &[&str]| words.iter().any(|w| n.contains(w));
+    Some(if says(&["mouse", "mice"]) {
+        Input::Mouse
+    } else if says(&["keyboard", "keybd", "kbd", "keypad"]) {
+        Input::Keyboard
+    } else if mouse && says(&["receiver", "dongle", "lightspeed"]) {
+        Input::Mouse // these introduce themselves as a keyboard first
+    } else {
+        match first {
+            Some(1) => Input::Keyboard,
+            Some(2) => Input::Mouse,
+            _ if mouse => Input::Mouse,
+            _ => Input::Keyboard,
+        }
+    })
+}
+
+/// (number of allocated interrupts, any of them message-signaled, CPUs Windows gave them since the last start).
+fn interrupts(dev: u32) -> (usize, bool, u64) {
+    let (mut count, mut msi, mut cpus) = (0usize, false, 0u64);
     unsafe {
         let mut lc = 0usize;
         if CM_Get_First_Log_Conf(&mut lc, dev, ALLOC_LOG_CONF) != CR_SUCCESS {
-            return (0, false);
+            return (0, false, 0);
         }
         let mut cur = lc;
         let mut rd = 0usize;
@@ -203,6 +272,7 @@ fn interrupts(dev: u32) -> (usize, bool) {
                 if CM_Get_Res_Des_Data(rd, buf.as_mut_ptr() as *mut _, size, 0) == CR_SUCCESS {
                     let d = std::ptr::read_unaligned(buf.as_ptr() as *const IRQ_DES_64);
                     count += 1;
+                    cpus |= d.IRQD_Affinity;
                     // Message-signaled interrupts get "negative" vector numbers.
                     if (d.IRQD_Alloc_Num as i32) < 0 {
                         msi = true;
@@ -219,7 +289,7 @@ fn interrupts(dev: u32) -> (usize, bool) {
         }
         CM_Free_Log_Conf_Handle(lc);
     }
-    (count, msi)
+    (count, msi, cpus)
 }
 
 fn kind_of(class: &str) -> Kind {
@@ -340,7 +410,7 @@ pub fn devices() -> Vec<Device> {
         if !instance.to_ascii_uppercase().starts_with("PCI\\") {
             return;
         }
-        let (irq_count, msi_active) = interrupts(dev);
+        let (irq_count, msi_active, live_cpus) = interrupts(dev);
         if irq_count == 0 {
             return;
         }
@@ -350,25 +420,29 @@ pub fn devices() -> Vec<Device> {
             .unwrap_or_else(|| instance.clone());
         let support = prop_u32(dev, &DEVPKEY_INT_SUPPORT).unwrap_or(0);
         let kind = kind_of(&class);
-        let mut usb_children = Vec::new();
+        let mut usb_children: Vec<(Option<Input>, String)> = Vec::new();
         let (mut has_mouse, mut has_keyboard) = (false, false);
         if kind == Kind::Usb {
-            walk(dev, &mut |c| match prop_string(c, &DEVPKEY_CLASS).unwrap_or_default().to_ascii_lowercase().as_str() {
-                "mouse" => has_mouse = true,
-                "keyboard" => has_keyboard = true,
-                _ => {}
-            });
             walk(dev, &mut |c| {
                 let id = instance_id(c).to_ascii_uppercase();
                 if !id.starts_with("USB\\VID_") || id.contains("&MI_") {
                     return;
                 }
                 let n = prop_string(c, &DEVPKEY_BUS_DESC).or_else(|| prop_string(c, &DEVPKEY_DESC)).unwrap_or_default();
-                if n.is_empty() || n.to_ascii_lowercase().contains("hub") || usb_children.contains(&n) {
+                // What is plugged into a hub comes up by itself.
+                if n.to_ascii_lowercase().contains("hub") {
                     return;
                 }
-                usb_children.push(n);
+                let input = input_of(c, &n);
+                has_mouse |= input == Some(Input::Mouse);
+                has_keyboard |= input == Some(Input::Keyboard);
+                if n.is_empty() || usb_children.iter().any(|x| x.1 == n) {
+                    return;
+                }
+                usb_children.push((input, n));
             });
+            // The mouse first, then the keyboard, then everything else.
+            usb_children.sort_by_key(|x| x.0.map_or(2, |i| i as u8));
         }
         out.push(Device {
             settings: read_settings(&instance),
@@ -380,7 +454,8 @@ pub fn devices() -> Vec<Device> {
             max_messages: prop_u32(dev, &DEVPKEY_INT_MAX).unwrap_or(0),
             msi_active,
             irq_count,
-            usb_children,
+            live_cpus,
+            usb_children: usb_children.into_iter().map(|x| x.1).collect(),
             has_mouse,
             has_keyboard,
         });
@@ -389,7 +464,8 @@ pub fn devices() -> Vec<Device> {
 }
 
 /// A one-off tweak that sets this device's interrupt settings to `want`.
-/// It always lists all four values, so the first snapshot covers everything later changes touch.
+/// It always lists all four values, so the first snapshot covers everything later changes touch. A network card's
+/// receive queues go where its interrupts go (`nic::rss_ops`), so they are part of it.
 pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
     let (mp, ap) = (msi_path(&dev.instance), aff_path(&dev.instance));
     let cur = |p: &str, n: &str| reg::read(Hive::Hklm, p, n);
@@ -415,8 +491,17 @@ pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
         absent_ok: false,
         same_as: Vec::new(),
     };
+    let id = format!("irq:{}", dev.instance);
+    let mut reg = vec![
+        op(&mp, "MSISupported", msi),
+        op(&ap, "DevicePriority", priority),
+        op(&ap, "DevicePolicy", policy),
+        op(&ap, "AssignmentSetOverride", mask),
+    ];
+    let journal = crate::tweaks::Journal::default();
+    reg.extend(crate::nic::rss_ops(&dev.instance, want.cpus, |path, name| journal.before(&id, path, name)));
     Tweak {
-        id: format!("irq:{}", dev.instance),
+        id,
         category: Category::System,
         level: Level::Advanced,
         common: false,
@@ -428,12 +513,7 @@ pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
         title_ru: dev.name.clone(),
         desc_en: String::new(),
         desc_ru: String::new(),
-        reg: vec![
-            op(&mp, "MSISupported", msi),
-            op(&ap, "DevicePriority", priority),
-            op(&ap, "DevicePolicy", policy),
-            op(&ap, "AssignmentSetOverride", mask),
-        ],
+        reg,
         svc: vec![],
         special: None,
         with: vec![],
@@ -452,13 +532,31 @@ mod tests {
     }
 
     #[test]
+    fn mouse_or_keyboard() {
+        use Input::*;
+        for (name, first, mouse, keyboard, want) in [
+            ("Rapoo Gaming Device", Some(2), true, true, Some(Mouse)),
+            ("AK820 MAX Lightles", Some(1), true, true, Some(Keyboard)),
+            ("USB Gaming Keyboard", Some(1), true, true, Some(Keyboard)),
+            ("USB Receiver", Some(1), true, true, Some(Mouse)),
+            ("USB Receiver", Some(1), false, true, Some(Keyboard)),
+            ("Optical Mouse", None, true, false, Some(Mouse)),
+            ("Bluetooth Radio", None, true, true, Some(Mouse)),
+            ("HyperX Cloud III", None, false, false, None),
+            ("", None, false, true, Some(Keyboard)),
+        ] {
+            assert_eq!(input_kind(name, first, mouse, keyboard), want, "{name}");
+        }
+    }
+
+    #[test]
     fn list_devices() {
         let d = devices();
         assert!(!d.is_empty());
         for x in &d {
             eprintln!(
-                "{:?} | {} | msi_cap={} msix={} max={} active_msi={} irqs={} | {:?} | usb={:?}\n    {}",
-                x.kind, x.name, x.msi_capable, x.msix_capable, x.max_messages, x.msi_active, x.irq_count, x.settings, x.usb_children, x.instance
+                "{:?} | {} | msi_cap={} msix={} max={} active_msi={} irqs={} live={:#x} | {:?} | mouse {} keyboard {} usb={:?}\n    {}",
+                x.kind, x.name, x.msi_capable, x.msix_capable, x.max_messages, x.msi_active, x.irq_count, x.live_cpus, x.settings, x.has_mouse, x.has_keyboard, x.usb_children, x.instance
             );
         }
     }

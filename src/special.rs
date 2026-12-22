@@ -1,13 +1,13 @@
 //! Tweaks that need code on top of registry values and services.
 //!
-//! - `power`: FerroTune's own power plan: a copy of the active one with the author's tuned values
-//!   (EPP 0, full boost, no core parking, USB/PCIe/SATA/NVMe power saving off).
+//! - Power plan: copies the supported AC and DC settings from Ryzen 7500F Pro.
+//! - Device power and IPv4 bindings use the current hardware inventory.
 //! - `timer`: 0.5 ms timer resolution from a tiny background copy of FerroTune.
 //! - `hibernate`: `powercfg /h off|on`, so hiberfil.sys goes away at once.
 //! - `defender`: refuses to start while Tamper Protection is on (Windows would block it).
 //! - `dxprefs`: windowed games optimization inside DirectX's shared settings string.
 //! - `shadercache`: shader cache folders added to (and removed from) Defender exclusions.
-//! - `nicpower`, `nicmod`: options of the wired network adapter's driver, then an adapter restart (`nic.rs`).
+//! - `nicpower`, `nicflow`, `nicmod`: options of the network adapter's driver, then an adapter restart (`nic.rs`).
 //! - `wifi`, `bluetooth`: plain services, refused while the radio is in use (`radio.rs`).
 //! - `xbox`: plain services, the description says whether they run now.
 //! - `browser`: built by `browser.rs`; undo also removes the policy keys it left empty.
@@ -37,6 +37,7 @@ fn kind(t: &Tweak) -> &str {
 /// Called once per catalog load: fill in values that depend on this PC.
 pub fn adjust(t: &mut Tweak) {
     match kind(t) {
+        "usbpower" => t.reg = crate::nic::usb_power_ops(false),
         "dxprefs" => {
             let cur = reg::read_string(Hive::Hkcu, DX_PATH, DX_NAME).unwrap_or_default();
             // (dx_with leaves the string alone when the entry is already there, whatever its position.)
@@ -71,8 +72,12 @@ pub fn adjust(t: &mut Tweak) {
                 t.desc_en.push_str(&format!(" Folders on this PC: {}.", names.join(", ")));
             }
         }
-        "nicpower" | "nicmod" => {
-            t.reg = crate::nic::off_ops(if kind(t) == "nicpower" { crate::nic::POWER } else { crate::nic::MODERATION });
+        "nicpower" | "nicflow" | "nicmod" => {
+            t.reg = crate::nic::off_ops(match kind(t) {
+                "nicpower" => crate::nic::POWER,
+                "nicflow" => crate::nic::FLOW_CONTROL,
+                _ => crate::nic::MODERATION,
+            });
             let names = crate::nic::names(t);
             if !names.is_empty() {
                 t.desc_ru.push_str(&format!(" На этом ПК: {names}."));
@@ -166,7 +171,8 @@ fn other_holder_only() -> Option<String> {
 
 pub fn status(t: &Tweak) -> Option<Status> {
     match kind(t) {
-        "nicpower" | "nicmod" if t.reg.is_empty() => Some(Status::NotApplied),
+        "ipv4only" => Some(crate::nic::ipv4_status().unwrap_or(Status::NotApplied)),
+        "usbpower" | "nicpower" | "nicflow" | "nicmod" if t.reg.is_empty() => Some(Status::NotApplied),
         "clock" => Some(if crate::clock::readable() && crate::clock::forced().is_empty() { Status::Applied } else { Status::NotApplied }),
         // SetTimerResolution and the like count: the timer really is at 0.5 ms for every program.
         "timer" if other_holder_only().is_some() => Some(Status::Applied),
@@ -179,7 +185,7 @@ pub fn status(t: &Tweak) -> Option<Status> {
             Some(if n == dirs.len() { Status::Applied } else if n == 0 { Status::NotApplied } else { Status::Partial })
         }
         // FerroTune's plan, or the user's own plan with the very same values.
-        "power" => Some(if active_scheme().is_some_and(|s| s == PLAN || plan_matches(&s)) { Status::Applied } else { Status::NotApplied }),
+        "power" => Some(if active_scheme().is_some_and(|s| plan_matches(&s)) { Status::Applied } else { Status::NotApplied }),
         // Nothing in the firmware for Windows to run: the same as blocked.
         "wpbt" if !firmware_has_wpbt() => Some(Status::Applied),
         // No HwSchMode value: the driver decides. Once the value is there it wins (even before a reboot).
@@ -212,7 +218,9 @@ pub fn unavailable(t: &Tweak) -> Option<String> {
         // Switched on earlier: the way back must stay open whatever is connected now.
         "wifi" | "bluetooth" if crate::tweaks::Journal::default().has(&t.id) => None,
         "wifi" | "bluetooth" => radio_needed(t),
-        "nicpower" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
+        "usbpower" if t.reg.is_empty() => Some(l("нет доступных устройств USB", "no available USB devices").into()),
+        "nicpower" if t.reg.is_empty() => Some(l("нет подходящего адаптера Ethernet или Wi-Fi", "no eligible Ethernet or Wi-Fi adapter").into()),
+        "nicflow" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
         "clock" if !crate::clock::readable() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),
         "clock" if crate::clock::forced().is_empty() && !crate::clock::repaired() => Some(l("таймер Windows в порядке, чинить нечего", "the Windows timer is fine, nothing to repair").into()),
         "shadercache" if !defender_running() => Some(l("Microsoft Defender не работает: исключения не нужны", "Microsoft Defender is not running: no exclusions needed").into()),
@@ -329,7 +337,7 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
         // Looked at again: the cable may have been pulled since the list was drawn, or the service put
         // back by hand after an earlier apply.
         "wifi" | "bluetooth" => radio_needed(t).map_or(Ok(()), Err),
-        "nicpower" | "nicmod" => {
+        "nicpower" | "nicflow" | "nicmod" => {
             crate::nic::before(t);
             Ok(())
         }
@@ -354,6 +362,7 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
 /// Undo would change nothing (or write values nobody asked for) and the switch would jump back.
 fn on_by_itself(t: &Tweak) -> bool {
     let untouched = match kind(t) {
+        "ipv4only" => reg::read(Hive::Hklm, r"SOFTWARE\FerroTune", "IPv4OnlyBindings").is_none(),
         "power" => active_scheme().is_some_and(|s| s != PLAN),
         "wpbt" | "hags" | "vbs" | "delivery" => t.reg.iter().all(|o| reg::read(o.hive, &o.path, &o.name).is_none()),
         _ => return false,
@@ -370,7 +379,7 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
         .into());
     }
     match kind(t) {
-        "nicpower" | "nicmod" => {
+        "nicpower" | "nicflow" | "nicmod" => {
             crate::nic::before(t);
             Ok(())
         }
@@ -392,8 +401,9 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
 
 pub fn after_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        "ipv4only" => crate::nic::ipv4_only(false),
         "power" => power_apply(),
-        "nicpower" | "nicmod" => crate::nic::restart_changed(t),
+        "nicpower" | "nicflow" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::repair(),
         "timer" => {
             if crate::autostart::user_run_off(TIMER_RUN) {
@@ -424,12 +434,13 @@ pub fn after_apply(t: &Tweak) -> Result<(), String> {
 
 pub fn after_undo(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        "ipv4only" => crate::nic::ipv4_only(true),
         "power" => power_undo(),
         "browser" => {
             crate::browser::clean_keys(t);
             Ok(())
         }
-        "nicpower" | "nicmod" => crate::nic::restart_changed(t),
+        "nicpower" | "nicflow" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::unrepair(),
         "timer" => {
             crate::timer::stop();
@@ -491,67 +502,60 @@ fn scheme_exists(guid: &str) -> bool {
     tool("powercfg.exe").args(["/query", guid]).output().is_ok_and(|o| o.status.success())
 }
 
-const CPU: &str = "54533251-82be-4824-96c1-47b60b740d00";
-const DISK: &str = "0012ee47-9041-4b5d-9b77-535fba8b1442";
-const USB: &str = "2a737441-1930-4402-8d77-b2bebba308a3";
-const PCIE: &str = "501a4d13-42af-4429-9fd1-a8218c268e20";
-const SLEEP: &str = "238c9fa8-0aad-41ed-83f4-97be242c8f20";
-
-/// (subgroup, setting, value on mains power).
-const PLAN_SETTINGS: &[(&str, &str, u32)] = &[
-    (CPU, "0cc5b647-c1df-4637-891a-dec35c318583", 100), // core parking: min cores 100% (no parking)
-    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6863", 0),   // energy performance preference 0 (Balanced: 25)
-    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6864", 0),   //   same, efficiency class 1
-    (CPU, "36687f9e-e3a5-4dbf-b1dc-15eb381c6865", 0),   //   same, efficiency class 2
-    (CPU, "45bcc044-d885-43e2-8605-ee0ec6e96b59", 100), // boost policy 100
-    (CPU, "be337238-0d82-4146-a960-4f3749d470c7", 2),   // boost mode aggressive
-    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964c", 5),   // minimum processor state 5%
-    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964d", 100), //   efficiency class 1 minimum 100%
-    (CPU, "893dee8e-2bef-41e0-89c6-b55d0929964e", 100), //   efficiency class 2 minimum 100%
-    (CPU, "4d2b0152-7d5c-498b-88e2-34345392a2c5", 10),  // performance time check interval 10 ms
-    (CPU, "943c8cb6-6f93-4227-ad87-e9a3feec08d1", 60),  // core parking over-utilisation threshold
-    (CPU, "2ddd5a84-5a71-437e-912a-db0b8c788732", 7),   // core parking increase time
-    (CPU, "dfd10d17-d5eb-45dd-877a-9a34ddd15c82", 20),  // core parking decrease time
-    (DISK, "6738e2c4-e8a5-4a42-b16a-e040e769756e", 0),  // turn off hard disk: never
-    (DISK, "dab60367-53fe-4fbc-825e-521d069d2456", 0),  // AHCI link power management: adaptive 0
-    (DISK, "0b2d69d7-a2a1-449c-9680-f91c70521c60", 0),  // AHCI HIPM/DIPM: active
-    (DISK, "d639518a-e56d-4345-8af2-b9f32fb26109", 0),  // primary NVMe idle timeout 0
-    (DISK, "fc95af4d-40e7-4b6d-835a-56d131dbc80e", 0),  // primary NVMe latency tolerance 0
-    (DISK, "dbc9e238-6de9-49e3-92cd-8c2b4946b472", 0),  // secondary NVMe latency tolerance 0
-    (USB, "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 0),   // USB selective suspend off
-    (USB, "0853a681-27c8-4100-a2fd-82013e970683", 0),   // hub selective suspend timeout 0
-    (USB, "d4e98f31-5ffe-4ce1-be31-1b38b384c009", 0),   // USB 3 link power management off
-    (PCIE, "ee12f906-d277-404b-b6da-e5fa1a576df5", 0),  // PCIe link state power management off
-    (SLEEP, "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d", 0), // no sleep with remote opens
-];
+#[path = "plan_settings.rs"]
+mod plan_settings;
+use plan_settings::VALUES as PLAN_SETTINGS;
 
 fn guid(s: &str) -> Option<windows_sys::core::GUID> {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     u128::from_str_radix(&hex, 16).ok().filter(|_| hex.len() == 32).map(windows_sys::core::GUID::from_u128)
 }
 
-/// Does another plan already hold every value FerroTune's plan would set? Settings this PC
-/// does not have are skipped.
-fn plan_matches(scheme: &str) -> bool {
+// Copy both power sources, without creating unsupported settings on other hardware.
+fn check_plan(scheme: &str, write: bool) -> Result<bool, String> {
     use windows_sys::core::GUID;
     #[link(name = "powrprof")]
     unsafe extern "system" {
         fn PowerReadACValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: *mut u32) -> u32;
+        fn PowerReadDCValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: *mut u32) -> u32;
+        fn PowerWriteACValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: u32) -> u32;
+        fn PowerWriteDCValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: u32) -> u32;
     }
-    let Some(scheme) = guid(scheme) else { return false };
-    let mut known = 0;
-    for (sub, setting, want) in PLAN_SETTINGS {
-        let (Some(sub), Some(setting)) = (guid(sub), guid(setting)) else { return false };
-        let mut v = 0u32;
-        if unsafe { PowerReadACValueIndex(std::ptr::null_mut(), &scheme, &sub, &setting, &mut v) } != 0 {
-            continue;
+    let scheme = guid(scheme).ok_or("Invalid plan GUID")?;
+    let mut known = false;
+    for &(group, key, ac, dc) in PLAN_SETTINGS {
+        let sub = guid(group).ok_or("Invalid power subgroup")?;
+        let setting = guid(key).ok_or("Invalid power setting")?;
+        for (on_ac, target) in [(true, ac), (false, dc)] {
+            let read = if on_ac { PowerReadACValueIndex } else { PowerReadDCValueIndex };
+            let set = if on_ac { PowerWriteACValueIndex } else { PowerWriteDCValueIndex };
+            let mut value = 0;
+            let root = std::ptr::null_mut();
+            let code = unsafe { read(root, &scheme, &sub, &setting, &mut value) };
+            if matches!(code, 2 | 3 | 50 | 1168) {
+                continue;
+            }
+            if code != 0 {
+                return Err(format!("PowerRead {key}: {code}"));
+            }
+            known = true;
+            if value == target {
+                continue;
+            }
+            if !write {
+                return Ok(false);
+            }
+            let code = unsafe { set(root, &scheme, &sub, &setting, target) };
+            if code != 0 {
+                return Err(format!("PowerWrite {key}: {code}"));
+            }
         }
-        if v != *want {
-            return false;
-        }
-        known += 1;
     }
-    known >= 8
+    Ok(known)
+}
+
+fn plan_matches(scheme: &str) -> bool {
+    check_plan(scheme, false).unwrap_or(false)
 }
 
 fn power_apply() -> Result<(), String> {
@@ -564,10 +568,8 @@ fn power_apply() -> Result<(), String> {
         }
     }
     let _ = run(tool("powercfg.exe").args(["/changename", PLAN, "FerroTune", "FerroTune: no core parking, no PCIe/USB power saving"]));
-    // Values from the author's tuned "Ryzen 7500F Pro" plan (sleep, screen and brightness left as the user had them).
-    for (sub, setting, value) in PLAN_SETTINGS {
-        // Some settings do not exist on every PC (hybrid classes, NVMe): ignore single failures.
-        let _ = run(tool("powercfg.exe").args(["/setacvalueindex", PLAN, sub, setting, &value.to_string()]));
+    if !check_plan(PLAN, true)? || !plan_matches(PLAN) {
+        return Err(l("Не удалось проверить параметры плана", "Could not verify power plan settings").into());
     }
     run(tool("powercfg.exe").args(["/setactive", PLAN]))
 }
@@ -647,7 +649,10 @@ mod tests {
 
     #[test]
     fn plan_values() {
-        assert!(PLAN_SETTINGS.iter().all(|(a, b, _)| guid(a).is_some() && guid(b).is_some()));
+        assert!(PLAN_SETTINGS.iter().all(|(a, b, _, _)| guid(a).is_some() && guid(b).is_some()));
+        let keys: std::collections::HashSet<_> = PLAN_SETTINGS.iter().map(|(a, b, _, _)| (a, b)).collect();
+        assert_eq!(keys.len(), PLAN_SETTINGS.len());
+        assert!(PLAN_SETTINGS.iter().any(|(_, _, ac, dc)| ac != dc));
         assert!(!plan_matches(BALANCED));
         let g = guid(BALANCED).unwrap();
         assert_eq!((g.data1, g.data4[7]), (0x381b4222, 0x2e));

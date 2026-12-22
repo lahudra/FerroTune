@@ -13,7 +13,7 @@ and an FPS benchmark. Every change is journaled and undone with one click.
 
 - **Optimize in one click.** Turns on the safe tweaks that fit your hardware: telemetry, background services, Edge
   in the background, mouse acceleration, Game DVR, power plan, timer resolution, shader cache scanning and more.
-  Optionally spreads GPU and USB interrupts over the best CPU cores (AutoAffinity).
+  Optionally spreads interrupts over the best CPU cores (AutoAffinity).
 - **Undo everything.** One button on the Overview puts back every change FerroTune made, from its journal.
 - **Windows tweaks.** 37 tweaks in levels (safe, advanced, risky), each with an honest description of what it
   gives and what it costs. The status reads the real state, including what was set by group policy, the BIOS
@@ -34,13 +34,25 @@ and an FPS benchmark. Every change is journaled and undone with one click.
 - **Browsers.** Finds the installed browsers and the default one, then sets their own official policies: nothing in
   the background after closing, idle tabs free memory, no news feed or local AI model. Chrome, Edge, Firefox, Yandex,
   Brave and Vivaldi; Opera takes no policies, so it gets tips only.
-- **Interrupts / MSI.** MSI mode, priority and CPU affinity per device, plus a precise per-core search: it
-  looks at which cores your game uses, then benchmarks the GPU on the free ones.
-- **Latency and cores.** DPC/ISR latency per core and driver, core speed ranking. AutoAffinity can also reserve
-  the fastest core for the graphics card (experimental, off by default, needs 6 or more fast cores).
+- **Interrupts / MSI.** MSI mode, priority and CPU affinity per device.
+- **AutoAffinity.** Gives the graphics card, mouse, keyboard and network card cores of their own, away from core 0
+  (Windows) and from the cores the game needs, always on the first thread of a core. On two-chiplet Ryzens the game keeps a whole chiplet, the one with 3D
+  V-Cache if there is one; on Intel hybrid CPUs the network card takes an efficiency core. The network card comes last:
+  without a core to spare it stays automatic, and its receive queues (RSS) move along with it. What already sits well
+  is left where it is. Two ways to search: a 30-second scan that touches nothing, or a 3D test that moves the GPU from
+  core to core and measures frame times and GPU response in several rounds, with the margin of error.
+  The page shows for every device whether Windows really uses the core, and warns when something else, usually a new
+  graphics driver, changed it. If you allow it, it also closes the graphics card's thread to programs, but only when the
+  3D test has shown that this is better on your PC, and never on a core the game needs (6 or more fast cores).
+- **Reserved cores.** The same by hand: pick which threads Windows keeps free of programs. Core 0, at least 4 cores and
+  half of the fast threads always stay open.
+- **Latency.** DPC/ISR latency per core and driver, for 10 to 60 seconds or until you stop it, with live numbers. A key of
+  your choice starts and stops it from inside a game.
 - **Fans.** A ready fan curve to enter in the BIOS yourself, fitted to its number of points and temperature
   limit. Nothing runs in the background.
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner): automatic per-core Curve Optimizer for Ryzen 7000.
+- **Intel diagnostics.** Core identification and built-in stress tests with WHEA monitoring. Voltage control is unavailable.
+- **USB.** The optional device tweak skips standard and root hubs. The separate FerroTune power plan disables USB selective suspend on AC.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the
@@ -64,7 +76,7 @@ checked before anything runs.
 cargo build --release
 ```
 
-Needs stable Rust. The result is `target/release/ferrotune.exe`; everything it needs is embedded.
+Use stable Rust. Cargo fetches the pinned CoTuner revision from GitHub. The resulting `target/release/ferrotune.exe` runs without the source folders.
 
 ## License
 
