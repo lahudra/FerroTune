@@ -42,6 +42,17 @@ const fn app(name: &'static str, title_ru: &'static str, title_en: &'static str,
 
 use Group::{Ads, Maybe, Microsoft as Ms};
 
+// Alternate Store identities count as the main app for usage detection and restore.
+const ALIASES: &[(&str, &str)] = &[
+    ("Microsoft.PCManager", "Microsoft.MicrosoftPCManager"),
+    ("Disney.37853FA22FB8B", "Disney.37853FC22B2CE"),
+    ("7EE7776C.LinkedInforWindows", "LinkedInforWindows"),
+];
+
+fn main_names(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(name).chain(ALIASES.iter().filter_map(move |&(main, alt)| (name == main).then_some(alt)))
+}
+
 /// Packages that belong to an entry of [`APPS`] and go together with it. Removing only the main
 /// package leaves these behind (WidgetService keeps running without the Widgets app).
 const COMPANIONS: &[(&str, &[&str])] = &[
@@ -58,6 +69,9 @@ pub const APPS: &[App] = &[
     // Ads and third-party apps that come with Windows
     app("king.com.*", "Игры King (Candy Crush и другие)", "King games (Candy Crush and others)", "Рекламные игры, которые Windows ставит сама.", "Ad games Windows installs by itself.", Ads),
     app("SpotifyAB.SpotifyMusic", "Spotify", "Spotify", "Поставлен Windows как реклама. Если слушаешь музыку в нём, не трогай.", "Installed by Windows as an ad. Keep it if you actually use it.", Ads),
+    app("AD2F1837.HPJumpStarts", "HP JumpStarts", "HP JumpStarts", "Знакомство с ПК HP и предложения партнёров.", "HP onboarding and partner offers.", Ads),
+    app("AD2F1837.HPWelcome", "HP Welcome", "HP Welcome", "Приветственное приложение HP.", "HP welcome app.", Ads),
+    app("AD2F1837.HPRegistration", "Регистрация HP", "HP Registration", "Регистрация устройства в HP.", "HP product registration.", Ads),
     app("Disney.37853FA22FB8B", "Disney+", "Disney+", "Рекламная заглушка стримингового сервиса.", "Promo stub of the streaming service.", Ads),
     app("BytedancePte.Ltd.TikTok", "TikTok", "TikTok", "Рекламная установка, в браузере работает так же.", "Promo install; works the same in the browser.", Ads),
     app("Facebook.Instagram*", "Instagram", "Instagram", "Рекламная установка, в браузере работает так же.", "Promo install; works the same in the browser.", Ads),
@@ -77,6 +91,9 @@ pub const APPS: &[App] = &[
     // Microsoft extras
     app("Microsoft.BingNews", "Новости", "News", "Лента новостей MSN.", "MSN news feed.", Ms),
     app("Microsoft.News", "Новости (старые)", "News (old)", "Старая версия ленты MSN.", "Old MSN news app.", Ms),
+    app("Microsoft.BingFoodAndDrink", "Еда и напитки MSN", "MSN Food & Drink", "Старое приложение MSN с рецептами.", "Legacy MSN recipe app.", Ms),
+    app("Microsoft.BingHealthAndFitness", "Здоровье и фитнес MSN", "MSN Health & Fitness", "Старое приложение MSN для тренировок и питания.", "Legacy MSN fitness and nutrition app.", Ms),
+    app("Microsoft.BingTravel", "Путешествия MSN", "MSN Travel", "Старый путеводитель MSN.", "Legacy MSN travel guide.", Ms),
     app("Microsoft.BingWeather", "Погода", "Weather", "Погода MSN, в браузере то же самое.", "MSN weather, same as in the browser.", Ms),
     app("Microsoft.BingSearch", "Поиск Bing", "Bing Search", "Отдельное приложение поиска Bing.", "Standalone Bing search app.", Ms),
     app("Microsoft.BingSports", "Спорт", "Sports", "Спортивные новости MSN.", "MSN sports news.", Ms),
@@ -117,6 +134,10 @@ pub const APPS: &[App] = &[
     app("Microsoft.Office.OneNote", "OneNote", "OneNote", "Заметки Microsoft.", "Microsoft's notes.", Maybe),
     app("Microsoft.ZuneMusic", "Медиаплеер", "Media Player", "Стандартный плеер музыки и видео Windows.", "Windows' default music and video player.", Maybe),
     app("Microsoft.Edge.GameAssist", "Edge Game Assist", "Edge Game Assist", "Браузер поверх игры в Game Bar.", "A browser over games in the Game Bar.", Maybe),
+    app("Microsoft.GamingServices", "Игровые службы Xbox", "Xbox Gaming Services", "После удаления некоторые игры Xbox и Game Pass могут перестать запускаться.", "Some Xbox and Game Pass games may stop launching after removal.", Maybe),
+    app("Microsoft.PCManager", "Microsoft PC Manager", "Microsoft PC Manager", "Очистка и обслуживание ПК от Microsoft.", "Microsoft PC cleanup and maintenance tools.", Maybe),
+    app("Microsoft.M365Companions", "Помощники Microsoft 365", "Microsoft 365 Companions", "Быстрый доступ к контактам, файлам и календарю Microsoft 365.", "Quick access to Microsoft 365 people, files and calendar.", Maybe),
+    app("Microsoft.Windows.AIHub", "Центр ИИ Windows", "Windows AI Hub", "Компонент ИИ Windows. Удаление может повлиять на функции ИИ.", "Windows AI component. Removal may affect AI features.", Maybe),
     app("Microsoft.GamingApp", "Xbox (приложение, Game Pass)", "Xbox app (Game Pass)", "Нужен для игр из Game Pass. Без Game Pass не нужен.", "Needed for Game Pass games. Not needed without Game Pass.", Maybe),
     app("Microsoft.XboxApp", "Xbox Console Companion", "Xbox Console Companion", "Старое приложение для консоли Xbox.", "Old Xbox console companion.", Maybe),
     app("Microsoft.XboxSpeechToTextOverlay", "Xbox: голос в текст", "Xbox speech-to-text", "Субтитры голосового чата в Game Bar.", "Voice chat captions in the Game Bar.", Maybe),
@@ -193,12 +214,17 @@ pub fn installed() -> Result<Vec<Found>, String> {
         "$a = @(Get-AppxPackage | Where-Object { -not $_.NonRemovable } | Select-Object Name, @{n='Pfn';e={$_.PackageFamilyName}}, @{n='Dir';e={$_.InstallLocation}}); try { $a += @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Select-Object @{n='Name';e={$_.DisplayName}}) } catch {}; ConvertTo-Json -Compress -InputObject $a",
     )?;
     let pkgs: Vec<Pkg> = serde_json::from_str(json.trim()).map_err(|e| format!("Appx list: {e}"))?;
-    Ok(APPS
+    Ok(identify(&pkgs))
+}
+
+fn identify(pkgs: &[Pkg]) -> Vec<Found> {
+    APPS
         .iter()
         .enumerate()
         .filter_map(|(idx, a)| {
             let extra = companions(a.name);
-            let hits: Vec<&Pkg> = pkgs.iter().filter(|p| like(a.name, &p.name) || extra.iter().any(|e| like(e, &p.name))).collect();
+            let primary = |p: &Pkg| main_names(a.name).any(|n| like(n, &p.name));
+            let hits: Vec<&Pkg> = pkgs.iter().filter(|p| primary(p) || extra.iter().any(|e| like(e, &p.name))).collect();
             if hits.is_empty() {
                 return None;
             }
@@ -206,12 +232,12 @@ pub fn installed() -> Result<Vec<Found>, String> {
             dirs.sort();
             dirs.dedup();
             let bytes = dirs.iter().map(|d| dir_size(std::path::Path::new(d))).sum();
-            let main = hits.iter().any(|p| like(a.name, &p.name));
-            let pfn = hits.iter().filter(|p| like(a.name, &p.name)).find_map(|p| p.pfn.clone());
-            let used = a.group == Ads && pfn.as_deref().is_some_and(looks_used);
+            let main = hits.iter().any(|p| primary(p));
+            let pfn = hits.iter().filter(|p| primary(p)).find_map(|p| p.pfn.clone());
+            let used = a.group == Ads && hits.iter().filter(|p| primary(p)).filter_map(|p| p.pfn.as_deref()).any(looks_used);
             Some(Found { idx, pfn, main, used, bytes })
         })
-        .collect())
+        .collect()
 }
 
 // What FerroTune removed, to offer a way back: value name = package pattern, data = family name.
@@ -249,14 +275,36 @@ pub fn open_store(pfn: &str) -> Result<(), String> {
 
 /// Remove one app with its companion packages (current user + provisioned image).
 pub fn remove(a: &App) -> Result<(), String> {
-    let names = std::iter::once(a.name).chain(companions(a.name).iter().copied()).map(|n| format!("'{}'", n.replace('\'', ""))).collect::<Vec<_>>().join(",");
-    powershell(&format!(
-        "$ErrorActionPreference='Continue'; $left=@(); foreach ($n in @({names})) {{ \
-         Get-AppxPackage -Name $n | Remove-AppxPackage; \
-         Get-AppxProvisionedPackage -Online | Where-Object {{ $_.DisplayName -like $n }} | Remove-AppxProvisionedPackage -Online | Out-Null; \
-         if (Get-AppxPackage -Name $n) {{ $left += $n }} }}; \
-         if ($left) {{ [Console]::Error.WriteLine('still installed: ' + ($left -join ', ')); exit 1 }}; exit 0"
-    ))
+    let names = main_names(a.name).chain(companions(a.name).iter().copied()).map(|n| format!("'{}'", n.replace('\'', ""))).collect::<Vec<_>>().join(",");
+    powershell(&format!(r#"
+        $ErrorActionPreference = 'Stop'
+        $names = @({names})
+        $errors = @()
+        try {{
+            $provisioned = @(Get-AppxProvisionedPackage -Online)
+            foreach ($n in $names) {{
+                foreach ($pkg in $provisioned) {{
+                    if ($pkg.DisplayName -like $n) {{
+                        try {{ Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName | Out-Null }}
+                        catch {{ $errors += "$($pkg.DisplayName) (provisioned): $_" }}
+                    }}
+                }}
+                foreach ($pkg in @(Get-AppxPackage -Name $n)) {{
+                    try {{ Remove-AppxPackage -Package $pkg.PackageFullName }}
+                    catch {{ $errors += "$($pkg.Name) (user): $_" }}
+                }}
+            }}
+            $remaining = @(Get-AppxProvisionedPackage -Online)
+            foreach ($n in $names) {{
+                foreach ($pkg in @(Get-AppxPackage -Name $n)) {{ $errors += "$($pkg.Name) (user)" }}
+                foreach ($pkg in $remaining) {{
+                    if ($pkg.DisplayName -like $n) {{ $errors += "$($pkg.DisplayName) (provisioned)" }}
+                }}
+            }}
+        }} catch {{ $errors += "Appx: $_" }}
+        if ($errors) {{ [Console]::Error.WriteLine($errors -join ' | '); exit 1 }}
+        exit 0
+    "#))
     .map(|_| ())
     .map_err(|e| format!("{}: {e}", l(a.title_ru, a.title_en)))
 }
@@ -314,6 +362,43 @@ mod tests {
         assert!(like("*CandyCrush*", "king.com.CandyCrushSaga"));
         assert!(like("Microsoft.BingNews", "microsoft.bingnews"));
         assert!(!like("Microsoft.Bing", "Microsoft.BingNews"));
+    }
+
+    #[test]
+    fn optional_packages_only_appear_when_found() {
+        let mut packages = vec![Pkg { name: "Microsoft.MinecraftUWP".into(), pfn: None, dir: None }];
+        assert!(identify(&packages).is_empty());
+        for name in ["Microsoft.BingFoodAndDrink", "Microsoft.BingHealthAndFitness", "Microsoft.BingTravel", "Microsoft.GamingServices"] {
+            packages.truncate(1);
+            packages.push(Pkg { name: name.into(), pfn: Some("test".into()), dir: None });
+            let found = identify(&packages);
+            assert_eq!(found.len(), 1);
+            let app = &APPS[found[0].idx];
+            assert_eq!(app.name, name);
+            assert_eq!(app.default_on(), name != "Microsoft.GamingServices");
+        }
+    }
+
+    #[test]
+    fn store_variants_share_one_row_and_restore_identity() {
+        assert!(identify(&[]).is_empty());
+        for &(main, alt) in ALIASES {
+            for ids in [vec![main], vec![alt], vec![main, alt]] {
+                let pkgs: Vec<_> = ids.iter().map(|id| Pkg {
+                    name: id.to_string(), pfn: Some(id.to_string()), dir: None,
+                }).collect();
+                let rows = identify(&pkgs);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(APPS[rows[0].idx].name, main);
+                assert!(rows[0].main);
+                assert_eq!(rows[0].pfn.as_deref(), Some(ids[0]));
+            }
+        }
+        for id in ["AD2F1837.HPJumpStarts", "AD2F1837.HPWelcome", "AD2F1837.HPRegistration", "Microsoft.M365Companions", "Microsoft.Windows.AIHub"] {
+            let rows = identify(&[Pkg { name: id.into(), pfn: None, dir: None }]);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(APPS[rows[0].idx].name, id);
+        }
     }
 
     #[test]

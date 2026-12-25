@@ -842,7 +842,7 @@ dependencies = [
 [[package]]
 name = "cotuner"
 version = "0.1.2"
-source = "git+https://github.com/lahudra/CoTuner?rev=a855ba3b2c6f75296c64898d585e7f2fd191c596#a855ba3b2c6f75296c64898d585e7f2fd191c596"
+source = "git+https://github.com/lahudra/CoTuner?rev=3a01ae4d0a8e7a0c0851d851394afc8c63dc7181#3a01ae4d0a8e7a0c0851d851394afc8c63dc7181"
 dependencies = [
  "serde",
  "serde_json",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "ferrotune"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cotuner",
  "serde",

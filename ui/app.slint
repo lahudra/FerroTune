@@ -66,6 +66,12 @@ export struct NvDrv {
     installed: bool,
 }
 
+export struct DeviceRow {
+    title: string,
+    id: string,
+    blocked: string,
+    descendants: [string],
+}
 export struct CleanRow {
     title: string,
     desc: string,
@@ -721,6 +727,31 @@ component SectionHead inherits VerticalLayout {
     Text { text: root.note; color: C.dim; font-size: 13px; wrap: word-wrap; }
 }
 
+export struct CoScore {
+    offset: int,
+    single: string,
+    multi: string,
+    efficiency: string,
+    single-bar: float,
+    multi-bar: float,
+    selected: bool,
+}
+
+component CoRate inherits HorizontalLayout {
+    in property <string> rate;
+    in property <float> fraction;
+    in property <bool> selected;
+    spacing: 8px;
+    Rectangle {
+        horizontal-stretch: 1; height: 10px; border-radius: 5px; background: C.line;
+        Rectangle {
+            width: parent.width * clamp(root.fraction, 0, 1); height: parent.height; border-radius: 5px;
+            background: root.selected ? C.ok : C.dim;
+        }
+    }
+    Text { text: root.rate; color: root.selected ? C.ok : C.text; width: 84px; font-size: 13px; horizontal-alignment: right; }
+}
+
 // One row of the CoTuner result table: label + a value per core.
 component CoRow inherits HorizontalLayout {
     in property <string> label;
@@ -1027,6 +1058,9 @@ export component AppWindow inherits Window {
     in property <bool> co-done;
     in property <string> co-stage-text;
     in property <string> co-gains-text;
+    in property <[[CoScore]]> co-scores;
+    in property <[string]> co-tolerances;
+    private property <int> co-core;
     in property <[int]> co-reco;
     in property <[int]> co-safe;
     in property <[int]> co-max;
@@ -1109,6 +1143,9 @@ export component AppWindow inherits Window {
     callback clean-toggle(int);
     callback clean-scan();
     callback clean-run();
+    in property <[DeviceRow]> device-rows;
+    in property <int> device-count;
+    in-out property <bool> device-preview;
 
     in property <[AppRow]> deb-rows;
     in property <bool> deb-busy;
@@ -1741,8 +1778,8 @@ export component AppWindow inherits Window {
                 padding: 32px; padding-right: 44px; spacing: 16px; alignment: start;
                 Head {
                     title: L.t("Андервольт CPU", "CPU undervolt");
-                    note: root.co-intel ? L.t("Проверка P/E-ядер и журнала WHEA без изменения напряжения.", "P/E core and WHEA checks without voltage changes.") : L.t("Сначала CoTuner быстро проверит каждое ядро встроенными тестами. Затем проверит пределы с Prime95 и y-cruncher и протестирует весь профиль. При изменении буста повтори подбор.",
-                              "CoTuner screens each core with built-in tests, then checks its limit with Prime95 and y-cruncher and validates the full profile. Tune again after changing boost.");
+                    note: root.co-intel ? L.t("Проверка P/E-ядер и журнала WHEA без изменения напряжения.", "P/E core and WHEA checks without voltage changes.") : L.t("CoTuner проверит пределы ядер с Prime95 и y-cruncher, сравнит скорость при разных CO на одном и всех потоках и проверит профиль целиком. При изменении буста повтори подбор.",
+                              "CoTuner checks limits with Prime95 and y-cruncher, benchmarks offsets on one and all threads, then validates the full profile. Tune again after changing boost.");
                 }
                 Hero {
                     HorizontalLayout {
@@ -1796,6 +1833,37 @@ export component AppWindow inherits Window {
                             Btn { text: L.t("Проверка после BIOS", "Check after BIOS"); primary: root.co-done; enabled: root.co-supported; clicked => { root.co-run("verify"); } }
                             Btn { text: L.t("Полный отчёт", "Full report"); clicked => { root.co-run("status"); } }
                             Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
+                if !root.co-intel && root.co-scores.length > 0 : Card {
+                    VerticalLayout {
+                        padding: 18px; spacing: 10px;
+                        Text { text: L.t("Бенчмарк Curve Optimizer", "Curve Optimizer benchmark"); color: C.text; font-size: 15px; font-weight: 700; }
+                        FlexboxLayout {
+                            alignment: start; cross-axis-alignment: center; spacing: 6px;
+                            Text { text: L.t("Ядро", "Core"); color: C.dim; font-size: 13px; }
+                            for rows[i] in root.co-scores : CpuChip { cpu: i; on: i == root.co-core; clicked => { root.co-core = i; } }
+                        }
+                        Text { text: root.co-tolerances[root.co-core]; color: C.accent2; font-size: 13px; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 20px;
+                            Text { text: "CO"; width: 64px; color: C.dim; font-size: 12px; }
+                            Text { text: L.t("Один поток · INT", "Single thread · INT"); horizontal-stretch: 1; color: C.dim; font-size: 12px; }
+                            Text { text: L.t("Все потоки · FMA", "All threads · FMA"); horizontal-stretch: 1; color: C.dim; font-size: 12px; }
+                            Text { text: L.t("Ед/Дж", "Units/J"); width: 76px; horizontal-alignment: right; color: C.dim; font-size: 12px; }
+                        }
+                        for b in root.co-scores[root.co-core] : HorizontalLayout {
+                            spacing: 20px;
+                            Text { text: (b.selected ? "✓ " : "") + b.offset; width: 64px; color: b.selected ? C.ok : C.text; font-size: 13px; font-weight: 600; }
+                            CoRate { rate: b.single; fraction: b.single-bar; selected: b.selected; }
+                            CoRate { rate: b.multi; fraction: b.multi-bar; selected: b.selected; }
+                            Text { text: b.efficiency; width: 76px; horizontal-alignment: right; color: b.selected ? C.ok : C.text; font-size: 13px; }
+                        }
+                        Text {
+                            text: L.t("Медиана трёх замеров в ед/с. Ед/Дж учитывают обе нагрузки, прочерк означает отсутствие данных. Галочка отмечает выбор до общей проверки и Voltage Alignment. Для BIOS используй строку РЕКОМЕНД.",
+                                      "Median of three runs in units/s. Units/J combine both loads. A dash means unavailable. The check marks the pick before validation and Voltage Alignment. Use RECOMMEND for BIOS.");
+                            color: C.dim; font-size: 13px; wrap: word-wrap;
                         }
                     }
                 }
@@ -2556,8 +2624,8 @@ export component AppWindow inherits Window {
                 padding: 32px; padding-bottom: 16px; spacing: 14px;
                 Head {
                     title: L.t("Очистка диска", "Disk cleanup");
-                    note: L.t("Удаляет только кэш и мусор, личные файлы не трогает. Занятые файлы пропускаются, ссылки и связанные папки не открываются.",
-                              "Deletes caches and junk only, never personal files. Files in use are skipped, links and junctions are never followed.");
+                    note: L.t("Выбери, что очистить. Личные файлы и пакеты драйверов сохраняются.",
+                              "Choose what to clean. Personal files and driver packages are kept.");
                 }
                 Scroll {
                     vertical-stretch: 1;
@@ -2577,7 +2645,19 @@ export component AppWindow inherits Window {
                                 }
                                 Text { text: c.size; color: c.mb >= 1024 ? C.accent2 : C.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
                             }
-                            cta := Press { radius: 12px; label: c.title; checkable: true; checked: c.on; clicked => { root.clean-toggle(i); } }
+                            cta := Press { enabled: !root.clean-busy && (i != root.clean-rows.length - 1 || root.device-count > 0); radius: 12px; label: c.title; checkable: true; checked: c.on; clicked => { root.clean-toggle(i); } }
+                        }
+                        if root.device-rows.length > 0 : HorizontalLayout {
+                            alignment: start;
+                            Chip { text: root.device-preview ? L.t("Скрыть список", "Hide list") : L.t("Список устройств", "Preview devices"); active: root.device-preview; clicked => { root.device-preview = !root.device-preview; } }
+                        }
+                        if root.device-preview : VerticalLayout {
+                            spacing: 4px;
+                            for d in root.device-rows : VerticalLayout {
+                                padding: 6px;
+                                Text { text: d.title + (d.blocked == "" ? "" : " · " + d.blocked); color: d.blocked == "" ? C.text : C.dim; font-size: 13px; wrap: word-wrap; }
+                                Text { text: d.id; color: C.dim; font-size: 11px; wrap: word-wrap; }
+                            }
                         }
                     }
                 }

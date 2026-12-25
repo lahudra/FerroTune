@@ -304,19 +304,37 @@ fn setup_drivers(ui: &AppWindow, hw: &crate::hw::HwInfo) {
 fn clean_total(ui: &AppWindow) {
     let rows = ui.get_clean_rows();
     let total: f32 = rows.iter().filter(|r| r.on).map(|r| r.mb).sum();
-    ui.set_clean_total(cleanup::human((total as f64 * 1048576.0) as u64).into());
+    let mut label = cleanup::human((total as f64 * 1048576.0) as u64);
+    if rows.row_data(cleanup::GROUPS.len()).is_some_and(|r| r.on) {
+        let devices = format!("{} {}", ui.get_device_count(), l("устр.", "devices"));
+        label = if total > 0. {
+            format!("{label} + {devices}")
+        } else {
+            devices
+        };
+    }
+    ui.set_clean_total(label.into());
 }
 
-/// Measure every group; `done` is the status text shown afterwards.
 fn clean_scan(weak: slint::Weak<AppWindow>, done: String) {
     if let Some(ui) = weak.upgrade() {
         ui.set_clean_busy(true);
         if done.is_empty() {
-            ui.set_clean_status(l("Считаю, сколько можно освободить…", "Measuring what can be freed…").into());
+            ui.set_clean_status(
+                l(
+                    "Считаю, сколько можно освободить…",
+                    "Measuring what can be freed…",
+                )
+                .into(),
+            );
         }
     }
     std::thread::spawn(move || {
-        let sizes: Vec<u64> = cleanup::GROUPS.iter().map(|g| cleanup::size(g.id)).collect();
+        let sizes: Vec<u64> = cleanup::GROUPS
+            .iter()
+            .map(|g| cleanup::size(g.id))
+            .collect();
+        let preview = crate::device_cleanup::preview();
         let _ = weak.upgrade_in_event_loop(move |ui| {
             let rows = ui.get_clean_rows();
             for (i, b) in sizes.into_iter().enumerate() {
@@ -326,6 +344,48 @@ fn clean_scan(weak: slint::Weak<AppWindow>, done: String) {
                     rows.set_row_data(i, r);
                 }
             }
+            let mut row = CleanRow {
+                title: l("Отключённые устройства", "Disconnected devices").into(),
+                ..Default::default()
+            };
+            let mut devices: Vec<crate::DeviceRow> = Vec::new();
+            match preview {
+                Err(e) => row.desc = e.into(),
+                Ok(list) => {
+                    let count = list.iter().filter(|d| d.blocked.is_empty()).count();
+                    row.size = format!("{count} / {}", list.len()).into();
+                    row.desc = format!(
+                        "{} {}. {} {}. {}",
+                        l("Найдено", "Found"),
+                        list.len(),
+                        l("Можно удалить", "Removable"),
+                        count,
+                        l(
+                            "При повторном подключении настройки могут сброситься. Отмены нет.",
+                            "Settings may reset on reconnection. Removal cannot be undone."
+                        )
+                    )
+                    .into();
+                    devices = list
+                        .into_iter()
+                        .map(|d| crate::DeviceRow {
+                            title: d.name.into(),
+                            id: d.id.into(),
+                            blocked: d.blocked.into(),
+                            descendants: ModelRc::new(VecModel::from(
+                                d.descendants
+                                    .into_iter()
+                                    .map(SharedString::from)
+                                    .collect::<Vec<_>>(),
+                            )),
+                        })
+                        .collect();
+                }
+            }
+            ui.set_device_count(devices.iter().filter(|d| d.blocked.is_empty()).count() as i32);
+            ui.set_device_rows(ModelRc::new(VecModel::from(devices)));
+            // A refreshed list always needs a new opt-in.
+            rows.set_row_data(cleanup::GROUPS.len(), row);
             clean_total(&ui);
             ui.set_clean_busy(false);
             ui.set_clean_status(done.into());
@@ -334,48 +394,89 @@ fn clean_scan(weak: slint::Weak<AppWindow>, done: String) {
 }
 
 fn setup_cleanup(ui: &AppWindow) {
-    let rows: Vec<CleanRow> = cleanup::GROUPS
+    let mut rows: Vec<CleanRow> = cleanup::GROUPS
         .iter()
-        .map(|g| CleanRow { title: l(g.title_ru, g.title_en).into(), desc: l(g.desc_ru, g.desc_en).into(), size: "…".into(), mb: 0.0, on: g.default_on })
+        .map(|g| CleanRow {
+            title: l(g.title_ru, g.title_en).into(),
+            desc: l(g.desc_ru, g.desc_en).into(),
+            size: "…".into(),
+            on: g.default_on,
+            ..Default::default()
+        })
         .collect();
+    rows.push(CleanRow {
+        title: l("Отключённые устройства", "Disconnected devices").into(),
+        size: "…".into(),
+        ..Default::default()
+    });
     ui.set_clean_rows(ModelRc::new(VecModel::from(rows)));
-
-    {
-        let weak = ui.as_weak();
-        ui.on_clean_toggle(move |i| {
-            let ui = weak.unwrap();
-            let rows = ui.get_clean_rows();
-            if let Some(mut r) = rows.row_data(i as usize) {
-                r.on = !r.on;
-                rows.set_row_data(i as usize, r);
+    let weak = ui.as_weak();
+    ui.on_clean_toggle(move |i| {
+        let ui = weak.unwrap();
+        if ui.get_clean_busy()
+            || (i as usize == cleanup::GROUPS.len() && ui.get_device_count() == 0)
+        {
+            return;
+        }
+        let rows = ui.get_clean_rows();
+        if let Some(mut r) = rows.row_data(i as usize) {
+            r.on = !r.on;
+            rows.set_row_data(i as usize, r);
+        }
+        clean_total(&ui);
+    });
+    let weak = ui.as_weak();
+    ui.on_clean_scan(move || clean_scan(weak.clone(), String::new()));
+    let weak = ui.as_weak();
+    ui.on_clean_run(move || {
+        let ui = weak.unwrap();
+        if ui.get_clean_busy() || !ui.get_elevated() {
+            return;
+        }
+        let rows = ui.get_clean_rows();
+        let picked: Vec<_> = rows
+            .iter()
+            .zip(cleanup::GROUPS)
+            .filter(|(r, _)| r.on)
+            .map(|(_, g)| g.id)
+            .collect();
+        let devices: Vec<_> = if rows.row_data(cleanup::GROUPS.len()).is_some_and(|r| r.on) {
+            ui.get_device_rows()
+                .iter()
+                .filter(|d| d.blocked.is_empty())
+                .map(|d| {
+                    (
+                        d.id.to_string(),
+                        d.descendants.iter().map(|s| s.to_string()).collect(),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if picked.is_empty() && devices.is_empty() {
+            return;
+        }
+        ui.set_clean_busy(true);
+        ui.set_clean_status(l("Чищу…", "Cleaning…").into());
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            let mut messages = Vec::new();
+            if !devices.is_empty() {
+                messages.push(crate::device_cleanup::remove(devices).unwrap_or_else(|e| e));
             }
-            clean_total(&ui);
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_clean_scan(move || clean_scan(weak.clone(), String::new()));
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_clean_run(move || {
-            let ui = weak.unwrap();
-            let picked: Vec<&'static str> =
-                ui.get_clean_rows().iter().zip(cleanup::GROUPS).filter(|(r, _)| r.on).map(|(_, g)| g.id).collect();
-            if picked.is_empty() {
-                return;
-            }
-            ui.set_clean_busy(true);
-            ui.set_clean_status(l("Чищу…", "Cleaning…").into());
-            let weak = weak.clone();
-            std::thread::spawn(move || {
+            if !picked.is_empty() {
                 let freed: u64 = picked.iter().map(|id| cleanup::clean(id)).sum();
-                let msg = format!("✓ {} {}", l("Освобождено", "Freed"), cleanup::human(freed));
-                let w2 = weak.clone();
-                let _ = weak.upgrade_in_event_loop(move |_| clean_scan(w2, msg));
-            });
+                messages.push(format!(
+                    "✓ {} {}",
+                    l("Освобождено", "Freed"),
+                    cleanup::human(freed)
+                ));
+            }
+            let w2 = weak.clone();
+            let _ = weak.upgrade_in_event_loop(move |_| clean_scan(w2, messages.join(" · ")));
         });
-    }
+    });
     clean_scan(ui.as_weak(), String::new());
 }
 

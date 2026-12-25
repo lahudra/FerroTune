@@ -1,6 +1,6 @@
 //! Tweaks that need code on top of registry values and services.
 //!
-//! - Power plan: copies the supported AC and DC settings from Ryzen 7500F Pro.
+//! - Power plan: inherit user preferences and override performance settings.
 //! - Device power and IPv4 bindings use the current hardware inventory.
 //! - `timer`: 0.5 ms timer resolution from a tiny background copy of FerroTune.
 //! - `hibernate`: `powercfg /h off|on`, so hiberfil.sys goes away at once.
@@ -652,6 +652,7 @@ mod tests {
         assert!(PLAN_SETTINGS.iter().all(|(a, b, _, _)| guid(a).is_some() && guid(b).is_some()));
         let keys: std::collections::HashSet<_> = PLAN_SETTINGS.iter().map(|(a, b, _, _)| (a, b)).collect();
         assert_eq!(keys.len(), PLAN_SETTINGS.len());
+        assert!(PLAN_SETTINGS.iter().all(|(group, _, _, _)| !["7516b95f", "238c9fa8", "4f971e89", "e73a048d"].iter().any(|g| group.starts_with(g))));
         assert!(PLAN_SETTINGS.iter().any(|(_, _, ac, dc)| ac != dc));
         assert!(!plan_matches(BALANCED));
         let g = guid(BALANCED).unwrap();

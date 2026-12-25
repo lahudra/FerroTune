@@ -31,6 +31,8 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   can be put back from the Microsoft Store.
 - **Disk cleanup.** Temp files, Windows Update and Delivery Optimization caches, crash dumps, extracted driver
   installers, shader caches, Recycle Bin, with sizes before you clean.
+- **Disconnected devices.** The optional checkbox in Disk cleanup shows how many absent devices can be removed and how many were found. Expand the inline preview to review device IDs and exclusions. Press Clean to remove eligible entries along with the selected file categories. A rescan clears the checkbox.
+  Windows SetupAPI and Configuration Manager must both confirm absence. Active, protected, unknown or rollback-dependent devices block their ancestors. FerroTune checks the tree again before each removal and removes children first. Device class, bus and driver startup type do not decide eligibility. SetupAPI handles removal first. Only if DIF_REMOVE fails does FerroTune repeat the safety checks and try CM_Uninstall_DevNode. Reconnecting a removed device may reset its settings. Driver packages stay installed.
 - **Browsers.** Finds the installed browsers and the default one, then sets their own official policies: nothing in
   the background after closing, idle tabs free memory, no news feed or local AI model. Chrome, Edge, Firefox, Yandex,
   Brave and Vivaldi; Opera takes no policies, so it gets tips only.
@@ -50,9 +52,9 @@ and an FPS benchmark. Every change is journaled and undone with one click.
   your choice starts and stops it from inside a game.
 - **Fans.** A ready fan curve to enter in the BIOS yourself, fitted to its number of points and temperature
   limit. Nothing runs in the background.
-- **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner): automatic per-core Curve Optimizer for Ryzen 7000.
+- **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner) compares per-core Curve Optimizer settings on Ryzen 7000. Each search step measures the previous and proposed offsets with other cores at CO 0. A repeatable slowdown beyond the adaptive threshold stops that core for confirmation. After excluding instability and large throughput losses, it prioritizes single-thread speed, all-thread speed, work per joule when available, then stability margin. Select a core to see median rates and the thresholds estimated from repeated runs. The full profile undergoes stability and performance checks before recommendation.
 - **Intel diagnostics.** Core identification and built-in stress tests with WHEA monitoring. Voltage control is unavailable.
-- **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo restores saved settings. The separate FerroTune power plan disables USB selective suspend on AC.
+- **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo verifies the original values and removes settings that were absent before applying the tweak. Reconnect unavailable devices and retry incomplete restores. The separate FerroTune power plan disables USB selective suspend on AC. Newly created plans inherit your display, sleep, power button and battery preferences.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the

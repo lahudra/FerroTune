@@ -9,7 +9,7 @@ use std::os::windows::process::CommandExt;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::sys::{self, l};
-use crate::AppWindow;
+use crate::{AppWindow, CoScore};
 
 pub const FLAG: &str = "--cotuner";
 
@@ -46,12 +46,41 @@ fn refresh(ui: &AppWindow) {
         ui.set_co_max(ints(&None));
         ui.set_co_stage_text(SharedString::new());
         ui.set_co_gains_text(SharedString::new());
+        ui.set_co_scores(ModelRc::default());
+        ui.set_co_tolerances(ModelRc::default());
         return;
     };
     ui.set_co_done(s.done);
     ui.set_co_reco(ints(&s.reco));
     ui.set_co_safe(ints(&s.safe));
     ui.set_co_max(ints(&s.max));
+    let mut scores = Vec::new();
+    let mut tolerances = Vec::new();
+    if s.reco.is_some() && s.benchmarks.iter().any(|rows| !rows.is_empty()) {
+        for (rows, tol) in s.benchmarks.iter().zip(s.tolerances) {
+            let note = match tol {
+                Some(t) => format!("{}  1T {:.2}%  ·  MT {:.2}%  ·  {} {:.2}%",
+                    l("Пороги", "Thresholds"), t.single * 100., t.multi * 100.,
+                    l("эффективность", "efficiency"), t.efficiency * 100.),
+                None => l("Результат старого алгоритма", "Earlier scoring method").into(),
+            };
+            tolerances.push(SharedString::from(note));
+            let single = rows.iter().map(|b| b.single).fold(0.0, f64::max);
+            let multi = rows.iter().map(|b| b.multi).fold(0.0, f64::max);
+            let bars = rows.iter().map(|b| CoScore {
+                offset: b.value,
+                single: format!("{:.1}", b.single).into(),
+                multi: format!("{:.1}", b.multi).into(),
+                efficiency: b.efficiency.map_or_else(|| "—".to_owned(), |e| format!("{e:.2}")).into(),
+                single_bar: (b.single / single) as f32,
+                multi_bar: (b.multi / multi) as f32,
+                selected: b.selected,
+            }).collect::<Vec<_>>();
+            scores.push(ModelRc::new(VecModel::from(bars)));
+        }
+    }
+    ui.set_co_scores(ModelRc::new(VecModel::from(scores)));
+    ui.set_co_tolerances(ModelRc::new(VecModel::from(tolerances)));
     let mut stage = format!(
         "{} {} · {} {} · {} {} · {} {}",
         l("Этап:", "Stage:"),
@@ -66,6 +95,10 @@ fn refresh(ui: &AppWindow) {
     if !s.done && s.reco.is_none() {
         let found = s.cores.iter().filter(|c| c.0.is_some()).count();
         stage += &format!(" · {} {found}/{}", l("ядер готово", "cores done"), s.cores.len());
+        let ranked = s.benchmarks.iter().filter(|rows| !rows.is_empty()).count();
+        if ranked > 0 {
+            stage += &format!(" · {} {ranked}/{}", l("бенчмарк", "benchmark"), s.cores.len());
+        }
     }
     if let Some(order) = &s.preference {
         stage += &format!("\n{} · {order}", l("Приоритет ядер", "Core preference"));
@@ -83,6 +116,10 @@ fn refresh(ui: &AppWindow) {
             );
             if let (Some(a), Some(b)) = (t0, t1) {
                 g += &format!(" · {} {:.0}°C → {:.0}°C", l("температура", "temperature"), a, b);
+            }
+            if let Some([f, n, s1]) = s.profile_tolerances {
+                g += &format!("\n{} · FMA {:.2}% · NTT {:.2}% · 1T {:.2}%",
+                    l("Пороги профиля", "Profile thresholds"), f * 100., n * 100., s1 * 100.);
             }
             let clocks = s.effective_mhz.iter()
                 .map(|v| v.map_or_else(|| "—".into(), |mhz| format!("{mhz:.2}")))

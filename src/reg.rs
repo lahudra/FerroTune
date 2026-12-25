@@ -121,6 +121,14 @@ impl Key {
     }
 
     pub fn get(&self, name: &str) -> Result<Option<Value>, String> {
+        self.query(name, false)
+    }
+
+    pub fn exact(&self, name: &str) -> Result<Option<Value>, String> {
+        self.query(name, true)
+    }
+
+    fn query(&self, name: &str, exact: bool) -> Result<Option<Value>, String> {
         let n = wide(name);
         let mut buf = vec![0u8; 256];
         loop {
@@ -128,7 +136,14 @@ impl Key {
             let mut len = buf.len() as u32;
             let r = unsafe { RegQueryValueExW(self.0, n.as_ptr(), std::ptr::null(), &mut ty, buf.as_mut_ptr(), &mut len) };
             match r {
-                ERROR_SUCCESS => return Ok(Value::decode(ty, &buf[..len as usize])),
+                ERROR_SUCCESS => {
+                    buf.truncate(len as usize);
+                    let value = Value::decode(ty, &buf);
+                    if exact && value.as_ref().map(Value::encode) != Some((ty, buf)) {
+                        return Err(format!("{name}: unsupported registry encoding"));
+                    }
+                    return Ok(value);
+                }
                 ERROR_FILE_NOT_FOUND => return Ok(None),
                 ERROR_MORE_DATA => buf.resize(len as usize + 2, 0),
                 e => return Err(err(e, name)),
@@ -181,6 +196,11 @@ impl Key {
     /// Names of all values in this key.
     pub fn value_names(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let _ = self.collect_names(&mut out);
+        out
+    }
+
+    pub fn collect_names(&self, out: &mut Vec<String>) -> Result<(), String> {
         for i in 0.. {
             let mut buf = [0u16; 16384];
             let mut len = buf.len() as u32;
@@ -196,14 +216,15 @@ impl Key {
                     std::ptr::null_mut(),
                 )
             };
-            if r == ERROR_NO_MORE_ITEMS || (r != ERROR_SUCCESS && r != ERROR_MORE_DATA) {
+            if r == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if r == ERROR_SUCCESS {
-                out.push(from_wide(&buf[..len as usize]));
+            if r != ERROR_SUCCESS {
+                return Err(err(r, "RegEnumValueW"));
             }
+            out.push(from_wide(&buf[..len as usize]));
         }
-        out
+        Ok(())
     }
 
     /// True when the key has no values and no subkeys.

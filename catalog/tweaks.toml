@@ -407,8 +407,8 @@ requires = ["desktop"]
 special = "power"
 title_en = "FerroTune power plan"
 title_ru = "План питания FerroTune"
-desc_en = "Copies the Ryzen 7500F Pro settings supported by this PC, including AC and battery values. On AC it disables USB selective suspend, PCIe link savings and automatic sleep. Screen timeout is 15 minutes. Power use and heat can rise. Undo switches back to your previous plan."
-desc_ru = "Копирует поддерживаемые на этом ПК настройки Ryzen 7500F Pro для сети и батареи. От сети отключает выборочную приостановку USB, экономию PCIe и автоматический сон. Экран гаснет через 15 минут. Расход энергии и нагрев могут вырасти. Откат вернёт предыдущий план."
+desc_en = "Creates a performance plan based on the current plan. Keeps your display and sleep settings. Disables USB selective suspend and PCIe link savings on AC. Power use and heat can rise. Undo restores the previous plan."
+desc_ru = "Создаёт план производительности на основе текущего. Сохраняет настройки экрана и сна. От сети отключает выборочную приостановку USB и экономию PCIe. Расход энергии и нагрев могут вырасти. Откат вернёт предыдущий план."
 
 [[tweak]]
 id = "hags"

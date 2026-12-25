@@ -244,6 +244,31 @@ impl Default for Journal {
 }
 
 impl Journal {
+    fn usb_entry(&self) -> Result<Option<Entry>, String> {
+        let Some(key) = reg::Key::open(self.hive, &self.path, false)? else { return Ok(None) };
+        match key.exact("usb_power")? {
+            None => Ok(None),
+            Some(Value::Sz(s)) => serde_json::from_str(&s).map(Some).map_err(|e| e.to_string()),
+            _ => Err("Invalid USB journal".into()),
+        }
+    }
+
+    pub fn protected_device_paths(&self) -> Result<Vec<String>, String> {
+        let Some(key) = reg::Key::open(self.hive, &self.path, false)? else { return Ok(Vec::new()) };
+        let mut names = Vec::new();
+        key.collect_names(&mut names)?;
+        let mut paths = Vec::new();
+        for name in names {
+            let Some(Value::Sz(json)) = key.exact(&name)? else { return Err(format!("Invalid journal: {name}")) };
+            let entry: Entry = serde_json::from_str(&json).map_err(|e| format!("{name}: {e}"))?;
+            if let Some(id) = name.to_ascii_uppercase().strip_prefix("IRQ:") {
+                paths.push(format!(r"SYSTEM\CURRENTCONTROLSET\ENUM\{id}\"));
+            }
+            paths.extend(entry.reg.into_iter().map(|p| format!("{}\\", p.path.to_ascii_uppercase())));
+        }
+        Ok(paths)
+    }
+
     fn load(&self, id: &str) -> Option<Entry> {
         match reg::read(self.hive, &self.path, id)? {
             Value::Sz(s) => serde_json::from_str(&s).ok(),
@@ -287,14 +312,20 @@ fn snapshot(t: &Tweak) -> Result<Entry, String> {
     let reg = t
         .reg
         .iter()
-        .map(|op| RegPrior {
+        .map(|op| Ok::<_, String>(RegPrior {
             hive: op.hive,
             path: op.path.clone(),
             name: op.name.clone(),
             key_existed: reg::key_exists(op.hive, &op.path),
-            old: reg::read(op.hive, &op.path, &op.name),
-        })
-        .collect();
+            old: if t.special.as_deref() == Some("usbpower") {
+                match reg::Key::open(op.hive, &op.path, false)? {
+                    Some(key) => key.exact(&op.name)?,
+                    None if op.hive == Hive::Hklm => return Err(op.path.clone()),
+                    None => None,
+                }
+            } else { reg::read(op.hive, &op.path, &op.name) },
+        }))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut svc = Vec::new();
     for op in &t.svc {
         svc.push(SvcPrior { name: op.name.clone(), old: svc::get(&op.name)? });
@@ -306,7 +337,7 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
     let mut errors = Vec::new();
     for p in &e.reg {
         // Only restore what this tweak declares (journal tampering guard).
-        if !t.reg.iter().any(|op| op.hive == p.hive && op.path == p.path && op.name == p.name) {
+        if !t.reg.iter().any(|op| op.hive == p.hive && (op.path == p.path || t.id == "usb_power" && op.path.eq_ignore_ascii_case(&p.path)) && op.name == p.name) {
             if matches!(t.special.as_deref(), Some("nicpower" | "nicflow" | "nicmod" | "usbpower")) {
                 errors.push(format!("{}: {} ({})", crate::sys::l(
                     "Устройство или параметр недоступны. Повторите откат после подключения",
@@ -315,7 +346,12 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
             }
             continue;
         }
-        if let Err(err) = reg::write(p.hive, &p.path, &p.name, p.old.as_ref()) {
+        let result = if t.special.as_deref() == Some("usbpower") {
+            restore_usb(p)
+        } else {
+            reg::write(p.hive, &p.path, &p.name, p.old.as_ref())
+        };
+        if let Err(err) = result {
             errors.push(err);
         }
         if !p.key_existed {
@@ -333,6 +369,20 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
         }
     }
     errors
+}
+
+fn restore_usb(p: &RegPrior) -> Result<(), String> {
+    let Some(key) = reg::Key::open(p.hive, &p.path, true)? else {
+        return if p.key_existed { Err(p.path.clone()) } else { Ok(()) };
+    };
+    match &p.old {
+        Some(value) => key.set(&p.name, value)?,
+        None => key.delete_value(&p.name)?,
+    }
+    if key.exact(&p.name)? != p.old {
+        return Err(format!("USB restore: {} {}", p.path, p.name));
+    }
+    Ok(())
 }
 
 fn write_target(t: &Tweak) -> Result<(), String> {
@@ -353,7 +403,7 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_apply(t)?;
     // Re-applying keeps the original snapshot, so undo still returns to the real "before".
     let now = snapshot(t)?;
-    let prior = j.load(&t.id);
+    let prior = if t.id == "usb_power" { j.usb_entry()? } else { j.load(&t.id) };
     match prior.as_ref() {
         Some(old) => {
             let mut e = old.clone();
@@ -361,7 +411,7 @@ pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
             // network card): remember the "before" of those values too, or undo would miss them.
             let (regs, svcs) = (e.reg.len(), e.svc.len());
             for p in &now.reg {
-                if !e.reg.iter().any(|x| x.hive == p.hive && x.path == p.path && x.name == p.name) {
+                if !e.reg.iter().any(|x| x.hive == p.hive && (x.path == p.path || t.id == "usb_power" && x.path.eq_ignore_ascii_case(&p.path)) && x.name == p.name) {
                     e.reg.push(p.clone());
                 }
             }
@@ -401,7 +451,8 @@ fn is_one_off(id: &str) -> bool {
 /// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.
 pub fn undo(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_undo(t)?;
-    let errors = match j.load(&t.id) {
+    let prior = if t.id == "usb_power" { j.usb_entry()? } else { j.load(&t.id) };
+    let errors = match prior {
         Some(e) => restore(t, &e),
         // One-off tweaks (interrupts, driver keys) have no defaults: no journal entry means FerroTune
         // changed nothing, and writing "nothing" would erase the user's or the driver's own values.
@@ -563,6 +614,38 @@ mod tests {
             | "SelectiveSuspendEnabled" | "SelectiveSuspendOn" | "IdleInWorkingState" | "WaitWakeEnabled")));
         if let Some(op) = t.reg.iter().find(|op| reg::read(op.hive, &op.path, &op.name) != op.value) {
             assert!(description.contains(&op.name));
+        }
+    }
+
+    #[test]
+    fn cleanup_protects_non_usb_journals() {
+        let j = test_journal("TreeCleanup");
+        let mut t = fake("irq:HID\\VID_1234\\1");
+        t.svc.clear();
+        j.save(&t.id, &snapshot(&t).unwrap()).unwrap();
+        let paths = j.protected_device_paths().unwrap();
+        j.remove(&t.id).unwrap();
+        assert!(paths.contains(&r"SYSTEM\CURRENTCONTROLSET\ENUM\HID\VID_1234\1\".to_string()));
+        assert!(paths.contains(&format!("{}\\", P.to_ascii_uppercase())));
+    }
+
+    #[test]
+    fn usb_restores_first_snapshot_after_reapply() {
+        let j = test_journal("UsbExact");
+        let mut t = fake("usb_power");
+        t.special = Some("usbpower".into());
+        t.svc.clear();
+        t.reg.truncate(1);
+        let path = format!("{P}UsbExact");
+        t.reg[0].path = path.clone();
+        let name = t.reg[0].name.clone();
+        for old in [Some(Value::Binary(vec![1, 7])), Some(Value::Dword(9)), Some(Value::Sz("2".into())), None] {
+            reg::write(Hive::Hkcu, &path, &name, old.as_ref()).unwrap();
+            apply(&t, &j).unwrap();
+            apply(&t, &j).unwrap();
+            undo(&t, &j).unwrap();
+            assert_eq!(reg::read(Hive::Hkcu, &path, &name), old);
+            assert!(!j.has("usb_power"));
         }
     }
 

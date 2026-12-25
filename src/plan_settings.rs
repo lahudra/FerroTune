@@ -1,13 +1,9 @@
-// Ryzen 7500F Pro, exported with powercfg /qh. Subgroup, setting, AC, DC.
+// Performance settings only. Inherit user preferences from the source plan.
 pub const VALUES: &[(&str, &str, u32, u32)] = &[
-    ("fea3413e-7e05-4911-9a71-700331f1c294", "0e796bdb-100d-47d6-a2d5-f7d2daa51f51", 1, 1), // Require a password on wake-up
     ("fea3413e-7e05-4911-9a71-700331f1c294", "245d8541-3943-4422-b025-13a784f679b7", 1, 2), // Power plan type
     ("fea3413e-7e05-4911-9a71-700331f1c294", "4faab71a-92e5-4726-b531-224559672d19", 0, 1), // Device idle policy
-    ("fea3413e-7e05-4911-9a71-700331f1c294", "68afb2d9-ee95-47a8-8f50-4115088073b1", 0, 0), // Disconnected Standby Mode
-    ("fea3413e-7e05-4911-9a71-700331f1c294", "f15576e8-98b7-4186-b944-eafa664402d9", 1, 2), // Networking connectivity in Standby
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "0b2d69d7-a2a1-449c-9680-f91c70521c60", 0, 1), // AHCI Link Power Management - HIPM/DIPM
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "51dea550-bb38-4bc4-991b-eacf37be5ec8", 100, 100), // Maximum Power Level
-    ("0012ee47-9041-4b5d-9b77-535fba8b1442", "6738e2c4-e8a5-4a42-b16a-e040e769756e", 0, 600), // Turn off hard disk after
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "80e3c60e-bb94-4ad8-bbe0-0d3195efc663", 0, 30), // Hard disk burst ignore time
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "d3d55efd-c1ff-424e-9dc3-441be7833010", 0, 1000), // Secondary NVMe Idle Timeout
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "d639518a-e56d-4345-8af2-b9f32fb26109", 0, 100), // Primary NVMe Idle Timeout
@@ -16,18 +12,7 @@ pub const VALUES: &[(&str, &str, u32, u32)] = &[
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "fc7372b6-ab2d-43ee-8797-15e9841f2cca", 0, 0), // NVMe NOPPME
     ("0012ee47-9041-4b5d-9b77-535fba8b1442", "fc95af4d-40e7-4b6d-835a-56d131dbc80e", 0, 50), // Primary NVMe Power State Transition Latency Tolerance
     ("02f815b5-a5cf-4c84-bf20-649d1f75d3d8", "4c793e7d-a264-42e1-87d3-7a0d2f523ccd", 1, 0), // JavaScript Timer Frequency
-    ("0d7dbae2-4294-402a-ba8e-26777e8488cd", "309dce9b-bef4-4119-9921-a851fb12f0f4", 0, 1), // Slide show
     ("19cbb8fa-5279-450e-9fac-8a3d5fedd0c1", "12bbebe6-58d6-4636-95bb-3217ef867c1a", 0, 2), // Power Saving Mode
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "1a34bdc3-7e6b-442e-a9d0-64b6ef378e84", 0, 0), // Legacy RTC mitigations
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "25dfa149-5dd1-4736-b5ab-e8a37b5b8187", 1, 0), // Allow Away Mode Policy
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "29f6c1db-86da-48c5-9fdb-f2b67b1f44da", 0, 600), // Sleep after
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "7bc4a2f9-d8fc-4469-b07b-33eb785aaca0", 120, 120), // System unattended sleep timeout
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "94ac6d29-73ce-41a6-809f-6363ba21b47e", 1, 1), // Allow hybrid sleep
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "9d7815a6-7ee4-497e-8888-515a05f02364", 0, 0), // Hibernate after
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "a4b195f5-8225-47d8-8012-9d41369786e2", 1, 1), // Allow system required policy
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "abfc2519-3608-4c2a-94ea-171b0ed546ab", 1, 1), // Allow Standby States
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d", 1, 1), // Allow wake timers
-    ("238c9fa8-0aad-41ed-83f4-97be242c8f20", "d4c1d4c8-d5cc-43d3-b83e-fc51215cb04d", 0, 1), // Allow sleep with remote opens
     ("2a737441-1930-4402-8d77-b2bebba308a3", "0853a681-27c8-4100-a2fd-82013e970683", 0, 50), // Hub Selective Suspend Timeout
     ("2a737441-1930-4402-8d77-b2bebba308a3", "48e6b7a6-50f5-4782-a5d4-53bb8f07e226", 0, 1), // USB selective suspend setting
     ("2a737441-1930-4402-8d77-b2bebba308a3", "498c044a-201b-4631-a522-5c744ed4e678", 1, 0), // Setting IOC on all TDs
@@ -39,12 +24,6 @@ pub const VALUES: &[(&str, &str, u32, u32)] = &[
     ("48672f38-7a9a-4bb2-8bf8-3d85be19de4e", "2bfc24f9-5ea2-4801-8213-3dbae01aa39d", 0, 0), // Interrupt Steering Mode
     ("48672f38-7a9a-4bb2-8bf8-3d85be19de4e", "73cde64d-d720-4bb2-a860-c755afe77ef2", 50, 50), // Target Load
     ("48672f38-7a9a-4bb2-8bf8-3d85be19de4e", "d6ba4903-386f-4c2c-8adb-5c21b3328d25", 100, 100), // Unparked time trigger
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "5ca83367-6e45-459f-a27b-476b1d01c936", 1, 1), // Lid close action
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "7648efa3-dd9c-4e3e-b566-50f929386280", 3, 3), // Power button action
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "833a6b62-dfa4-46d1-82f8-e09e34d029d6", 0, 0), // Enable forced button/lid shut-down
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "96996bc0-ad50-47ec-923b-6f41874dd9eb", 1, 1), // Sleep button action
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "99ff10e7-23b1-4c07-a9d1-5c3206d741b4", 1, 1), // Lid open action
-    ("4f971e89-eebd-4455-a8de-9e59040e7347", "a7066653-8d6c-40a8-910e-a1f54b84c7e5", 0, 0), // Start menu power button
     ("501a4d13-42af-4429-9fd1-a8218c268e20", "ee12f906-d277-404b-b6da-e5fa1a576df5", 0, 2), // Link State Power Management
     ("54533251-82be-4824-96c1-47b60b740d00", "06cadf0e-64ed-448a-8927-ce7bf90eb35d", 30, 90), // Processor performance increase threshold
     ("54533251-82be-4824-96c1-47b60b740d00", "06cadf0e-64ed-448a-8927-ce7bf90eb35e", 60, 90), // Processor performance increase threshold for Processor Power Efficiency Class 1
@@ -142,39 +121,4 @@ pub const VALUES: &[(&str, &str, u32, u32)] = &[
     ("54533251-82be-4824-96c1-47b60b740d00", "f8861c27-95e7-475c-865b-13c0cb3f9d6c", 255, 255), // Processor performance level decrease threshold for Processor Power Efficiency Class 2 processor count decrease
     ("54533251-82be-4824-96c1-47b60b740d00", "fddc842b-8364-4edc-94cf-c17f60de1c80", 100, 100), // A floor performance for Processor Power Efficiency Class 0 when there are Processor Power Efficiency Class 1 processors unparked
     ("5fb4938d-1ee8-4b0f-9a3c-5036b0ab995c", "dd848b2a-8a5d-4451-9ae2-39cd41658f6c", 0, 0), // GPU preference policy
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "17aaa29b-8b43-4b94-aafe-35f64daaf1ee", 885, 285), // Dim display after
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e", 900, 180), // Turn off display after
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "684c3e69-a4f7-4014-8754-d45179a56167", 1, 0), // Advanced Colour quality bias
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "8ec4b3a5-6868-48c2-be75-4f3044be88a7", 60, 60), // Console lock display off time-out
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "90959d22-d6a1-49b9-af93-bce885ad335b", 0, 0), // Adaptive display
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "a9ceb8da-cd46-44fb-a98b-02af69de4623", 1, 1), // Allow display required policy
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "aded5e82-b909-4619-9949-f5d71dac0bcb", 100, 75), // Display brightness
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "f1fbfde2-a960-4165-9f88-50667911ce96", 50, 50), // Dimmed display brightness
-    ("7516b95f-f776-4464-8c53-06167f40cc99", "fbd9aa66-9553-4097-ba44-ed6e9d65eab8", 0, 0), // Enable adaptive brightness
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "0a7d6ab6-ac83-4ad1-8282-eca5b58308f3", 30, 30), // Human Presence Sensor Adaptive Away Display Timeout
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "468fe7e5-1158-46ec-88bc-5b96c9e44fd0", 0, 1200), // Standby Reserve Time
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "49cb11a5-56e2-4afb-9d38-3df47872e21b", 0, 75), // Standby Reset Percentage
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "5adbbfbc-074e-4da1-ba38-db8b36b2c8f3", 240, 240), // Non-sensor Input Presence Time-out
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "60c07fe1-0556-45cf-9903-d56e32210242", 0, 900), // Standby Budget Grace Period
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "61f45dfe-1919-4180-bb46-8cc70e0b38f1", 0, 43200), // Standby Budget Refresh Interval
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "82011705-fb95-4d46-8d35-4042b1d20def", 0, 1), // User Presence Prediction mode
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "9fe527be-1b70-48da-930d-7bcf17b44990", 0, 5), // Standby Budget Per Cent
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "a79c8e0e-f271-482d-8f8a-5db9a18312de", 0, 0), // Human Presence Sensor Adaptive Away Dim Timeout
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "aca8648e-c4b1-4baa-8cce-9390ad647f8c", 0, 4), // Standby Budget Refresh Count
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "c763ee92-71e8-4127-84eb-f6ed043a3e3d", 0, 300), // Standby Reserve Grace Period
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "cf8c6097-12b8-4279-bbdd-44601ee5209d", 5, 5), // Human Presence Sensor Adaptive Inattentive Dim Timeout
-    ("8619b916-e004-4dd8-9b66-dae86f806698", "ee16691e-6ab3-4619-bb48-1c77c9357e5a", 0, 0), // Human Presence Sensor Adaptive Inattentive Display Timeout
-    ("9596fb26-9850-41fd-ac3e-f7c3c00afd4b", "03680956-93bc-4294-bba6-4e0f09bb717f", 1, 0), // When sharing media
-    ("9596fb26-9850-41fd-ac3e-f7c3c00afd4b", "10778347-1370-4ee0-8bbd-33bdacaade49", 1, 0), // Video playback quality bias
-    ("9596fb26-9850-41fd-ac3e-f7c3c00afd4b", "34c7b99f-9a6d-4b3c-8dc7-b6693b78cef4", 0, 1), // When playing video
-    ("de830923-a562-41af-a086-e3a2c6bad2da", "13d09884-f74e-474a-a852-b6bde8ad03a8", 100, 70), // Display brightness weight
-    ("de830923-a562-41af-a086-e3a2c6bad2da", "5c5bb349-ad29-4ee2-9d0b-2b25270f7a81", 0, 1), // Energy Saver Policy
-    ("de830923-a562-41af-a086-e3a2c6bad2da", "e69653ca-cf7f-4f05-aa73-cb833fa90ad4", 0, 30), // Charge level
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "5dbb7c9f-38e9-40d2-9749-4f8a0e9f640f", 1, 1), // Critical battery notification
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "637ea02f-bbcb-4015-8e2c-a1c7b9c0b546", 2, 2), // Critical battery action
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "8183ba9a-e910-48da-8769-14ae6dc1170a", 10, 10), // Low battery level
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "9a66d8d7-4ff7-4ef9-b5a2-5a326ca2a469", 5, 5), // Critical battery level
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "bcded951-187b-4d05-bccc-f7e51960c258", 1, 1), // Low battery notification
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "d8742dcb-3e6a-4b3c-b3fe-374623cdcf06", 0, 0), // Low battery action
-    ("e73a048d-bf27-4f12-9731-8b2076e8891f", "f3c5027d-cd16-4930-aa6b-90db844a8f00", 7, 7), // Reserve battery level
 ];

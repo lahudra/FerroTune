@@ -8,6 +8,7 @@ mod autoruns;
 mod bench;
 mod browser;
 mod cleanup;
+mod device_cleanup;
 mod clock;
 mod coresearch;
 mod cotuner_page;
