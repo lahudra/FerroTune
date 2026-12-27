@@ -143,6 +143,9 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     {
         let (weak, comps) = (ui.as_weak(), comps.clone());
         ui.on_nv_toggle(move |i| {
+            let ui=weak.unwrap();
+            if ui.get_nv_busy() {return}
+            ui.set_nv_confirm(false);
             let i = i as usize;
             if let Some(mut c) = comps.row_data(i) {
                 c.on = !c.on;
@@ -153,7 +156,11 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     }
     {
         let weak = ui.as_weak();
-        ui.on_nv_version_edited(move || update_cache(&weak.unwrap()));
+        ui.on_nv_version_edited(move || {
+            let ui = weak.unwrap();
+            ui.set_nv_confirm(false);
+            update_cache(&ui);
+        });
     }
     if crate::nv_job::pending().is_some() {
         ui.set_nv_status(
@@ -175,6 +182,10 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let (weak, comps, cancel) = (ui.as_weak(), comps.clone(), cancel.clone());
         ui.on_nv_prepare(move || {
             let ui = weak.unwrap();
+            if crate::nv_job::pending().is_some() {
+                ui.set_nv_status(l("Установка уже запланирована", "Install already pending").into());
+                return;
+            }
             let version = ui.get_nv_version().trim().to_string();
             if !nvidia::valid_version(&version) {
                 ui.set_nv_status(l("Версия пишется так: 617.42", "Write the version like this: 617.42").into());
@@ -256,6 +267,13 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let weak = ui.as_weak();
         ui.on_nv_install(move || {
             let ui = weak.unwrap();
+            if ui.get_nv_busy() || !ui.get_elevated() {return}
+            update_cache(&ui);
+            if !ui.get_nv_ready() {
+                ui.set_nv_confirm(false);
+                ui.set_nv_status(l("Подготовь драйвер с выбранными компонентами.", "Prepare the selected components first.").into());
+                return;
+            }
             if ui.get_nv_ddu() && !ui.get_nv_confirm() {
                 ui.set_nv_confirm(true);
                 return;
@@ -269,6 +287,9 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                 version,
                 official,
                 ddu: ui.get_nv_ddu(),
+                components: Some(ui.get_nv_components().iter().filter(|c| c.on && !official).map(|c| c.dir.to_string()).collect()),
+                mpo_before: None,
+                restore_wu: false,
                 mpo: !official && ui.get_nv_t_mpo(),
                 hdcp: !official && ui.get_nv_t_hdcp(),
                 hda_sleep: !official && ui.get_nv_t_hda(),

@@ -20,8 +20,113 @@ enum Data {
     Text(String),
 }
 type Snapshot = BTreeMap<u32, Option<Data>>;
+const NIP: &str = include_str!("../assets/nvidia/FerroTune-Global.nip");
+
 fn preset() -> Result<Snapshot, String> {
-    serde_json::from_str(include_str!("nvidia_global.json")).map_err(|e| e.to_string())
+    let doc = roxmltree::Document::parse(NIP.trim_start_matches('\u{feff}'))
+        .map_err(|e| e.to_string())?;
+    let mut profiles = doc.descendants().filter(|n| n.has_tag_name("Profile"));
+    let profile = profiles.next().ok_or("Missing profile")?;
+    if profiles.next().is_some()
+        || ["ProfileName", "Executeables"].iter().any(|tag| {
+            !profile
+                .children()
+                .any(|n| n.has_tag_name(*tag) && !n.has_children())
+        })
+    {
+        return Err("Expected one global NVIDIA profile".into());
+    }
+    let mut values = Snapshot::new();
+    for node in profile
+        .descendants()
+        .filter(|n| n.has_tag_name("ProfileSetting"))
+    {
+        let field = |name: &str| {
+            node.children()
+                .find(|n| n.has_tag_name(name))
+                .and_then(|n| n.text())
+                .ok_or("Missing NIP field")
+        };
+        let id = field("SettingID")?
+            .parse()
+            .map_err(|_| "Invalid setting ID")?;
+        let raw = field("SettingValue")?;
+        let value = match field("ValueType")? {
+            "Dword" => Data::Number(raw.parse().map_err(|_| "Invalid DWORD")?),
+            "String" => Data::Text(raw.into()),
+            _ => return Err("Unsupported NIP type".into()),
+        };
+        if values.insert(id, Some(value)).is_some() {
+            return Err("Duplicate NIP ID".into());
+        }
+    }
+    if values.is_empty() {
+        return Err("Empty NIP".into());
+    }
+    Ok(values)
+}
+
+// Use a private process name so Inspector cannot forward the file to another open window.
+fn import_nip() -> Result<std::process::ExitStatus, String> {
+    use std::os::windows::fs::MetadataExt;
+    use std::{fs, process::Command};
+    let root = crate::nvidia::work_root()?;
+    for path in [root.parent().ok_or("Invalid work directory")?, &root] {
+        if fs::symlink_metadata(path)
+            .map_err(|e| e.to_string())?
+            .file_attributes()
+            & 0x400
+            != 0
+        {
+            return Err("Unsafe Inspector directory".into());
+        }
+    }
+    crate::trust::admin_only(&root)?;
+    let id = std::process::id();
+    let dir = root.join(format!(
+        "npi-{id}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let exe = format!("FerroTuneInspector-{id}.exe");
+    let config = format!("{exe}.config");
+    let files: [(&str, &[u8]); 5] = [
+        (
+            &exe,
+            include_bytes!("../assets/nvidia/nvidiaProfileInspector.exe"),
+        ),
+        (
+            &config,
+            include_bytes!("../assets/nvidia/nvidiaProfileInspector.exe.config"),
+        ),
+        (
+            "Reference.xml",
+            include_bytes!("../assets/nvidia/Reference.xml"),
+        ),
+        (
+            "LICENSE.txt",
+            include_bytes!("../assets/nvidia/Inspector-LICENSE.txt"),
+        ),
+        ("FerroTune-Global.nip", NIP.as_bytes()),
+    ];
+    let result = (|| {
+        for (name, bytes) in files {
+            fs::write(dir.join(name), bytes)?;
+        }
+        Command::new(dir.join(&exe))
+            .current_dir(&dir)
+            .args(["-silentImport", "-mergeImport"])
+            .arg(dir.join("FerroTune-Global.nip"))
+            .status()
+    })();
+    for (name, _) in files {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
+    result.map_err(|e| format!("Inspector: {e}"))
 }
 impl Setting {
     fn new(id: u32) -> Self {
@@ -73,6 +178,15 @@ impl Setting {
 fn nip_roundtrip() {
     let values = preset().unwrap();
     assert_eq!(values.len(), 92);
+    assert_eq!(
+        values,
+        serde_json::from_str::<Snapshot>(include_str!("nvidia_global.json")).unwrap()
+    );
+    use sha2::Digest;
+    assert_eq!(
+        format!("{:x}", sha2::Sha256::digest(NIP.as_bytes())),
+        "4908b586f8c2c614a56c21d65ca8785ae4a0a8d8cb5e1b7140f0a551e1fd5a4f"
+    );
     for (id, v) in values {
         let data = v.unwrap();
         assert_eq!(Setting::encode(id, &data).unwrap().decode().unwrap(), data);
@@ -165,9 +279,35 @@ fn profile(action: Action) -> Result<String, String> {
         let unload = api!(0xd22bdd7e, Simple);
         let load = api!(0x375dbd6b, SessionFn);
         let save = api!(0xfcbc7e14, SessionFn);
-        let get = api!(0x73bf8338, Get);
-        let set = api!(0x577dd202, Set);
-        let reset = api!(0x53f0381e, Reset);
+        // Match Inspector's DRS entry points. The legacy calls miss some global overrides.
+        type InspectorGet =
+            unsafe extern "C" fn(Handle, Handle, u32, *mut Setting, *mut u32) -> i32;
+        type InspectorSet = unsafe extern "C" fn(Handle, Handle, *mut Setting, u32, u32) -> i32;
+        let legacy_get = api!(0x73bf8338, Get);
+        let legacy_set = api!(0x577dd202, Set);
+        let ext_get = if query(0xea99498d).is_null() {
+            None
+        } else {
+            Some(api!(0xea99498d, InspectorGet))
+        };
+        let ext_set = if query(0x8a2cf5f5).is_null() {
+            None
+        } else {
+            Some(api!(0x8a2cf5f5, InspectorSet))
+        };
+        let get = |h, p, id, st: *mut Setting| match ext_get {
+            Some(f) => f(h, p, id, st, &mut 0),
+            None => legacy_get(h, p, id, st),
+        };
+        let set = |h, p, st: *mut Setting| match ext_set {
+            Some(f) => f(h, p, st, 0, 0),
+            None => legacy_set(h, p, st),
+        };
+        let reset = if query(0x7dd5b261).is_null() {
+            api!(0x53f0381e, Reset)
+        } else {
+            api!(0x7dd5b261, Reset)
+        };
         let global = api!(0x617bff9f, Lookup);
         check(api!(0x0150e828, Simple)())?;
         let mut h = null_mut();
@@ -220,7 +360,11 @@ fn profile(action: Action) -> Result<String, String> {
             Some(k) => k.exact(name),
             None => Ok(None),
         };
-        let name = "NvidiaGlobalV1";
+        // Recognize the retired registry name by fingerprint so existing undo records remain usable.
+        use sha2::Digest;
+        let legacy = key.as_ref().and_then(|k| k.value_names().into_iter().find(|n|
+            format!("{:x}",sha2::Sha256::digest(n.as_bytes())) == "b81ae7e019c9abdbda17c8ef2e7a0b449273d3aecf1c6b337245928f16d07e7e"));
+        let name = legacy.as_deref().unwrap_or("NvidiaGlobalV1");
         let mut original: Snapshot = match saved(name)? {
             Some(Value::Sz(s)) => serde_json::from_str(&s).map_err(|e| e.to_string())?,
             Some(_) => return Err("Invalid DRS journal".into()),
@@ -250,6 +394,54 @@ fn profile(action: Action) -> Result<String, String> {
                 }
             }
             pending.push((id, current, target.clone()));
+        }
+        if matches!(action, Action::Apply) {
+            let mut backup = original.clone();
+            for (id, prior, _) in &pending {
+                backup.entry(*id).or_insert_with(|| prior.clone());
+            }
+            let persist = |values: &Snapshot| {
+                let value = if values.is_empty() {
+                    None
+                } else {
+                    Some(Value::Sz(
+                        serde_json::to_string(values).map_err(|e| e.to_string())?,
+                    ))
+                };
+                reg::write(Hive::Hklm, JOURNAL, name, value.as_ref())
+            };
+            if backup != original {
+                persist(&backup)?;
+            }
+            let status = import_nip();
+            // Inspector may silently ignore unknown IDs even on a successful exit.
+            check(load(h))?;
+            let p = current_global()?;
+            let mut matched = 0;
+            for (&id, target) in &desired {
+                let after = read(p, id)?;
+                if &after == target {
+                    matched += 1;
+                } else if !original.contains_key(&id) && backup.get(&id) == Some(&after) {
+                    backup.remove(&id);
+                }
+            }
+            if !pending.is_empty() {
+                persist(&backup)?;
+            }
+            let status = status?;
+            let report = format!(
+                "FerroTune-Global.nip · {} {matched}/{} · {} {}",
+                l("подтверждено", "verified"),
+                desired.len(),
+                l("не подтверждено", "unverified"),
+                desired.len() - matched
+            );
+            return if status.success() {
+                Ok(report)
+            } else {
+                Err(format!("Inspector · {status} · {report}"))
+            };
         }
         // Take every snapshot before staging dependent settings.
         for (id, current, target) in pending {
@@ -305,10 +497,7 @@ fn profile(action: Action) -> Result<String, String> {
             ));
         }
         if !changes.is_empty() {
-            if !undo {
-                let backup = serde_json::to_string(&original).map_err(|e| e.to_string())?;
-                reg::write(Hive::Hklm, JOURNAL, name, Some(&Value::Sz(backup)))?;
-            }
+            debug_assert!(undo);
             check(save(h))?;
             check(load(h))?;
             let p = current_global()?;

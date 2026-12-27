@@ -593,6 +593,7 @@ impl View<'_> {
 pub(super) fn run(
     rows: &[Entry],
     force: bool,
+    files: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(String),
 ) -> Result<(Vec<Finding>, Vec<String>), String> {
@@ -644,6 +645,9 @@ pub(super) fn run(
                     ) {
                         blocked = true
                     }
+                    if files {
+                        continue;
+                    }
                     found(
                         &mut out,
                         source,
@@ -658,19 +662,18 @@ pub(super) fn run(
         let same_context = (r.hive == Hive::Hklm) == crate::sys::is_elevated();
         let allowed = !blocked
             && same_context
-            && (force || still.is_none())
             && proof(r)
-            && if force {
-                still == Some(r)
-            } else {
-                still.is_none() && !reg::key_exists(r.hive, &r.key)
-            };
+            && ((force && still == Some(r))
+                || (still.is_none() && matches!(reg::Key::open(r.hive, &r.key, false), Ok(None))));
         permissions.push(allowed);
-        if !r.app {
-            if still == Some(r) {
+        if !files {
+            if !r.app && still == Some(r) {
                 let orphan = !blocked && same_context && missing_registration_target(r);
                 registration(r, &mut out, force && (allowed || orphan))?
             }
+            continue;
+        }
+        if !r.app {
             if private_location(r) {
                 let reason = if blocked {
                     l(
@@ -729,51 +732,54 @@ pub(super) fn run(
         }
         data_dirs(r, &mut out, cancel)?;
     }
-    progress(l("Проверка ярлыков", "Checking shortcuts").into());
-    links(rows, &permissions, &mut out, cancel)?;
-    let mut roots = vec![
-        (Some(Hive::Hklm), String::new()),
-        (Some(Hive::Hkcu), String::new()),
-    ];
-    if let Some(users) = reg::Key::inspect(None, "", false)? {
-        for sid in users
-            .subkeys()
-            .into_iter()
-            .filter(|s| s.starts_with("S-1-") && !s.ends_with("_Classes"))
-        {
-            roots.push((None, format!("{sid}\\")))
-        }
-    }
-    for (i, (hive, prefix)) in roots.iter().enumerate() {
-        for wow in [false, true] {
-            check(cancel)?;
-            progress(format!(
-                "{}/{} · {} · {} bit",
-                i * 2 + 1 + wow as usize,
-                roots.len() * 2,
-                l("Реестр", "Registry"),
-                if wow { 32 } else { 64 }
-            ));
-            let view = View {
-                hive: *hive,
-                prefix: prefix.clone(),
-                wow,
-                rows,
-                allowed: &permissions,
-                cancel,
-            };
-            let mut skipped = Vec::new();
-            if let Err(error) = view.scan(&mut out, &mut skipped) {
-                check(cancel)?;
-                skipped.push(error);
+    if files {
+        progress(l("Проверка ярлыков", "Checking shortcuts").into());
+        links(rows, &permissions, &mut out, cancel)?;
+    } else {
+        let mut roots = vec![
+            (Some(Hive::Hklm), String::new()),
+            (Some(Hive::Hkcu), String::new()),
+        ];
+        if let Some(users) = reg::Key::inspect(None, "", false)? {
+            for sid in users
+                .subkeys()
+                .into_iter()
+                .filter(|s| s.starts_with("S-1-") && !s.ends_with("_Classes"))
+            {
+                roots.push((None, format!("{sid}\\")))
             }
-            let label = match hive {
-                Some(Hive::Hklm) => "HKLM",
-                Some(Hive::Hkcu) => "HKCU",
-                None => "HKU",
-            };
-            for e in skipped {
-                warnings.push(format!("{} · {label}\\{e}", l("Пропущено", "Skipped")));
+        }
+        for (i, (hive, prefix)) in roots.iter().enumerate() {
+            for wow in [false, true] {
+                check(cancel)?;
+                progress(format!(
+                    "{}/{} · {} · {} bit",
+                    i * 2 + 1 + wow as usize,
+                    roots.len() * 2,
+                    l("Реестр", "Registry"),
+                    if wow { 32 } else { 64 }
+                ));
+                let view = View {
+                    hive: *hive,
+                    prefix: prefix.clone(),
+                    wow,
+                    rows,
+                    allowed: &permissions,
+                    cancel,
+                };
+                let mut skipped = Vec::new();
+                if let Err(error) = view.scan(&mut out, &mut skipped) {
+                    check(cancel)?;
+                    skipped.push(error);
+                }
+                let label = match hive {
+                    Some(Hive::Hklm) => "HKLM",
+                    Some(Hive::Hkcu) => "HKCU",
+                    None => "HKU",
+                };
+                for e in skipped {
+                    warnings.push(format!("{} · {label}\\{e}", l("Пропущено", "Skipped")));
+                }
             }
         }
     }
@@ -887,23 +893,37 @@ mod tests {
     }
     #[test]
     fn cancellation_stops_before_discovery() {
-        assert!(run(&[broken()], true, &AtomicBool::new(true), &|_| panic!()).is_err())
+        assert!(run(
+            &[broken()],
+            true,
+            false,
+            &AtomicBool::new(true),
+            &|_| panic!()
+        )
+        .is_err())
     }
     #[test]
     #[ignore = "Read-only scan of Windows registrations"]
     fn inspect_windows() {
         let mut messages = vec![];
         let start = std::time::Instant::now();
-        let (out, warnings) = run(&[broken()], true, &AtomicBool::new(false), &|s| {
-            eprintln!("{s}")
-        })
-        .unwrap();
-        eprintln!("{} warnings", warnings.len());
-        for f in out {
-            messages.push(f.label);
-            assert!(f.object.is_none())
+        for files in [false, true] {
+            let events = std::sync::Mutex::new(Vec::new());
+            let (out, warnings) = run(&[broken()], true, files, &AtomicBool::new(false), &|s| {
+                events.lock().unwrap().push(s);
+            })
+            .unwrap();
+            eprintln!("{} warnings", warnings.len());
+            for f in out {
+                messages.push(f.label);
+                assert!(f.object.is_none())
+            }
+            assert_eq!(
+                events.lock().unwrap().iter().any(|s| s.contains(" bit")),
+                !files
+            );
+            assert!(messages.is_empty(), "{messages:?}");
         }
-        assert!(messages.is_empty(), "{messages:?}");
         eprintln!("{} findings in {:?}", messages.len(), start.elapsed());
     }
 }

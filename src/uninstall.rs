@@ -382,10 +382,31 @@ struct Page {
     apps: Vec<Entry>,
     findings: Vec<scan::Finding>,
     review: bool,
+    files: bool,
     force: bool,
     status: String,
 }
 impl Page {
+    fn selectable(&self) -> Vec<bool> {
+        // A directory already includes all of its selected descendants.
+        let mut dirs = std::collections::HashSet::new();
+        for hit in &self.findings {
+            if let Some(quarantine::Object::Path(p, _)) = &hit.object {
+                dirs.insert(p.to_string_lossy().to_lowercase());
+            }
+        }
+        self.findings
+            .iter()
+            .map(|f| match &f.object {
+                None => false,
+                Some(quarantine::Object::Path(p, _)) => !p
+                    .ancestors()
+                    .skip(1)
+                    .any(|a| dirs.contains(&a.to_string_lossy().to_lowercase())),
+                Some(_) => true,
+            })
+            .collect()
+    }
     fn show(&self, ui: &AppWindow) {
         let labels: Vec<slint::SharedString> = if self.review {
             self.findings
@@ -411,6 +432,7 @@ impl Page {
         } else {
             vec![false; labels.len()]
         };
+        ui.set_uninstall_files(self.files);
         ui.set_uninstall_review(self.review);
         ui.set_uninstall_count(0);
         ui.set_uninstall_locked(ModelRc::new(VecModel::from(locked)));
@@ -428,6 +450,7 @@ fn work(
     mut apps: Vec<Entry>,
     selected: Vec<quarantine::Object>,
     force: bool,
+    files: bool,
     cancel: &AtomicBool,
     progress: &dyn Fn(String),
 ) -> Result<Page, String> {
@@ -436,27 +459,27 @@ fn work(
         messages.push(quarantine::restore(cancel)?)
     }
     if action == -5 {
-        let mut removed = Vec::new();
+        let mut attempted = Vec::new();
         for (i, r) in apps.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             progress(format!("{}/{} · {}", i + 1, apps.len(), r.name));
+            attempted.push(r.clone());
             match uninstall(r) {
                 Ok(()) => {
                     messages.push(format!("{} OK", r.name));
-                    removed.push(r.clone())
                 }
                 Err(e) => messages.push(format!("{} · {e}", r.name)),
             }
         }
-        apps = removed;
+        apps = attempted;
     }
-    if action == -6 {
+    if action == -6 && !selected.is_empty() {
         if crate::sys::other_account() {
             return Err("Different account".into());
         }
-        let (fresh, warnings) = scan::run(&apps, force, cancel, progress)?;
+        let (fresh, warnings) = scan::run(&apps, force, files, cancel, progress)?;
         messages.extend(warnings);
         for (i, obj) in selected.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -478,13 +501,17 @@ fn work(
             messages.push(format!("{result} · {}", item.label));
         }
     }
-    if matches!(action, -2 | -3 | -5) && !apps.is_empty() {
-        let findings = match scan::run(&apps, force, cancel, progress) {
+    let next = action == -6 && !files && !cancel.load(Ordering::Relaxed);
+    if (matches!(action, -2 | -3 | -5) || next || action == -6 && cancel.load(Ordering::Relaxed))
+        && !apps.is_empty()
+    {
+        let files = files || next;
+        let findings = match scan::run(&apps, force, files, cancel, progress) {
             Ok((hits, warnings)) => {
                 messages.extend(warnings);
                 hits
             }
-            Err(e) if action == -5 => {
+            Err(e) if matches!(action, -5 | -6) => {
                 messages.push(e);
                 vec![]
             }
@@ -495,6 +522,7 @@ fn work(
             apps,
             findings,
             review: true,
+            files,
             force,
             status: messages.join("\n"),
         });
@@ -511,6 +539,35 @@ fn work(
         status: messages.join("\n"),
         ..Default::default()
     })
+}
+
+#[test]
+fn select_all_excludes_protected_and_nested_items() {
+    let root = std::env::temp_dir().join(format!("FerroSelect-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let child = root.join("child");
+    std::fs::write(&child, b"test").unwrap();
+    let item = |path: &std::path::Path| scan::Finding {
+        label: String::new(),
+        object: Some(quarantine::Object::Path(
+            path.into(),
+            quarantine::stamp(path, &AtomicBool::new(false)).unwrap(),
+        )),
+    };
+    let page = Page {
+        findings: vec![
+            item(&child),
+            item(&root),
+            scan::Finding {
+                label: String::new(),
+                object: None,
+            },
+        ],
+        ..Page::default()
+    };
+    assert_eq!(page.selectable(), vec![false, true, false]);
+    std::fs::remove_file(child).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }
 
 pub fn setup(ui: &AppWindow) {
@@ -536,7 +593,7 @@ pub fn setup(ui: &AppWindow) {
         if ui.get_uninstall_busy() {
             return;
         }
-        if ui.get_deb_busy() {
+        if action != -1 && ui.get_deb_busy() {
             ui.set_uninstall_info(
                 l(
                     "Дождись окончания удаления мусора",
@@ -548,6 +605,17 @@ pub fn setup(ui: &AppWindow) {
         }
         let page = state.lock().unwrap();
         let picked = ui.get_uninstall_picked();
+        if action == -9 && page.review {
+            let mut all=page.selectable();
+            if all.iter().enumerate().all(|(i,&yes)| !yes || picked.row_data(i)==Some(true)) {
+                all.fill(false);
+            }
+            ui.set_uninstall_count(all.iter().filter(|v|**v).count() as i32);
+            ui.set_uninstall_picked(ModelRc::new(VecModel::from(all)));
+            ui.set_uninstall_info(page.status.clone().into());
+            confirm.set(None);
+            return;
+        }
         if action >= 0 {
             let i = action as usize;
             if ui.get_uninstall_locked().row_data(i) != Some(false) {
@@ -573,7 +641,9 @@ pub fn setup(ui: &AppWindow) {
             picked.set_row_data(i, !was);
             ui.set_uninstall_count(ui.get_uninstall_count() + if was { -1 } else { 1 });
             ui.set_uninstall_info(
-                if page.review {
+                if was {
+                    page.status.clone()
+                } else if page.review {
                     page.findings[i].label.clone()
                 } else {
                     page.apps[i].key.clone()
@@ -583,6 +653,7 @@ pub fn setup(ui: &AppWindow) {
             confirm.set(None);
             return;
         }
+        let files=page.files && matches!(action,-6|-8);
         let force = action == -3 || ((action == -6 || action == -8) && page.force);
         let chosen = |i: usize| picked.row_data(i) == Some(true);
         let apps: Vec<_> = page
@@ -599,11 +670,11 @@ pub fn setup(ui: &AppWindow) {
             .filter(|(i, _)| chosen(*i))
             .filter_map(|(_, f)| f.object.clone())
             .collect();
-        if matches!(action, -2 | -3 | -5) && apps.is_empty() || action == -6 && selected.is_empty()
+        if matches!(action, -2 | -3 | -5) && apps.is_empty() || action == -6 && (!page.review || files && selected.is_empty())
         {
             return;
         }
-        if matches!(action, -4 | -5 | -6) && confirm.get() != Some(action) {
+        if (matches!(action, -4 | -5) || action == -6 && !selected.is_empty()) && confirm.get() != Some(action) {
             let prompt = match action {
                 -4 => l(
                     "Вернуть объекты карантина без замены существующих файлов",
@@ -648,6 +719,7 @@ pub fn setup(ui: &AppWindow) {
                 apps,
                 selected,
                 force,
+                files,
                 &cancel,
                 &progress,
             );
@@ -666,4 +738,66 @@ pub fn setup(ui: &AppWindow) {
     if ui.get_page() == 15 {
         ui.invoke_uninstall_action(-1)
     }
+}
+
+#[test]
+#[ignore = "Read-only desktop UI and two scan phases"]
+fn inspect_selection_and_review() {
+    let ui = AppWindow::new().unwrap();
+    setup(&ui);
+    ui.set_page(15);
+    ui.invoke_uninstall_action(-1);
+    let timer = slint::Timer::default();
+    let weak = ui.as_weak();
+    let start = std::time::Instant::now();
+    timer.start(
+        slint::TimerMode::Repeated,
+        std::time::Duration::from_millis(50),
+        move || {
+            if !weak.unwrap().get_uninstall_busy() || start.elapsed().as_secs() > 30 {
+                slint::quit_event_loop().unwrap();
+            }
+        },
+    );
+    slint::run_event_loop_until_quit().unwrap();
+    timer.stop();
+    assert!(!ui.get_uninstall_busy());
+    let rows = ui.get_uninstall_list();
+    assert!(rows.row_count() > 0);
+    let index = rows
+        .iter()
+        .position(|row| row.contains("7-Zip"))
+        .unwrap_or(0) as i32;
+    eprintln!(
+        "Selection check: {}",
+        rows.row_data(index as usize).unwrap()
+    );
+    let before = ui.get_uninstall_info();
+    ui.invoke_uninstall_action(index);
+    assert_eq!(ui.get_uninstall_count(), 1);
+    assert_ne!(ui.get_uninstall_info(), before);
+    ui.invoke_uninstall_action(index);
+    assert_eq!(ui.get_uninstall_count(), 0);
+    assert_eq!(ui.get_uninstall_info(), before);
+
+    let cancel = AtomicBool::new(false);
+    let entries = vec![Entry {
+        name: "FerroFixture".into(),
+        hive: Hive::Hkcu,
+        key: format!(r"{ARP}\FerroFixture"),
+        cmd: String::new(),
+        root: PathBuf::new(),
+        app: false,
+        publisher: String::new(),
+        icon: None,
+        msi: false,
+    }];
+    let registry = work(-3, entries, vec![], true, false, &cancel, &|_| {}).unwrap();
+    registry.show(&ui);
+    assert!(ui.get_uninstall_review() && !ui.get_uninstall_files());
+    eprintln!("Registry: {}", ui.get_uninstall_info());
+    let files = work(-6, registry.apps, vec![], true, false, &cancel, &|_| {}).unwrap();
+    files.show(&ui);
+    assert!(ui.get_uninstall_review() && ui.get_uninstall_files());
+    eprintln!("Files: {}", ui.get_uninstall_info());
 }

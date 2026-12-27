@@ -9,6 +9,9 @@ import "fonts/Unbounded-800.ttf";
 import { ScrollView, AboutSlint } from "std-widgets.slint";
 
 export struct PowerRow {
+    custom: bool,
+    removable: bool,
+    bundled: bool,
     name: string,
     guid: string,
     active: bool,
@@ -1098,10 +1101,10 @@ export component AppWindow inherits Window {
     in property <string> nv-cache-text;
     in-out property <bool> nv-official: false;
     in-out property <bool> nv-ddu: true;
-    in-out property <bool> nv-t-mpo: true;
-    in-out property <bool> nv-t-hdcp: true;
-    in-out property <bool> nv-t-hda: true;
-    in-out property <bool> nv-t-ansel: true;
+    in-out property <bool> nv-t-mpo: false;
+    in-out property <bool> nv-t-hdcp: false;
+    in-out property <bool> nv-t-hda: false;
+    in-out property <bool> nv-t-ansel: false;
     in-out property <bool> nv-auto-reboot: true;
     in-out property <bool> nv-confirm: false;
     callback nv-mode-changed();
@@ -1179,8 +1182,15 @@ export component AppWindow inherits Window {
     in property <bool> plans-undo;
     in property <string> plans-status;
     callback plan-action(string);
+    private property <string> edit-plan;
+    private property <string> delete-plan;
+    private property <string> plan-name;
+    changed plans-busy => { root.edit-plan = ""; root.delete-plan = ""; }
 
     in property <bool> uninstall-review;
+    in property <bool> uninstall-files;
+    private property <bool> uninstall-skip: false;
+    changed uninstall-count => { if root.uninstall-count == 0 { root.uninstall-skip = false; } }
     in property <[bool]> uninstall-locked;
     in property <[string]> uninstall-list;
     in property <string> uninstall-info;
@@ -2042,13 +2052,13 @@ export component AppWindow inherits Window {
                             title: L.t("Оптимизированный", "Optimized");
                             badge: L.t("рекомендуем", "recommended");
                             note: L.t("Только драйвер и Панель управления NVIDIA, без телеметрии. Тихая чистая установка с твиками ниже.", "Just the driver and the NVIDIA Control Panel, no telemetry. Silent clean install with the tweaks below.");
-                            clicked => { root.nv-official = false; root.nv-mode-changed(); }
+                            clicked => { if root.nv-busy { return; } root.nv-confirm = false; root.nv-official = false; root.nv-mode-changed(); }
                         }
                         Choice {
                             active: root.nv-official;
                             title: L.t("Официальный", "Official");
                             note: L.t("Пакет NVIDIA как есть, со всеми компонентами и NVIDIA App. Ставится через окно установщика NVIDIA.", "NVIDIA's package as is, with every component and NVIDIA App. Installed through NVIDIA's installer window.");
-                            clicked => { root.nv-official = true; root.nv-mode-changed(); }
+                            clicked => { if root.nv-busy { return; } root.nv-confirm = false; root.nv-official = true; root.nv-mode-changed(); }
                         }
                     }
                     if root.nv-has-gpu && !root.nv-official : Card {
@@ -2087,27 +2097,27 @@ export component AppWindow inherits Window {
                                 note: L.t("Всегда: NVIDIA App и её телеметрия не распаковываются, из установщика убраны ссылки на рекламу и отчёт, а телеметрия самого драйвера выключается штатным выключателем NVIDIA.", "Always: NVIDIA App and its telemetry are not extracted, the installer's ad and report links are removed, and the driver's own telemetry is turned off with NVIDIA's switch.");
                             }
                             CheckRow {
-                                checked <=> root.nv-t-mpo;
+                                checked <=> root.nv-t-mpo; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("Отключить Multiplane Overlay (MPO)", "Disable Multiplane Overlay (MPO)");
-                                note: L.t("Лечит мерцание и микрофризы в браузерах и играх.", "Fixes flicker and stutter in browsers and games.");
+                                note: L.t("Без галочки сохраняется исходная настройка MPO. Отключение может помочь при мерцании.", "Unchecked preserves your MPO setting. Disabling may help with flicker.");
                             }
                             CheckRow {
-                                checked <=> root.nv-t-ansel;
+                                checked <=> root.nv-t-ansel; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("Отключить Ansel", "Disable Ansel");
                                 note: L.t("Фоторежим NVIDIA в играх. Выключается родной утилитой NVIDIA из драйвера.", "NVIDIA's in-game photo mode. Turned off with NVIDIA's own tool from the driver.");
                             }
                             CheckRow {
-                                checked <=> root.nv-t-hdcp;
+                                checked <=> root.nv-t-hdcp; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("Отключить HDCP", "Disable HDCP");
                                 note: L.t("Защита от копирования на выходе видеокарты. Без неё могут не играть Netflix и другие стриминги в высоком качестве.", "Copy protection on the GPU output. Without it Netflix and other streaming may not play in high quality.");
                             }
                             CheckRow {
-                                checked <=> root.nv-t-hda;
+                                checked <=> root.nv-t-hda; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("HD Audio NVIDIA без сна", "NVIDIA HD Audio never sleeps");
                                 note: L.t("Звук по HDMI/DP не обрезается в начале. Работает, если стоит «Звук через HDMI / DisplayPort».", "HDMI/DP sound does not cut off at the start. Applies if \"HDMI / DisplayPort audio\" is installed.");
                             }
                             CheckRow {
-                                checked <=> root.nv-auto-reboot;
+                                checked <=> root.nv-auto-reboot; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("Перезагрузить автоматически, если нужно", "Restart automatically if needed");
                                 note: L.t("Через 60 секунд после установки, отменить можно.", "60 seconds after the install, can be cancelled.");
                             }
@@ -2123,7 +2133,7 @@ export component AppWindow inherits Window {
                             padding: 18px; spacing: 10px;
                             Text { text: L.t("Чистая установка", "Clean install"); color: C.text; font-size: 15px; font-weight: 700; }
                             CheckRow {
-                                checked <=> root.nv-ddu;
+                                checked <=> root.nv-ddu; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
                                 title: L.t("Сначала полностью удалить старый драйвер (DDU)", "Fully remove the old driver first (DDU)");
                                 note: L.t("Display Driver Uninstaller вычищает драйвер NVIDIA целиком и перезагружает ПК. После входа в Windows FerroTune сам ставит новый драйвер. На время Windows запрещается ставить свой драйвер (твик «Windows не ставит драйверы сама», откатывается).",
                                           "Display Driver Uninstaller wipes the NVIDIA driver completely and restarts the PC. After you sign in, FerroTune installs the new driver by itself. Windows is kept from installing its own driver (tweak \"Windows does not install drivers by itself\", undoable).");
@@ -2142,7 +2152,7 @@ export component AppWindow inherits Window {
                             }
                             HorizontalLayout {
                                 spacing: 10px;
-                                Btn { text: L.t("Да, удалить и переустановить", "Yes, remove and reinstall"); primary: true; enabled: !root.nv-busy; clicked => { root.nv-install(); } }
+                                Btn { text: L.t("Да, удалить и переустановить", "Yes, remove and reinstall"); primary: true; enabled: !root.nv-busy && root.nv-ready && root.elevated; clicked => { root.nv-install(); } }
                                 Btn { text: L.t("Отмена", "Cancel"); clicked => { root.nv-confirm = false; } }
                                 Rectangle { horizontal-stretch: 1; }
                             }
@@ -2150,9 +2160,9 @@ export component AppWindow inherits Window {
                     }
                     if root.nv-has-gpu : HorizontalLayout {
                         spacing: 6px; alignment:start;
-                        BarBtn { text: L.t("Панель NVIDIA · глобально","NVIDIA Panel · Global"); enabled: !root.nv-busy && root.elevated && !root.nv-confirm; clicked => {root.nv-panel(false);} }
+                        BarBtn { text: L.t("Применить оптимизированные настройки панели","Apply optimized panel settings"); enabled: !root.nv-busy && root.elevated && !root.nv-confirm; clicked => {root.nv-panel(false);} }
                         BarBtn { text: L.t("Откат NVIDIA","Undo NVIDIA"); enabled: !root.nv-busy && root.elevated && !root.nv-confirm; clicked => {root.nv-panel(true);} }
-                        Text { text:L.t("FerroTune-Global.nip · настройки для всех приложений.","FerroTune-Global.nip · global settings for all apps."); color:C.dim; font-size:12px; wrap:word-wrap; vertical-alignment:center; horizontal-stretch:1; }
+                        Text { text:L.t("Оптимизированный глобальный профиль NVIDIA","Optimized global NVIDIA profile"); color:C.dim; font-size:12px; wrap:word-wrap; vertical-alignment:center; horizontal-stretch:1; }
                     }
                     if root.nv-busy || root.nv-progress > 0 : HeatBar { value: root.nv-progress; busy: root.nv-busy; }
                     if root.nv-status != "" : Text { text: root.nv-status; color: C.accent2; font-size: 13px; wrap: word-wrap; }
@@ -2499,7 +2509,7 @@ export component AppWindow inherits Window {
                 padding: 24px; spacing: 12px;
                 Head {
                     title: L.t("Повер планы", "Power plans");
-                    note: L.t("Профили из файлов .pow меняют в том числе таймеры сна и экрана. Исходный план FerroTune наследует их при создании.", "Imported .pow files include sleep and display timeouts. The original FerroTune plan inherits them when created.");
+                    note: L.t("Новые планы наследуют время сна и отключения экрана. Импорт не меняет активный план.", "New plans inherit sleep and display timeouts. Import keeps the current plan active.");
                 }
                 Scroll {
                     vertical-stretch: 1;
@@ -2507,7 +2517,7 @@ export component AppWindow inherits Window {
                         alignment: start; padding-right: 12px; spacing: 6px;
                         for plan[i] in root.plans : VerticalLayout {
                             spacing: 6px;
-                            if i == 0 || i == 5 : Text {
+                            if i == 0 || (!plan.bundled && root.plans[i - 1].bundled) : Text {
                                 text: i == 0 ? "FerroTune" : L.t("Планы Windows и пользователя", "Windows and user plans");
                                 font-size: 14px; font-weight: 600; color: C.dim;
                             }
@@ -2521,6 +2531,11 @@ export component AppWindow inherits Window {
                                         Text { text: plan.name; color: C.text; font-size: 14px; font-weight: 600; overflow: elide; }
                                         Text { text: plan.installed ? plan.guid : L.t("Встроенный план", "Included plan"); color: C.dim; font-size: 12px; overflow: elide; }
                                     }
+                                    if plan.installed : BarBtn {
+                                        text: root.edit-plan == plan.guid ? L.t("Закрыть","Close") : "•••";
+                                        enabled: !root.plans-busy;
+                                        clicked => { root.delete-plan = ""; root.plan-name = plan.name; root.edit-plan = root.edit-plan == plan.guid ? "" : plan.guid; }
+                                    }
                                     if plan.active : Text { text: L.t("Активен", "Active"); color: C.ok; vertical-alignment: center; }
                                     if !plan.active : BarBtn {
                                         text: !plan.available ? L.t("Только ПК","Desktop only") : plan.installed ? L.t("Включить","Activate") : L.t("Установить и включить","Install and activate");
@@ -2528,6 +2543,21 @@ export component AppWindow inherits Window {
                                         clicked => { root.plan-action(plan.guid); }
                                     }
                                 }
+                            }
+                            if root.edit-plan == plan.guid : HorizontalLayout {
+                                spacing: 6px;
+                                BarBtn { text: L.t("Экспорт .pow","Export .pow"); enabled: root.elevated && !root.ua-busy && !root.plans-busy; clicked => {root.plan-action("export:" + plan.guid);} }
+                                if plan.custom : Rectangle {
+                                    horizontal-stretch: 1; background: C.panel; border-radius: 8px; clip: true;
+                                    TextInput { x: 8px; width: parent.width - 16px; height: parent.height; vertical-alignment: center; single-line: true; color: C.text; text <=> root.plan-name; accessible-label: L.t("Имя схемы","Plan name"); edited => {root.delete-plan = "";} }
+                                }
+                                if plan.custom : BarBtn { text: L.t("Переименовать","Rename"); enabled: root.elevated && !root.ua-busy && !root.plans-busy && root.plan-name != "" && root.plan-name != plan.name; clicked => { root.plan-action("rename:" + plan.guid + ":" + root.plan-name); } }
+                                if plan.removable : BarBtn {
+                                    text: root.delete-plan == plan.guid ? L.t("Точно удалить?","Confirm delete?") : L.t("Удалить","Delete");
+                                    enabled: root.elevated && !root.ua-busy && !root.plans-busy;
+                                    clicked => { if root.delete-plan == plan.guid {root.plan-action("delete:" + plan.guid);} else {root.delete-plan = plan.guid;} }
+                                }
+                                if !plan.custom : Rectangle { horizontal-stretch: 1; }
                             }
                         }
                     }
@@ -2537,6 +2567,7 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     BarBtn { icon: "refresh"; text: L.t("Обновить", "Refresh"); enabled: !root.plans-busy; clicked => { root.plan-action(""); } }
                     Rectangle { horizontal-stretch: 1; }
+                    BarBtn { text: L.t("Импорт .pow","Import .pow"); enabled: root.elevated && !root.plans-busy && !root.ua-busy; clicked => {root.plan-action("import");} }
                     BarBtn { icon: "undo"; text: L.t("Вернуть предыдущий план", "Restore previous plan"); enabled: root.elevated && root.plans-undo && !root.plans-busy && !root.ua-busy; clicked => { root.plan-action("undo"); } }
                 }
             }
@@ -2544,8 +2575,8 @@ export component AppWindow inherits Window {
             if root.page == 15 : VerticalLayout {
                 width: 100%;
                 Head {
-                    title: root.uninstall-review ? L.t("Остатки приложений", "App leftovers") : L.t("Деинсталлятор", "Uninstaller");
-                    note: root.uninstall-review ? L.t("Выбери объекты для карантина. Защищённые строки доступны для просмотра.", "Select items to quarantine. Protected rows are read-only.") : L.t("Принудительное удаление начнётся с поиска остатков. Откат возвращает только объекты карантина.", "Force starts with a scan. Restore only returns quarantined items.");
+                    title: root.uninstall-review ? (root.uninstall-files ? L.t("2/2 · Файлы и ярлыки", "2/2 · Files and shortcuts") : L.t("1/2 · Реестр и службы", "1/2 · Registry and services")) : L.t("Деинсталлятор", "Uninstaller");
+                    note: root.uninstall-review ? L.t("Выбери объекты для карантина. Защищённые строки доступны для просмотра.", "Select items to quarantine. Protected rows are read-only.") : L.t("После удаления проверим реестр, затем файлы. Откат возвращает только объекты карантина.", "After uninstall, review registry entries and then files. Restore only returns quarantined items.");
                 }
                 padding: 24px; spacing: 8px;
                 HorizontalLayout {
@@ -2553,10 +2584,10 @@ export component AppWindow inherits Window {
                     if root.uninstall-busy : BarBtn { text: L.t("Отменить","Cancel"); clicked => {root.uninstall-action(-7);} }
                     BarBtn { text: root.uninstall-review ? L.t("К приложениям","Back to apps") : L.t("Обновить","Refresh"); enabled: !root.uninstall-busy; clicked => {root.uninstall-action(-1);} }
                     if root.uninstall-review : BarBtn { text: L.t("Повторить поиск","Rescan"); enabled: !root.uninstall-busy; clicked => {root.uninstall-action(-8);} }
-                    if !root.uninstall-review : BarBtn { text: L.t("Остатки","Leftovers"); enabled: !root.uninstall-busy && root.uninstall-count>0; clicked => {root.uninstall-action(-2);} }
+                    if root.uninstall-review && !root.uninstall-busy : BarBtn { text: root.uninstall-count > 0 ? L.t("Все / сброс","All / clear") : L.t("Выбрать всё","Select all"); clicked => {root.uninstall-action(-9);} }
                     BarBtn { text: L.t("Откат","Restore"); enabled: !root.uninstall-busy; clicked => {root.uninstall-action(-4);} }
                 }
-                if root.uninstall-info != "" : Scroll { max-height: 160px; Text { text: root.uninstall-info; color: C.text; wrap: word-wrap; font-size: 13px; } }
+                if root.uninstall-info != "" : Scroll { max-height: 120px; vertical-stretch: 0; Text { text: root.uninstall-info; color: C.text; wrap: word-wrap; font-size: 13px; } }
                 Scroll {
                     vertical-stretch: 1; horizontal-stretch: 1;
                     VerticalLayout {
@@ -2573,12 +2604,20 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                if !root.uninstall-review && root.uninstall-count > 0 : CheckRow {
+                    checked <=> root.uninstall-skip; enabled: !root.uninstall-busy;
+                    title: L.t("Пропустить штатный деинсталлятор, если он повреждён", "Skip the built-in uninstaller if broken");
+                    toggled => { root.uninstall-reset-confirm(); }
+                }
                 HorizontalLayout {
                     spacing:8px;
                     Rectangle { horizontal-stretch: 1; }
-                    if root.uninstall-review : BarBtn { text:L.t("В карантин · ","Quarantine · ")+root.uninstall-count; primary:true; enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-6);} }
-                    if !root.uninstall-review : BarBtn { text:L.t("Принудительно","Force"); enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-3);} }
-                    if !root.uninstall-review : BarBtn { text:L.t("Удалить выбранное ","Uninstall selected ")+root.uninstall-count; primary:true; enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-5);} }
+                    if root.uninstall-review : BarBtn {
+                        text: root.uninstall-files ? L.t("В карантин · ","Quarantine · ")+root.uninstall-count :
+                            (root.uninstall-count > 0 ? L.t("В карантин и далее · ","Quarantine and next · ")+root.uninstall-count : L.t("Далее · поиск файлов","Next · scan files"));
+                        primary:true; enabled: !root.uninstall-busy && (!root.uninstall-files || root.uninstall-count>0); clicked=>{root.uninstall-action(-6);}
+                    }
+                    if !root.uninstall-review : BarBtn { text:(root.uninstall-skip ? L.t("Проверить вручную · ","Review manually · ") : L.t("Удалить выбранное ","Uninstall selected "))+root.uninstall-count; primary:true; enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(root.uninstall-skip ? -3 : -5);} }
                 }
             }
             if root.page == 8 : VerticalLayout {
@@ -2601,8 +2640,8 @@ export component AppWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     alignment: center; spacing: 4px; horizontal-stretch: 1;
-                                    Text { text: L.t("Всё чисто", "All clean"); color: C.text; font-size: 18px; font-weight: 700; font-family: "Unbounded"; }
-                                    Text { text: L.t("Лишних приложений не нашлось, OneDrive тоже нет.", "No unneeded apps found, and no OneDrive either."); color: C.dim; font-size: 13px; wrap: word-wrap; }
+                                    Text { text: L.t("Нет приложений в списке", "No apps listed"); color: C.text; font-size: 18px; font-weight: 700; font-family: "Unbounded"; }
+                                    Text { text: L.t("Результаты проверки смотри внизу.", "See the status below."); color: C.dim; font-size: 13px; wrap: word-wrap; }
                                 }
                             }
                         }
@@ -2687,6 +2726,10 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+                if root.deb-status != "" : Scroll {
+                    max-height: 96px; vertical-stretch: 0;
+                    Text { text: root.deb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                }
                 Bar {
                     HorizontalLayout {
                         padding: 12px; spacing: 10px;
@@ -2694,7 +2737,6 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center; spacing: 2px; horizontal-stretch: 1;
                             if root.deb-summary != "" : Text { text: root.deb-summary; color: C.text; font-size: 13px; font-weight: 700; overflow: elide; }
-                            if root.deb-status != "" : Text { text: root.deb-status; color: C.dim; font-size: 12px; overflow: elide; }
                         }
                         BarBtn { text: L.t("Удалить выбранное", "Remove selected"); primary: true; enabled: !root.deb-busy && root.elevated && root.deb-summary != ""; clicked => { root.deb-run(); } }
                     }
@@ -3421,7 +3463,9 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1;
                             VerticalLayout {
                                 padding: 20px; spacing: 10px; alignment: start;
-                                Text { text: L.t("Спасибо", "Thanks"); color: C.text; font-size: 15px; font-weight: 700; }
+                                Text { text: L.t("Огромная благодарность", "Special thanks"); color: C.accent2; font-size: 20px; font-weight: 700; wrap: word-wrap; }
+                                Text { text: "FR33THY · FPSHEAVEN · Chris Titus Tech (WinUtil)"; color: C.text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
+                                Text { text: L.t("Спасибо FR33THY за настройки питания устройств, FPSHEAVEN за четыре плана питания и Chris Titus Tech за открытый проект WinUtil.", "Thank you to FR33THY for device power tweaks, FPSHEAVEN for four power plans and Chris Titus Tech for sharing WinUtil."); color: C.text; font-size: 13px; wrap: word-wrap; }
                                 Text {
                                     text: L.t("Многие твики основаны на WinUtil от Chris Titus Tech (MIT). Андервольт делает наш CoTuner, память проверяет TestMem5.", "Many tweaks are based on Chris Titus Tech's WinUtil (MIT). Undervolting is done by our own CoTuner, memory is tested with TestMem5.");
                                     color: C.dim; font-size: 13px; wrap: word-wrap;
@@ -3471,7 +3515,7 @@ export component AppWindow inherits Window {
     property <float> mv-e: 1 - (1 - root.mv-t) * (1 - root.mv-t) * (1 - root.mv-t);
     changed page => {
         if root.page == 16 { root.plan-action(""); }
-        if root.page != 15 { root.uninstall-reset-confirm(); }
+        if root.page != 15 { root.uninstall-skip = false; root.uninstall-reset-confirm(); }
         if root.page == 15 && root.uninstall-list.length == 0 && !root.uninstall-review { root.uninstall-action(-1); }
         root.nav-from = root.nav-to;
         root.nav-to = nav-target(root.page);

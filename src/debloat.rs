@@ -319,35 +319,37 @@ pub fn open_store(pfn: &str) -> Result<(), String> {
 }
 
 /// Remove one app with its companion packages (current user + provisioned image).
-pub fn remove(a: &App) -> Result<(), String> {
+pub fn remove(a: &App) -> Result<String, String> {
     if crate::sys::other_account() {return Err("Different profile".into())}
+    powershell(&removal_script(a)).map_err(|e| format!("{}: {e}", l(a.title_ru, a.title_en)))
+}
+
+fn removal_script(a: &App) -> String {
     let names = main_names(a.name).chain(companions(a.name).iter().copied()).map(|n| format!("'{}'", n.replace('\'', ""))).collect::<Vec<_>>().join(",");
-    powershell(&format!(r#"
+    format!(r#"
         $ErrorActionPreference = 'Stop'
         $names = @({names})
         $errors = @()
         try {{
             $provisioned = @(Get-AppxProvisionedPackage -Online)
             if ($names -contains 'Microsoft.WindowsStore' -and $names.Count -gt 1) {{ throw 'Store must be selected separately' }}
-            $before = @(foreach ($n in $names) {{ Get-AppxPackage -Name $n | Select-Object -ExpandProperty PackageFullName }})
-            $blocked = @(foreach ($n in $names) {{ Get-AppxPackage -Name $n | Where-Object {{ $_.NonRemovable -or $_.IsFramework -or $_.IsResourcePackage }} }})
+            $targets = @(foreach ($n in $names) {{ Get-AppxPackage -Name $n }})
+            $before = @($targets.PackageFullName)
+            $image = @(foreach ($n in $names) {{ $provisioned | Where-Object DisplayName -like $n }})
+            $blocked = @($targets | Where-Object {{ $_.NonRemovable -or $_.IsFramework -or $_.IsResourcePackage }})
             if ($blocked) {{throw ('Protected: ' + ($blocked.Name -join ', '))}}
             $consumers = @(Get-AppxPackage | Where-Object {{ $_.PackageFullName -notin $before -and @($_.Dependencies | Where-Object {{ $_.PackageFullName -in $before }}).Count -gt 0 }})
             if ($consumers) {{throw ('Dependencies: ' + ($consumers.Name -join ', '))}}
             $log = 'HKLM:\SOFTWARE\FerroTune\AppRemoval'
             if (!(Test-Path $log)) {{ New-Item -Path $log | Out-Null }}
-            New-ItemProperty -Path $log -Name ([guid]::NewGuid().ToString()) -PropertyType String -Value (@{{time=[DateTime]::UtcNow;targets=$names;user=$before;image=@($provisioned | Where-Object {{ $names -contains $_.DisplayName }} | ForEach-Object PackageName)}}|ConvertTo-Json -Compress) | Out-Null
-            foreach ($n in $names) {{
-                foreach ($pkg in $provisioned) {{
-                    if ($pkg.DisplayName -like $n) {{
-                        try {{ Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName | Out-Null }}
-                        catch {{ $errors += "$($pkg.DisplayName) (provisioned): $_" }}
-                    }}
-                }}
-                foreach ($pkg in @(Get-AppxPackage -Name $n)) {{
-                    try {{ Remove-AppxPackage -Package $pkg.PackageFullName }}
-                    catch {{ $errors += "$($pkg.Name) (user): $_" }}
-                }}
+            New-ItemProperty -Path $log -Name ([guid]::NewGuid().ToString()) -PropertyType String -Value (@{{time=[DateTime]::UtcNow;targets=$names;user=$before;image=@($image.PackageName)}}|ConvertTo-Json -Compress) | Out-Null
+            foreach ($pkg in $image) {{
+                try {{ Remove-AppxProvisionedPackage -Online -PackageName $pkg.PackageName | Out-Null }}
+                catch {{ $errors += "$($pkg.DisplayName) (provisioned): $_" }}
+            }}
+            foreach ($pkg in $targets) {{
+                try {{ Remove-AppxPackage -Package $pkg.PackageFullName | Out-Null }}
+                catch {{ $errors += "$($pkg.Name) (user): $_" }}
             }}
             $remaining = @(Get-AppxProvisionedPackage -Online)
             foreach ($n in $names) {{
@@ -358,10 +360,25 @@ pub fn remove(a: &App) -> Result<(), String> {
             }}
         }} catch {{ $errors += "Appx: $_" }}
         if ($errors) {{ [Console]::Error.WriteLine($errors -join ' | '); exit 1 }}
+        [Console]::OutputEncoding=[Text.Encoding]::UTF8
+        foreach ($family in @($targets.PackageFamilyName | Sort-Object -Unique)) {{
+            if (!$family) {{continue}}
+            $dir = Join-Path $env:LOCALAPPDATA ("Packages\" + $family)
+            try {{ if (Test-Path -LiteralPath $dir) {{ Write-Output "AppData: $dir" }} }}
+            catch {{ Write-Output "AppData: ? $family" }}
+        }}
+        try {{
+            $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            foreach ($n in $names) {{
+                foreach ($pkg in @(Get-AppxPackage -AllUsers -Name $n)) {{
+                    if (@($pkg.PackageUserInformation | Where-Object {{ $_.InstallState -eq 'Installed' -and $_.UserSecurityId.ToString() -ne $sid }}).Count) {{
+                        Write-Output "Other users: $($pkg.Name)"
+                    }}
+                }}
+            }}
+        }} catch {{ Write-Output 'Other users: ?' }}
         exit 0
-    "#))
-    .map(|_| ())
-    .map_err(|e| format!("{}: {e}", l(a.title_ru, a.title_en)))
+    "#)
 }
 
 // ───────────────────────────── OneDrive ─────────────────────────────
@@ -383,17 +400,9 @@ pub fn onedrive_installed() -> bool {
 pub fn remove_onedrive() -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let cmd = onedrive_uninstall_cmd().ok_or(l("OneDrive не найден", "OneDrive not found"))?;
-    let _ = Command::new(crate::nvidia::system_tool("taskkill.exe")).args(["/F", "/IM", "OneDrive.exe"]).creation_flags(0x0800_0000).output();
-    // "C:\...\OneDriveSetup.exe"  /uninstall [/allusers]
-    let (exe, args) = match cmd.strip_prefix('"').and_then(|r| r.split_once('"')) {
-        Some((exe, rest)) => (exe.to_string(), rest.trim().to_string()),
-        None => match cmd.split_once(' ') {
-            Some((e, r)) => (e.to_string(), r.to_string()),
-            None => (cmd.clone(), String::new()),
-        },
-    };
-    let exe = std::path::PathBuf::from(exe);
+    let (exe,args) = crate::autoruns::split_command(&cmd).ok_or("OneDrive: invalid command")?;
     crate::trust::require_signer(&exe, "Microsoft Corporation")?;
+    let _ = Command::new(crate::nvidia::system_tool("taskkill.exe")).args(["/F", "/IM", "OneDrive.exe"]).creation_flags(0x0800_0000).output();
     let mut c = Command::new(&exe);
     c.args(args.split_whitespace());
     if !args.to_lowercase().contains("/uninstall") {
@@ -401,16 +410,44 @@ pub fn remove_onedrive() -> Result<(), String> {
     }
     c.arg("/silent");
     let st = c.status().map_err(|e| e.to_string())?;
-    if st.success() || !onedrive_installed() {
+    if st.success() && !onedrive_installed() {
         Ok(())
     } else {
-        Err(format!("OneDrive: {st}"))
+        Err(format!("OneDrive: {st} · {}", l("Проверь регистрацию после перезагрузки", "Check registration after reboot")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simulated_removal_checks_user_image_and_leftovers() {
+        let a = APPS.iter().find(|a| a.name == "Microsoft.PCManager").unwrap();
+        let script = removal_script(a)
+            .replace("Remove-AppxProvisionedPackage", "MockImageRemoval")
+            .replace("Remove-AppxPackage", "MockUserRemoval")
+            .replace("Get-AppxProvisionedPackage", "MockImage")
+            .replace("Get-AppxPackage", "MockUser")
+            .replace("New-ItemProperty", "MockLog")
+            .replace("Test-Path", "MockExists")
+            .replace("New-Item", "MockLog");
+        assert!(!script.contains("Remove-") && !script.contains("New-Item"));
+        let mocks = r#"
+            $pkgFixture = [pscustomobject]@{Name='Microsoft.MicrosoftPCManager';DisplayName='Microsoft.MicrosoftPCManager';PackageFullName='Test';PackageName='Test';PackageFamilyName='SimulatedFamily'}
+            function MockExists { $true }
+            function MockLog {}
+            function MockImage { if (!$script:imageGone) { $pkgFixture } }
+            function MockUser([string]$Name,[switch]$AllUsers) { if (!$script:userGone -and (!$Name -or $Name -eq $pkgFixture.Name)) { $pkgFixture } }
+            function MockUserRemoval { $script:userGone=$true }
+            function MockImageRemoval { $script:imageGone=$true }
+        "#;
+        let test = format!("{mocks}\n{script}");
+        assert!(powershell(&test).unwrap().contains("SimulatedFamily"));
+        for (flag, scope) in [("imageGone","provisioned"),("userGone","user")] {
+            assert!(powershell(&test.replace(&format!("{flag}=$true"), &format!("{flag}=$false"))).unwrap_err().contains(scope));
+        }
+    }
 
     #[test]
     fn like_patterns() {

@@ -28,6 +28,12 @@ pub struct Job {
     pub folder: PathBuf,
     pub ddu: bool,
     pub mpo: bool,
+    #[serde(default)]
+    pub components: Option<Vec<String>>,
+    #[serde(default)]
+    pub mpo_before: Option<MpoState>,
+    #[serde(default)]
+    pub restore_wu: bool,
     pub hdcp: bool,
     pub hda_sleep: bool,
     pub ansel: bool,
@@ -39,6 +45,64 @@ pub struct Job {
     /// card from Windows together with them, so they are put back after the install.
     #[serde(default)]
     pub irq: Vec<(String, irq::Settings)>,
+}
+
+const DWM: &str = r"SOFTWARE\Microsoft\Windows\Dwm";
+const MPO: &str = "OverlayTestMode";
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+// Keep an absent value distinct from old jobs without a snapshot.
+pub struct MpoState {
+    value: Option<Value>,
+}
+
+impl MpoState {
+    fn read(hive: Hive, path: &str) -> Result<Self, String> {
+        Ok(Self { value: match Key::open(hive, path, false)? {
+            Some(key) => key.exact(MPO)?,
+            None => None,
+        }})
+    }
+
+    fn restore(&self, hive: Hive, path: &str) -> Result<bool, String> {
+        if Self::read(hive, path)? == *self { return Ok(false); }
+        reg::write(hive, path, MPO, self.value.as_ref())?;
+        if Self::read(hive, path)? != *self { return Err("MPO verification failed".into()); }
+        Ok(true)
+    }
+}
+
+impl Job {
+    fn verify(&self, root: &Path) -> Result<(), String> {
+        if !nvidia::valid_version(&self.version) || self.folder != nvidia::prepared_dir(root, &self.version, self.official) {
+            return Err("Invalid NVIDIA package path".into());
+        }
+        if let Some(components) = &self.components {
+            let parts: Vec<_> = components.iter().map(String::as_str).collect();
+            if !nvidia::is_ready(&self.folder, &parts, self.official) {
+                return Err(l("Состав пакета изменился. Подготовь драйвер заново.", "Package changed. Prepare the driver again.").into());
+            }
+        }
+        crate::trust::require_signer(&self.folder.join("setup.exe"), nvidia::SIGNER)
+    }
+
+    fn restore_preferences(&self) -> Result<bool,String> {
+        let mut errors = Vec::new();
+        let mut changed = false;
+        if let Some(before) = &self.mpo_before {
+            match before.restore(Hive::Hklm, DWM) {
+                Ok(wrote) => changed = wrote,
+                Err(e) => errors.push(format!("MPO: {e}")),
+            }
+        }
+        if self.restore_wu {
+            let journal = Journal::default();
+            if let Some(t) = no_wu_tweak().filter(|t| journal.has(&t.id)) {
+                if let Err(e) = tweaks::undo(&t, &journal) { errors.push(format!("Windows Update: {e}")); }
+            }
+        }
+        if errors.is_empty() { Ok(changed) } else { Err(errors.join("\n")) }
+    }
 }
 
 fn job_path(root: &Path) -> PathBuf {
@@ -93,12 +157,18 @@ pub fn start(mut job: Job) -> Result<String, String> {
     if crate::ddu::running() {
         return Err(l("DDU уже открыт. Дождись перезагрузки или закрой его.", "DDU is already open. Wait for the restart or close it.").into());
     }
+    if job_path(&root).exists() {return Err("NVIDIA install pending".into());}
+    job.verify(&root)?;
+    job.mpo_before = Some(MpoState::read(Hive::Hklm, DWM)?);
     job.irq = saved_irq();
     if !job.ddu {
         save(&root, &job)?;
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        Command::new(exe).arg(FLAG).creation_flags(CREATE_NEW_CONSOLE).spawn().map_err(|e| e.to_string())?;
+        if let Err(e) = Command::new(exe).arg(FLAG).creation_flags(CREATE_NEW_CONSOLE).spawn() {
+            let _ = std::fs::remove_file(job_path(&root));
+            return Err(e.to_string());
+        }
         return Ok(l("Установка идёт в отдельном окне.", "The install runs in its own window.").into());
     }
     // On battery Windows does not start the task that installs the new driver after the restart.
@@ -111,8 +181,9 @@ pub fn start(mut job: Job) -> Result<String, String> {
     let no_wu = no_wu_tweak();
     let no_wu_was_on = no_wu.as_ref().is_some_and(|t| j.has(&t.id));
     let r = (|| {
-        if let Some(t) = &no_wu {
+        if let Some(t) = no_wu.as_ref().filter(|_| !no_wu_was_on) {
             tweaks::apply(t, &j)?;
+            job.restore_wu = true;
         }
         save(&root, &job)?;
         create_task()?;
@@ -128,7 +199,7 @@ pub fn start(mut job: Job) -> Result<String, String> {
             crate::ddu::uninstall();
         }
         if let Some(t) = no_wu.filter(|t| !no_wu_was_on && j.has(&t.id)) {
-            let _ = tweaks::undo(&t, &j);
+            tweaks::undo(&t, &j).map_err(|err|format!("{e} · Windows Update: {err}"))?;
         }
         return Err(e);
     }
@@ -379,20 +450,32 @@ pub fn finish() -> i32 {
     };
     let _ = std::fs::remove_file(job_path(&root));
     let setup = job.folder.join("setup.exe");
-    if let Err(e) = crate::trust::require_signer(&setup, nvidia::SIGNER) {
+    if let Err(e) = job.verify(&root) {
+        if let Err(err) = job.restore_preferences() { say(&err); }
         say(&e);
         pause();
         return 1;
     }
 
+    let restore = || match job.restore_preferences() {
+        Ok(changed) => {
+            if !job.mpo && job.mpo_before.is_some() {say(l("  ✓ Исходная настройка MPO сохранена", "  ✓ Original MPO setting preserved"));}
+            (changed, true)
+        }
+        Err(e) => {say(&format!("  ✕ {e}")); (false,false)}
+    };
     let mut reboot = false;
+    let mut success;
     let j = Journal::default();
     if job.official {
         say(&format!("{} {}…", l("Открываю официальный установщик NVIDIA", "Opening NVIDIA's official installer"), job.version));
         // Its exit code does not tell "cancelled" from "restart needed": look at the driver itself.
-        let _ = Command::new(&setup).current_dir(&job.folder).status();
-        let ok = installed_version().as_deref() == Some(&job.version);
+        let launched = Command::new(&setup).current_dir(&job.folder).status();
+        let (changed, restored) = restore();
+        reboot |= changed;
+        let ok = launched.is_ok_and(|s| matches!(s.code(),Some(0|1))) && installed_version().as_deref() == Some(&job.version);
         step(l("Драйвер установлен", "Driver installed"), if ok { Ok(()) } else { Err(l("установщик закрыт, но этой версии в системе нет", "the installer was closed, but this version is not in the system").into()) });
+        success = ok && restored;
         if ok {
             reboot = true;
             restore_irq(&job.irq, &j);
@@ -408,6 +491,9 @@ pub fn finish() -> i32 {
             l("тихо, начисто (5-10 минут, экран может мигать)…", "silently, clean (5-10 minutes, the screen may flicker)…")
         ));
         let code = Command::new(&setup).args(["-s", "-clean", "-noreboot"]).current_dir(&job.folder).status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+        let (changed, restored) = restore();
+        reboot |= changed;
+        success = restored;
         // NVIDIA's installer: 0 = done, 1 = done, reboot needed.
         if !step(l("Драйвер установлен", "Driver installed"), if code == 0 || code == 1 { Ok(()) } else { Err(format!("setup.exe {code}")) }) {
             if job.ddu_ours {
@@ -426,27 +512,30 @@ pub fn finish() -> i32 {
         reboot |= step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
 
         say(l("\nТвики драйвера:", "\nDriver tweaks:"));
-        if job.mpo {
-            if let Some(t) = tweaks::catalog().into_iter().find(|t| t.id == "mpo_off") {
-                reboot |= step("Multiplane Overlay (MPO) off", tweaks::apply(&t, &j));
-            }
+        let mut apply = |label: &str, t: Option<Tweak>| {
+            let result = t.ok_or_else(|| l("Компонент не найден", "Component unavailable").to_string()).and_then(|t| {
+                tweaks::apply(&t, &j)?;
+                if tweaks::status(&t) != tweaks::Status::Applied {
+                    return Err(l("Значения не подтверждены", "Verification failed").into());
+                }
+                Ok(())
+            });
+            let applied = step(label, result);
+            success &= applied;
+            reboot |= applied;
+        };
+        if job.mpo && restored {
+            apply("Multiplane Overlay (MPO) off", tweaks::catalog().into_iter().find(|t| t.id == "mpo_off"));
         }
         if job.hdcp {
-            let r = hdcp_tweak().ok_or_else(|| l("видеокарта NVIDIA не найдена в реестре", "NVIDIA adapter not found in the registry").to_string());
-            reboot |= step("HDCP off", r.and_then(|t| tweaks::apply(&t, &j)));
+            apply("HDCP off", hdcp_tweak());
         }
         if job.hda_sleep {
-            match hda_sleep_tweak() {
-                Some(t) => reboot |= step(l("HD Audio NVIDIA без сна", "NVIDIA HD Audio no sleep"), tweaks::apply(&t, &j)),
-                None => say(l("  · HD Audio NVIDIA не установлен, пропускаю", "  · NVIDIA HD Audio is not installed, skipped")),
-            }
+            apply(l("HD Audio NVIDIA без сна", "NVIDIA HD Audio no sleep"), hda_sleep_tweak());
         }
+        apply(l("Телеметрия драйвера выключена", "Driver telemetry off"), telemetry_tweak());
         if job.ansel {
-            step("Ansel off", ansel_off());
-        }
-        match telemetry_tweak() {
-            Some(t) => reboot |= step(l("Телеметрия драйвера выключена", "Driver telemetry off"), tweaks::apply(&t, &j)),
-            None => say(l("  · Служба NVIDIA не найдена, телеметрию выключать не в чем", "  · NVIDIA's service was not found, there is no telemetry to turn off")),
+            success &= step("Ansel off", ansel_off());
         }
     }
     if job.ddu_ours {
@@ -454,14 +543,12 @@ pub fn finish() -> i32 {
         say(l("  ✓ DDU удалён", "  ✓ DDU removed"));
     }
 
-    if job.ddu {
-        say(l(
-            "  · Твик «Windows не ставит драйверы сама» остался включён, чтобы Windows не подменила драйвер. Выключить можно во вкладке «Твики».",
-            "  · The tweak \"Windows does not install drivers by itself\" stays on, so Windows does not swap the driver. You can turn it off on the Tweaks page.",
-        ));
-    }
-
     say("");
+    if !success {
+        say(l("Не все операции выполнены. Проверь сообщения выше.", "Some steps failed. Check the messages above."));
+        pause();
+        return 1;
+    }
     if reboot && job.auto_reboot && !job.official {
         say(l("Готово. ПК перезагрузится через 60 секунд (отменить: Win+R → shutdown /a).", "Done. The PC restarts in 60 seconds (cancel: Win+R → shutdown /a)."));
         let _ = Command::new(nvidia::system_tool("shutdown.exe")).args(["/r", "/t", "60", "/c", "FerroTune: NVIDIA driver installed"]).status();
@@ -520,15 +607,39 @@ mod tests {
     }
 
     #[test]
+    fn preserves_mpo_across_installer_changes() {
+        let path=format!(r"Software\FerroTune\TestMpo-{}",std::process::id());
+        assert!(!reg::key_exists(Hive::Hkcu,&path));
+        for state in [None,Some(Value::Dword(0)),Some(Value::Dword(5))] {
+            let before=MpoState { value: state };
+            let other=if before.value.is_some(){None}else{Some(Value::Dword(5))};
+            reg::write(Hive::Hkcu,&path,MPO,other.as_ref()).unwrap();
+            assert!(before.restore(Hive::Hkcu,&path).unwrap());
+            assert!(!before.restore(Hive::Hkcu,&path).unwrap());
+        }
+        reg::write(Hive::Hkcu,&path,MPO,None).unwrap();
+        reg::delete_key_if_empty(Hive::Hkcu,&path).unwrap();
+    }
+
+    #[test]
     fn job_roundtrip() {
-        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, ddu_ours: false, irq: vec![("PCI\\VEN_10DE".into(), irq::Settings { msi: Some(true), priority: 3, cpus: 64 })] };
+        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, components: Some(vec!["HDAudio".into()]), restore_wu: true, mpo_before: None, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, ddu_ours: false, irq: vec![("PCI\\VEN_10DE".into(), irq::Settings { msi: Some(true), priority: 3, cpus: 64 })] };
         let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
         assert_eq!(back.version, "617.42");
         assert!(back.ddu && !back.official);
         assert_eq!(back.irq, j.irq);
+        assert_eq!(back.components, j.components);
+        assert!(back.mpo && back.restore_wu);
+        let mut unchecked = j.clone();
+        unchecked.mpo=false;
+        unchecked.mpo_before=Some(MpoState {value:None});
+        let back:Job=serde_json::from_slice(&serde_json::to_vec(&unchecked).unwrap()).unwrap();
+        assert!(!back.mpo && back.mpo_before==Some(MpoState {value:None}));
         // A job saved by 0.2.0 has no "irq": it must still load after the restart.
         let mut old = serde_json::to_value(&j).unwrap();
-        old.as_object_mut().unwrap().remove("irq");
+        for field in ["irq","components","restore_wu","mpo_before"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
         assert!(serde_json::from_value::<Job>(old).unwrap().irq.is_empty());
     }
 

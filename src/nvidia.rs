@@ -327,7 +327,39 @@ fn parts(extras: &[&str], official: bool) -> String {
 
 /// Is this folder fully extracted, with exactly these parts?
 pub fn is_ready(out: &Path, extras: &[&str], official: bool) -> bool {
-    out.join("setup.exe").exists() && std::fs::read_to_string(ready_file(out)).is_ok_and(|s| s == parts(extras, official))
+    std::fs::read_to_string(ready_file(out)).is_ok_and(|s| s == parts(extras, official))
+        && validate_parts(out, extras, official).is_ok()
+}
+
+fn validate_parts(out: &Path, extras: &[&str], official: bool) -> Result<(), String> {
+    for file in ["setup.exe", "setup.cfg", "Display.Driver/DisplayDriver.nvi"] {
+        if !out.join(file).is_file() {
+            return Err(format!("Missing {file}"));
+        }
+    }
+    if !out.join("NVI2").is_dir() { return Err("Missing NVI2".into()); }
+    if official { return Ok(()); }
+    for &extra in extras {
+        if !OPTIONAL.iter().any(|c| c.dir == extra) { return Err(format!("Unknown component: {extra}")); }
+        if !out.join(extra).join(format!("{extra}.nvi")).is_file() { return Err(format!("Missing {extra}.nvi")); }
+    }
+    let runtime = out.join("MSVCRT");
+    if extras.contains(&"PhysX") && !std::fs::read_dir(&runtime).is_ok_and(|mut files|
+        files.any(|e| e.is_ok_and(|f| f.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("nvi"))))) {
+        return Err("PhysX: missing MSVCRT".into());
+    }
+    for entry in std::fs::read_dir(out).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let dir = name.to_string_lossy();
+        if entry.path().is_dir() && !matches!(&*dir, "Display.Driver" | "NVI2" | "NvApp")
+            && !(dir == "MSVCRT" && extras.contains(&"PhysX")) && !extras.contains(&dir.as_ref()) {
+            return Err(format!("Unexpected component: {dir}"));
+        }
+    }
+    // NVIDIA App's license texts are required by setup.cfg, its installer is not.
+    if out.join("NvApp/NvApp.nvi").exists() { return Err("Unexpected NVIDIA App".into()); }
+    Ok(())
 }
 
 /// Extract `pkg` into `out` (recreated from scratch). Official: the whole package, as NVIDIA
@@ -365,17 +397,7 @@ pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Resul
     if !st.status.success() {
         return Err(format!("tar: {}", String::from_utf8_lossy(&st.stderr).trim()));
     }
-    for must in ["setup.exe", "setup.cfg", "Display.Driver/DisplayDriver.nvi", "NVI2"] {
-        if !out.join(must).exists() {
-            return Err(format!("{} {must}", l("В пакете нет", "The package has no")));
-        }
-    }
-    // Never ship a manifest for NVIDIA App or telemetry, whatever tar did.
-    for bad in ["NvApp/NvApp.nvi", "NvTelemetry"].iter().filter(|_| !official) {
-        if out.join(bad).exists() {
-            return Err(format!("unexpected {bad} in the prepared folder"));
-        }
-    }
+    validate_parts(out, extras, official)?;
     if !official {
         no_installer_ads(&out.join("NVI2").join("presentations.cfg"))?;
     }
@@ -486,7 +508,15 @@ mod tests {
         std::fs::write(out.join("setup.exe"), b"x").unwrap();
         assert!(!is_ready(&out, &[], false)); // extraction was cut off
         std::fs::write(ready_file(&out), parts(&["PhysX", "HDAudio"], false)).unwrap();
+        assert!(!is_ready(&out, &["HDAudio", "PhysX"], false));
+        for file in ["setup.cfg", "Display.Driver/DisplayDriver.nvi", "NVI2/file", "HDAudio/HDAudio.nvi", "PhysX/PhysX.nvi", "MSVCRT/runtime.nvi"] {
+            let path=out.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path,b"fixture").unwrap();
+        }
         assert!(is_ready(&out, &["HDAudio", "PhysX"], false));
+        std::fs::create_dir(out.join("ShadowPlay")).unwrap();
+        assert!(!is_ready(&out, &["HDAudio", "PhysX"], false));
         assert!(!is_ready(&out, &["HDAudio"], false));
         assert!(ready_file(&out).ends_with("617.42-optimized.ok"));
         std::fs::remove_dir_all(&root).unwrap();
@@ -524,7 +554,8 @@ mod tests {
     #[test]
     fn prepare_real_package() {
         let Ok(pkg) = std::env::var("FERROTUNE_NV_PKG") else { return };
-        let out = std::env::temp_dir().join("ferrotune-nv-test");
+        let out = std::env::temp_dir().join(format!("ferrotune-nv-test-{}", std::process::id()));
+        assert!(!out.exists());
         let size = prepare(Path::new(&pkg), &out, &["HDAudio"], false).unwrap();
         assert!(out.join("HDAudio/HDAudio.nvi").exists());
         assert!(!out.join("PhysX").exists());
@@ -533,6 +564,12 @@ mod tests {
         let cfg = std::fs::read_to_string(out.join("NVI2/presentations.cfg")).unwrap();
         assert!(!cfg.contains("http") && cfg.contains("ProgressPresentationUrl"), "{cfg}");
         assert!(size > 1 << 30);
+        assert!(is_ready(&out, &["HDAudio"], false));
+        let all=["PhysX","HDAudio","NvDLISR","NVPCF"];
+        prepare(Path::new(&pkg), &out, &all, false).unwrap();
+        assert!(is_ready(&out, &all, false));
+        assert!(!is_ready(&out, &[], false));
+        std::fs::remove_file(ready_file(&out)).unwrap();
         std::fs::remove_dir_all(&out).unwrap();
     }
 }

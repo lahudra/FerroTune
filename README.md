@@ -9,6 +9,14 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 > Бесплатный оптимизатор Windows с открытым кодом. Для твиков Windows есть журнал и откат.
 > Для возврата удалённых приложений может потребоваться переустановка. Сама программа ничего не меняет без твоего нажатия. Интерфейс на русском и английском.
 
+## Огромная благодарность FR33THY, FPSHEAVEN и Chris Titus Tech (WinUtil)
+
+Спасибо за то, что делитесь опытом, инструментами и результатами своей работы. Ваш вклад помог создать FerroTune.
+
+- **[FR33THY](https://www.youtube.com/fr33thy)** — за работу над настройками питания и пробуждения устройств.
+- **FPSHEAVEN** — за четыре схемы питания, вошедшие в FerroTune под названиями Performance, 2026, 2026 AMD и 2026 Intel.
+- **[Chris Titus Tech · WinUtil](https://github.com/ChrisTitusTech/winutil)** — за открытые реализации настроек Windows и идеи для FerroTune.
+
 ## What it does
 
 - **Optimize in one click.** Turns on the safe tweaks that fit your hardware: diagnostic data policies, Edge
@@ -31,15 +39,18 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
   Xbox Game Bar, TCUI and Identity Provider are separate opt-ins. Removing the Xbox app alone leaves its
   independent packages installed. Review dependency warnings before selecting these items. Removal affects
   the current profile and provisioning for future profiles. Other users keep their registrations.
+  FerroTune checks both scopes again after removal and reports remaining package data folders and
+  other users' registrations. Personal files and synced OneDrive folders are left alone.
   Reinstall links require Store access. Store re-registration requires retained package files.
   Neither method restores deleted app data or the original provisioning state.
 - **Uninstaller.** The standalone tab lists Win32 and removable Store apps. Standard uninstall runs
   the vendor uninstaller, MSI or Windows package removal, then scans using the original registration.
-  Force skips the uninstaller and opens a review for damaged Win32 installations, including missing
-  uninstallers. Cancel stops scanning or the rest of a batch after the active installer returns.
+  Review registry entries, services and tasks first. Continue to scan files and shortcuts even if
+  no registry items were selected. For a damaged Win32 installation, tick the option to skip its
+  uninstaller. Cancel stops scanning or the rest of a batch after the active installer returns.
   The scan checks install and profile directories, shortcuts, services, tasks and both registry views
   (Uninstall, Run, App Paths, COM servers and association commands), including readable loaded users.
-  Select confirmed items individually. Name matches, other profiles, shared components, MSI internals,
+  Select confirmed items individually or together. Name matches, other profiles, shared components, MSI internals,
   services, tasks and potential user data remain protected. Folder quarantine refuses reparse points.
   Run with `--no-elevate` for per-user Win32 cleanup and with elevation for machine installs.
   Quarantine renames files in place and saves registry values under `SOFTWARE\FerroTune\UninstallQuarantine`.
@@ -71,21 +82,27 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner) compares per-core Curve Optimizer settings on Ryzen 7000. Each search step measures the previous and proposed offsets with other cores at CO 0. A repeatable slowdown beyond the adaptive threshold stops that core for confirmation. After excluding instability and large throughput losses, it prioritizes single-thread speed, all-thread speed, work per joule when available, then stability margin. Select a core to see median rates and the thresholds estimated from repeated runs. The full profile undergoes stability and performance checks before recommendation.
 - **Intel diagnostics.** Core identification and built-in stress tests with WHEA monitoring. Voltage control is unavailable.
 - **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo verifies the original values and removes settings that were absent before applying the tweak. Reconnect unavailable devices and retry incomplete restores.
-- **Power plans.** This tab lists Windows and user plans by GUID alongside the original FerroTune plan
-  and four bundled presets (Performance, 2026 AMD, 2026 Intel, 2026). These four are user-supplied
-  FPSHeaven exports with FerroTune display names. Select one to import and activate it. The original
-  FerroTune plan inherits sleep and display settings at creation. Imported presets carry their own values.
+- **Power plans.** The EXE includes Performance, 2026 AMD, 2026 Intel, 2026 and Balanced Performance
+  (the Ryzen 7500F Pro export). The original FerroTune plan is built locally from the active scheme.
+  All six work offline. Built-ins use fixed GUIDs to avoid duplicate installations. New plans inherit
+  sleep and screen timeouts on AC and battery. Existing user plans keep their individual settings.
+  Import a .pow without activating it. Open the row menu to export an installed plan or rename a custom
+  plan. Deletion requires confirmation and excludes system, built-in, active and previous restore plans.
   Restore switches back to the previous plan and keeps imported plans available for reuse.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the
   official package from NVIDIA's servers, optionally stripped of NVIDIA App, telemetry and overlay, and a clean
-  install with Display Driver Uninstaller.
-- **NVIDIA Panel.** Apply or undo the embedded FerroTune-Global.nip preset
-  (90 DWORDs and two Unicode strings). The source export has no executable binding. FerroTune targets
-  the active global NVIDIA profile via [NVAPI DRS](https://github.com/NVIDIA/nvapi). No external Inspector
-  installation is needed. The panel reports settings rejected by the driver. Supported changes are checked before and after
-  saving. Undo restores recorded overrides or inheritance. The [comparison](docs-cs2.csv) documents
+  install with Display Driver Uninstaller. The optimized installer checks the chosen components
+  before cleanup and again before setup. MPO, HDCP, Ansel and HD Audio tweaks are opt-in.
+  With MPO unchecked, FerroTune restores the pre-install Windows setting, including an absent value.
+  A Windows Update driver restriction enabled for the install is reverted when setup finishes.
+- **NVIDIA Panel.** Apply the original embedded FerroTune-Global.nip (90 DWORDs and two Unicode strings)
+  to the active global profile. FerroTune bundles [NVIDIA Profile Inspector 3.0.2.1](https://github.com/Orbmu2k/nvidiaProfileInspector/releases/tag/v3.0.2.1)
+  ([MIT license](assets/nvidia/Inspector-LICENSE.txt)) and runs a silent merge only when requested.
+  FerroTune saves previous overrides before import and reads each setting back via NVAPI DRS.
+  A successful Inspector exit alone does not verify all settings. Undo restores recorded overrides
+  or inheritance. The [comparison](docs-cs2.csv) documents
   the earlier experimental selection, superseded by the full preset. Settings may affect power and image quality.
   No FPS or latency benefit has been measured. Alternate baseline and modified runs of the same demo at
   fixed resolution, game build and driver after warm-up. Capture at least five runs per setting and compare

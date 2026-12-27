@@ -659,13 +659,15 @@ fn setup_debloat(ui: &AppWindow) {
             std::thread::spawn(move || {
                 let mut errors = Vec::new();
                 let mut done = 0;
+                let mut notes = Vec::new();
                 let total = picked.len() + onedrive as usize;
                 for (i, pfn) in picked.into_iter().zip(pfns) {
                     let a = &debloat::APPS[i];
                     let text = format!("{} {}…", l("Удаляю", "Removing"), l(a.title_ru, a.title_en));
                     let _ = weak.upgrade_in_event_loop(move |ui| ui.set_deb_status(text.into()));
                     match debloat::remove(a) {
-                        Ok(()) => {
+                        Ok(note) => {
+                            if !note.trim().is_empty() { notes.push(note.trim().to_owned()); }
                             done += 1;
                             if let Some(p) = pfn {
                                 debloat::remember_removed(a, &p);
@@ -681,7 +683,10 @@ fn setup_debloat(ui: &AppWindow) {
                         Err(e) => errors.push(e),
                     }
                 }
-                let msg = if errors.is_empty() {
+                let msg = if !notes.is_empty() {
+                    notes.extend(errors);
+                    format!("{} {done}/{total} · {} {}", l("Удалено", "Removed"), l("Остались данные или нужна проверка.", "Data remains or needs verification."), notes.join(" | "))
+                } else if errors.is_empty() {
                     format!("✓ {} {done}. {}", l("Удалено:", "Removed:"), l("Вернуть можно кнопкой «Вернуть» внизу списка.", "Bring any back with Restore at the bottom of the list."))
                 } else {
                     format!("{} {done}/{total} · {}", l("Удалено", "Removed"), errors.join(" | "))
