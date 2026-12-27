@@ -41,7 +41,9 @@ mod svc;
 mod sys;
 mod timer;
 mod testmem;
+mod drs;
 mod tools_page;
+mod uninstall;
 mod trust;
 mod tweaks;
 
@@ -351,8 +353,10 @@ fn main() -> Result<(), slint::PlatformError> {
     safety::setup(&ui);
     cotuner_page::setup(&ui, hw.cores as usize);
     nvidia_page::setup(&ui, &hw);
+    drs::setup(&ui);
     amd_page::setup(&ui, &hw);
     tools_page::setup(&ui, &hw);
+    uninstall::setup(&ui);
     reserve_page::setup(&ui);
     latency_page::setup(&ui);
     fan::setup(&ui, &hw);

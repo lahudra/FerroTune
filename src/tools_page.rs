@@ -526,7 +526,8 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
         ui.set_deb_status(if done.is_empty() { l("Ищу установленные приложения…", "Looking for installed apps…").into() } else { done.as_str().into() });
     }
     std::thread::spawn(move || {
-        let found = debloat::installed();
+        let mut scope = String::new();
+        let found = debloat::inventory().map(|(rows, info)| { scope = info; rows });
         let gone = found.as_ref().map(|f| debloat::removed(f)).unwrap_or_default();
         let onedrive = debloat::onedrive_installed();
         let _ = weak.upgrade_in_event_loop(move |ui| {
@@ -566,7 +567,6 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
                     DEB_SIZE.with(|m| *m.borrow_mut() = found.iter().map(|f| (f.idx as i32, f.bytes)).collect());
                     let pfns: std::collections::HashMap<usize, String> = found.iter().filter_map(|f| f.pfn.clone().map(|p| (f.idx, p))).collect();
                     DEB_PFN.with(|m| *m.borrow_mut() = pfns);
-                    let n = rows.len();
                     ui.set_deb_rows(ModelRc::new(VecModel::from(rows)));
                     ui.set_deb_gone(ModelRc::new(VecModel::from(
                         gone.iter()
@@ -578,7 +578,7 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
                     )));
                     DEB_GONE.with(|g| *g.borrow_mut() = gone.into_iter().map(|(_, p)| p).collect());
                     deb_summary(&ui);
-                    ui.set_deb_status(if !done.is_empty() { done.into() } else if n == 0 && !onedrive { l("Мусора не найдено", "No bloat found").into() } else { SharedString::new() });
+                    ui.set_deb_status(if !done.is_empty() { done.into() } else { scope.into() });
                 }
                 Err(e) => ui.set_deb_status(e.into()),
             }
@@ -591,6 +591,8 @@ thread_local! {
 }
 
 fn setup_debloat(ui: &AppWindow) {
+    let weak=ui.as_weak();
+    ui.on_deb_rescan(move ||deb_scan(weak.clone(),String::new()));
     {
         let weak = ui.as_weak();
         ui.on_deb_toggle(move |i| {
@@ -608,6 +610,7 @@ fn setup_debloat(ui: &AppWindow) {
         ui.on_deb_group(move |g| {
             let ui = weak.unwrap();
             let rows = ui.get_deb_rows();
+            if g == debloat::Group::Maybe as i32 { return; }
             let all_on = rows.iter().filter(|r| r.group == g).all(|r| r.on);
             for i in 0..rows.row_count() {
                 let mut r = rows.row_data(i).unwrap();
@@ -627,6 +630,10 @@ fn setup_debloat(ui: &AppWindow) {
                 if let Err(e) = debloat::open_store(&pfn) {
                     ui.set_deb_status(e.into());
                 } else {
+                    if pfn.starts_with("Microsoft.WindowsStore_") {
+                        deb_scan(weak.clone(),l("Проверяю регистрацию Store","Checking Store registration").into());
+                        return;
+                    }
                     ui.set_deb_status(l("Открыл приложение в Microsoft Store: нажми там «Получить». Список здесь обновится при следующем запуске FerroTune.", "Opened the app in the Microsoft Store: press Get there. This list updates the next time FerroTune starts.").into());
                 }
             }
@@ -637,6 +644,11 @@ fn setup_debloat(ui: &AppWindow) {
         ui.on_deb_run(move || {
             let ui = weak.unwrap();
             let picked: Vec<usize> = ui.get_deb_rows().iter().filter(|r| r.on).map(|r| r.idx as usize).collect();
+            if ui.get_deb_busy() || ui.get_uninstall_busy(){return}
+            if picked.len()>1 && picked.iter().any(|&i|debloat::APPS[i].name=="Microsoft.WindowsStore") {
+                ui.set_deb_status(l("Выбери Microsoft Store отдельно: магазин нужен для возврата приложений.","Select Microsoft Store separately. Restoring apps requires it.").into());
+                return;
+            }
             let pfns: Vec<Option<String>> = DEB_PFN.with(|m| picked.iter().map(|i| m.borrow().get(i).cloned()).collect());
             let onedrive = ui.get_deb_onedrive() && ui.get_deb_onedrive_on();
             if picked.is_empty() && !onedrive {

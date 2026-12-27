@@ -131,8 +131,14 @@ pub fn catalog() -> Vec<Tweak> {
                 }
             }
         }
+        if t.id == "services_trim" && matches!(svc::get("RetailDemo"), Ok(None)) {
+            t.svc.clear();
+        }
         crate::special::adjust(t);
     }
+    let journal=Journal::default();
+    list.retain(|t| (t.id != "services_trim" || !t.svc.is_empty() || journal.has(&t.id))
+        && (t.special.as_deref()!=Some("defender") || journal.has(&t.id)));
     list
 }
 
@@ -154,6 +160,7 @@ impl Tweak {
                 "desktop" => (!hw.laptop, l("только для ПК", "desktops only")),
                 "laptop" => (hw.laptop, l("только для ноутбуков", "laptops only")),
                 "nvidia" => (hw.has_gpu(Vendor::Nvidia), l("нужна видеокарта NVIDIA", "needs an NVIDIA GPU")),
+                "amd_experience" => (hw.has_gpu(Vendor::Amd) && matches!(svc::get("AUEPLauncher"), Ok(Some(_))),l("Нужна служба AMD User Experience и видеокарта Radeon","Requires AMD User Experience and a Radeon GPU")),
                 "amd_cpu" => (hw.cpu_vendor == Vendor::Amd, l("нужен процессор AMD", "needs an AMD CPU")),
                 // Someone may have switched it on by other means: leave the way to switch it off.
                 "cores6" => (hw.cores > 4 || status(self) == Status::Applied, l("на 4 ядрах и меньше Windows может подвисать при скачивании", "with 4 cores or fewer Windows may freeze during downloads")),
@@ -175,6 +182,12 @@ pub enum Status {
     Partial,
 }
 
+fn legacy_service(id: &str, name: &str) -> bool {
+    (id=="services_manual" && name=="StorSvc") || id == "services_trim" && matches!(name, "WerSvc" | "dmwappushservice" | "DPS" | "WdiServiceHost"
+        | "WdiSystemHost" | "diagnosticshub.standardcollector.service" | "TrkWks" | "PcaSvc"
+        | "WpcMonSvc" | "CscService" | "PhoneSvc" | "Fax")
+}
+
 fn reg_matches(op: &RegOp) -> bool {
     let cur = reg::read(op.hive, &op.path, &op.name);
     cur == op.value
@@ -183,22 +196,23 @@ fn reg_matches(op: &RegOp) -> bool {
         || crate::special::value_ok(op, cur.as_ref())
 }
 
-fn svc_matches(op: &SvcOp) -> bool {
-    match svc::get(&op.name) {
+fn svc_matches(op: &SvcOp) -> Option<bool> {
+    Some(match svc::get(&op.name) {
         // Switched off completely is more than "only when needed".
         Ok(Some(s)) => s == op.start || (op.start == Start::Manual && s == Start::Disabled),
-        // Not installed on this PC: nothing to do, counts as done.
-        Ok(None) => true,
+        Ok(None) => return None,
         Err(_) => false,
-    }
+    })
 }
 
 pub fn status(t: &Tweak) -> Status {
+    if t.id=="services_trim" && t.svc.is_empty(){return Status::Partial;}
     if let Some(st) = crate::special::status(t) {
         return st;
     }
     let checks: Vec<bool> =
-        t.reg.iter().filter(|op| !op.extra).map(reg_matches).chain(t.svc.iter().filter(|op| !op.extra).map(svc_matches)).collect();
+        t.reg.iter().filter(|op| !op.extra).map(reg_matches).chain(t.svc.iter().filter(|op| !op.extra).filter_map(svc_matches)).collect();
+    if checks.is_empty() && t.reg.is_empty() && !t.svc.is_empty() { return Status::NotApplied; }
     if checks.iter().all(|&b| b) {
         Status::Applied
     } else if checks.iter().any(|&b| b) {
@@ -244,12 +258,12 @@ impl Default for Journal {
 }
 
 impl Journal {
-    fn usb_entry(&self) -> Result<Option<Entry>, String> {
+    fn checked_entry(&self,id:&str) -> Result<Option<Entry>, String> {
         let Some(key) = reg::Key::open(self.hive, &self.path, false)? else { return Ok(None) };
-        match key.exact("usb_power")? {
+        match key.exact(id)? {
             None => Ok(None),
             Some(Value::Sz(s)) => serde_json::from_str(&s).map(Some).map_err(|e| e.to_string()),
-            _ => Err("Invalid USB journal".into()),
+            _ => Err("Invalid tweak journal".into()),
         }
     }
 
@@ -317,10 +331,10 @@ fn snapshot(t: &Tweak) -> Result<Entry, String> {
             path: op.path.clone(),
             name: op.name.clone(),
             key_existed: reg::key_exists(op.hive, &op.path),
-            old: if t.special.as_deref() == Some("usbpower") {
+            old: if t.special.as_deref() == Some("usbpower") || t.id=="telemetry" {
                 match reg::Key::open(op.hive, &op.path, false)? {
                     Some(key) => key.exact(&op.name)?,
-                    None if op.hive == Hive::Hklm => return Err(op.path.clone()),
+                    None if t.id=="usb_power" && op.hive == Hive::Hklm => return Err(op.path.clone()),
                     None => None,
                 }
             } else { reg::read(op.hive, &op.path, &op.name) },
@@ -337,7 +351,9 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
     let mut errors = Vec::new();
     for p in &e.reg {
         // Only restore what this tweak declares (journal tampering guard).
-        if !t.reg.iter().any(|op| op.hive == p.hive && (op.path == p.path || t.id == "usb_power" && op.path.eq_ignore_ascii_case(&p.path)) && op.name == p.name) {
+        let legacy_policy = t.id == "telemetry" && p.hive == Hive::Hklm && p.name == "AllowTelemetry"
+            && p.path == r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection";
+        if !legacy_policy && !t.reg.iter().any(|op| op.hive == p.hive && (op.path == p.path || t.id == "usb_power" && op.path.eq_ignore_ascii_case(&p.path)) && op.name == p.name) {
             if matches!(t.special.as_deref(), Some("nicpower" | "nicflow" | "nicmod" | "usbpower")) {
                 errors.push(format!("{}: {} ({})", crate::sys::l(
                     "Устройство или параметр недоступны. Повторите откат после подключения",
@@ -346,7 +362,7 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
             }
             continue;
         }
-        let result = if t.special.as_deref() == Some("usbpower") {
+        let result = if t.special.as_deref() == Some("usbpower") || t.id=="telemetry" {
             restore_usb(p)
         } else {
             reg::write(p.hive, &p.path, &p.name, p.old.as_ref())
@@ -359,10 +375,11 @@ fn restore(t: &Tweak, e: &Entry) -> Vec<String> {
         }
     }
     for p in &e.svc {
-        if !t.svc.iter().any(|op| op.name == p.name) {
+        if !(t.id=="services_trim" && p.name=="RetailDemo") && !legacy_service(&t.id, &p.name) && !t.svc.iter().any(|op| op.name == p.name) {
             continue;
         }
         if let Some(old) = p.old {
+            if matches!(svc::get(&p.name),Ok(Some(now)) if now==old){continue}
             if let Err(err) = svc::set(&p.name, old) {
                 errors.push(err);
             }
@@ -387,12 +404,16 @@ fn restore_usb(p: &RegPrior) -> Result<(), String> {
 
 fn write_target(t: &Tweak) -> Result<(), String> {
     for op in &t.reg {
+        if t.id == "telemetry" && reg_matches(op) {continue}
         reg::write(op.hive, &op.path, &op.name, op.value.as_ref())?;
+        if t.id=="telemetry" && !reg_matches(op){return Err(format!("{}: {}",op.path,op.name));}
     }
     for op in &t.svc {
         // Never turn a service someone disabled back to manual.
-        if !svc_matches(op) {
+        if let Some(current) = svc::get(&op.name)? {
+            if current==op.start || (current==Start::Disabled && op.start==Start::Manual) {continue}
             svc::set(&op.name, op.start)?;
+            if svc::get(&op.name)? != Some(op.start){return Err(op.name.clone());}
         }
     }
     Ok(())
@@ -400,10 +421,19 @@ fn write_target(t: &Tweak) -> Result<(), String> {
 
 /// Apply a tweak. Saves the previous state first; on any failure rolls back.
 pub fn apply(t: &Tweak, j: &Journal) -> Result<(), String> {
+    if t.id=="services_trim" && t.svc.iter().all(|op|matches!(svc::get(&op.name),Ok(None))) {
+        return Err(crate::sys::l("Служба отсутствует. Доступен только откат.","Service missing. Undo only.").into());
+    }
+    if t.special.as_deref()==Some("defender") {
+        return Err(crate::sys::l("Отключение защиты Windows заблокировано","Windows security changes are blocked").into());
+    }
+    if t.id=="amd_experience" && !matches!(svc::get("AUEPLauncher")?,Some(Start::Manual|Start::Automatic|Start::AutomaticDelayed|Start::Disabled)){
+        return Err("Unsupported AMD service configuration".into());
+    }
     crate::special::before_apply(t)?;
     // Re-applying keeps the original snapshot, so undo still returns to the real "before".
     let now = snapshot(t)?;
-    let prior = if t.id == "usb_power" { j.usb_entry()? } else { j.load(&t.id) };
+    let prior = j.checked_entry(&t.id)?;
     match prior.as_ref() {
         Some(old) => {
             let mut e = old.clone();
@@ -451,7 +481,11 @@ fn is_one_off(id: &str) -> bool {
 /// Undo a tweak: exact restore from the journal, or catalog defaults if there is none.
 pub fn undo(t: &Tweak, j: &Journal) -> Result<(), String> {
     crate::special::before_undo(t)?;
-    let prior = if t.id == "usb_power" { j.usb_entry()? } else { j.load(&t.id) };
+    let prior = j.checked_entry(&t.id)?;
+    if t.special.as_deref()==Some("defender") && prior.is_none(){return Err("Missing original settings".into())}
+    if matches!(t.id.as_str(), "amd_experience" | "telemetry" | "services_trim" | "services_manual" | "print_off") && prior.is_none() {
+        return Err(crate::sys::l("Нет исходных настроек для отката", "Original settings unavailable").into());
+    }
     let errors = match prior {
         Some(e) => restore(t, &e),
         // One-off tweaks (interrupts, driver keys) have no defaults: no journal entry means FerroTune
@@ -519,6 +553,23 @@ mod tests {
             svc: vec![],
             special: None,
             with: vec![],
+        }
+    }
+
+    #[test]
+    fn diagnostic_and_service_policy() {
+        assert!(legacy_service("services_manual","StorSvc"));
+        assert!(legacy_service("services_trim","DPS"));
+        let all=catalog();
+        let a=all.iter().find(|t|t.id=="amd_experience").unwrap();
+        assert!(!a.oneclick && a.svc.len()==1 && a.svc[0].name=="AUEPLauncher");
+        assert!(!legacy_service("print_off","DPS"));
+        for t in catalog() {
+            if t.id=="telemetry" {
+                assert_eq!(t.reg.iter().filter(|o|o.name=="AllowTelemetry").count(),1);
+                assert!(t.reg.iter().all(|o|o.same_as.is_empty()));
+            }
+            if matches!(t.id.as_str(),"services_manual"|"services_trim"|"print_off") {assert!(!t.oneclick);}
         }
     }
 
@@ -853,7 +904,7 @@ mod tests {
             }
             for op in &t.svc {
                 let now = svc::get(&op.name);
-                eprintln!("   {} svc {} = {:?} (want {:?})", if svc_matches(op) { "ok " } else { "-- " }, op.name, now, op.start);
+                eprintln!("   {} svc {} = {:?} (want {:?})", if svc_matches(op)==Some(true) { "ok " } else { "-- " }, op.name, now, op.start);
             }
         }
     }

@@ -35,7 +35,7 @@ pub enum Value {
 }
 
 impl Value {
-    fn encode(&self) -> (REG_VALUE_TYPE, Vec<u8>) {
+    pub(crate) fn encode(&self) -> (REG_VALUE_TYPE, Vec<u8>) {
         let wide_bytes = |s: &str| wide(s).iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>();
         match self {
             Value::Dword(v) => (REG_DWORD, v.to_le_bytes().to_vec()),
@@ -90,10 +90,19 @@ fn err(code: u32, what: &str) -> String {
 
 impl Key {
     pub fn open(hive: Hive, path: &str, write: bool) -> Result<Option<Key>, String> {
+        Self::open_raw(hive.raw(), path, if write { KEY_READ | KEY_WRITE } else { KEY_READ } | KEY_WOW64_64KEY)
+    }
+
+    // None selects loaded HKEY_USERS profiles for read-only inspection.
+    pub(crate) fn inspect(hive: Option<Hive>, path: &str, wow: bool) -> Result<Option<Key>, String> {
+        let view = if wow { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
+        Self::open_raw(hive.map_or(HKEY_USERS, Hive::raw), path, KEY_READ | view)
+    }
+
+    fn open_raw(root: HKEY, path: &str, sam: u32) -> Result<Option<Key>, String> {
         let mut h: HKEY = std::ptr::null_mut();
-        let sam = if write { KEY_READ | KEY_WRITE } else { KEY_READ } | KEY_WOW64_64KEY;
         let p = wide(path);
-        let r = unsafe { RegOpenKeyExW(hive.raw(), p.as_ptr(), 0, sam, &mut h) };
+        let r = unsafe { RegOpenKeyExW(root, p.as_ptr(), 0, sam, &mut h) };
         match r {
             ERROR_SUCCESS => Ok(Some(Key(h))),
             ERROR_FILE_NOT_FOUND => Ok(None),

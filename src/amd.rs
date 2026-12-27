@@ -1,6 +1,6 @@
 //! AMD Radeon driver: the recommended AMD Software (Adrenalin) version per GPU family, downloaded from
 //! AMD's own servers, checked for AMD's signature and installed through AMD's installer window.
-//! Nothing is redistributed or modified.
+//! Optional staging keeps original driver folders and exports the active INF.
 
 use std::path::{Path, PathBuf};
 
@@ -163,6 +163,85 @@ pub fn download(root: &Path, version: &str, progress: impl FnMut(u64, u64) -> bo
     Ok(dest)
 }
 
+fn package_part(path:&str,audio:bool)->bool {
+    let lower=path.to_ascii_lowercase();
+    if lower.contains(':') || lower.contains('\\') || lower.starts_with('/') || lower.split('/').any(|s|s==".." || s.ends_with('.') && s!="." || s.ends_with(' ')) {
+        return false
+    }
+    let path=lower.strip_prefix("./").unwrap_or(&lower);
+    path.starts_with("packages/drivers/display/") || audio && path.starts_with("packages/drivers/audio/")
+}
+
+// Keep complete signed driver directories and let Windows decide which INFs match.
+pub fn prepare_driver(exe:&Path,audio:bool)->Result<String,String>{
+    use std::os::windows::process::CommandExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    let root=work_root()?;
+    trust::admin_only(&root)?;
+    trust::admin_only(exe)?;
+    let locked=std::fs::OpenOptions::new().read(true).share_mode(1).open(exe).map_err(|e|e.to_string())?;
+    signed_by_amd(exe)?;
+    let token=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
+    let dir=root.join(format!("driver-{token}"));
+    std::fs::create_dir(&dir).map_err(|e|e.to_string())?;
+    trust::admin_only(&dir)?;
+    let tar=||{
+        let mut c=std::process::Command::new(crate::nvidia::system_tool("tar.exe"));
+        c.creation_flags(0x08000000);
+        c
+    };
+    let listing=tar().arg("-tf").arg(exe).output().map_err(|e|e.to_string())?;
+    if !listing.status.success(){return Err("Unsupported AMD archive".into())}
+    let files=std::str::from_utf8(&listing.stdout).map_err(|e|e.to_string())?;
+    if files.lines().any(|path|path.contains([':', '\\']) || path.starts_with('/') || path.split('/').any(|s|s==".."||s.ends_with(' '))){
+        return Err("Unsafe archive path".into())
+    }
+    let mut folders=std::collections::BTreeSet::new();
+    for path in files.lines().filter(|path|package_part(path,audio)){
+        if path.to_ascii_lowercase().ends_with(".inf"){
+            folders.insert(path.split('/').take(if path.starts_with("./"){4}else{3}).collect::<Vec<_>>().join("/"));
+        }
+    }
+    if !folders.iter().any(|s|s.to_ascii_lowercase().ends_with("/display")){return Err("No AMD display INF".into())}
+    if !tar().arg("-xf").arg(exe).arg("-C").arg(&dir).args(&folders).status().map_err(|e|e.to_string())?.success(){
+        return Err("AMD extraction failed".into())
+    }
+    let out=dir.to_str().ok_or("Invalid path")?.replace('\'',"''");
+    let audit=crate::debloat::powershell(&format!(r#"
+        $ErrorActionPreference='Stop'
+        $root='{out}'
+        $gpu=@(Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ $_.DeviceClass -eq 'DISPLAY' -and $_.DeviceID -like 'PCI\VEN_1002*' }})
+        if ($gpu.Count -ne 1 -or $gpu[0].InfName -notmatch '^oem\d+\.inf$') {{throw 'Expected one AMD display adapter and an OEM driver'}}
+        $inf=@(Get-ChildItem -LiteralPath "$root\Packages\Drivers\Display" -Filter '*.inf' -File -Recurse)
+        if ($gpu[0].DeviceID -notmatch '^(PCI\\VEN_1002&DEV_[0-9a-f]{{4}})&') {{throw 'Invalid PCI hardware ID'}}
+        $hardware=$Matches[1]
+        $candidates=@($inf | Where-Object {{Select-String -LiteralPath $_.FullName -SimpleMatch $hardware -Quiet}})
+        if (!$candidates.Count) {{throw 'GPU hardware ID missing in INF'}}
+        foreach($pkg in $candidates) {{
+            if(!(Get-ChildItem -LiteralPath $pkg.DirectoryName -File -Filter '*.cat' | Where-Object {{(Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'Valid'}})) {{throw 'Missing valid driver catalog'}}
+        }}
+        $candidates.FullName | Set-Content "$root\matching-inf.txt"
+        $backup=New-Item -ItemType Directory -Path "$root\Previous"
+        $gpu[0]|Select-Object DeviceID,DriverVersion,InfName|ConvertTo-Json|Set-Content "$root\before.json"
+        & "$env:SystemRoot\System32\pnputil.exe" /export-driver $gpu[0].InfName $backup.FullName | Out-Null
+        if ($LASTEXITCODE -ne 0 -or !(Get-ChildItem $backup.FullName -Recurse -Filter '*.inf')) {{throw 'Driver export failed'}}
+        $gpu[0].DriverVersion
+    "#))?;
+    drop(locked);
+    crate::sys::open_url(&dir.join("Packages").join("Drivers").to_string_lossy());
+    Ok(format!("{} {} · {} {}",l("INF подготовлены. Установка вручную через диспетчер устройств. Резервная копия","INFs staged. Install via Device Manager. Backup"),audit.trim(),dir.display(),l("Выбери Previous для отката.","Select Previous to roll back.")))
+}
+
+#[test]
+fn driver_layout(){
+    assert!(package_part("Packages/Drivers/Display/WT6A_INF/a.inf",false));
+    assert!(!package_part("Packages/Drivers/Audio/x.inf",false));
+    assert!(package_part("Packages/Drivers/Audio/x.inf",true));
+    for p in ["Packages/Drivers/Display/../a","Setup.exe","Packages/Apps/Telemetry/app.exe","C:/Packages/Drivers/Display/x"] {
+        assert!(!package_part(p,true));
+    }
+}
+
 /// Start AMD's installer (its own window).
 pub fn launch(exe: &Path) -> Result<(), String> {
     std::process::Command::new(exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn().map(|_| ()).map_err(|e| e.to_string())
@@ -174,7 +253,9 @@ pub fn used_bytes(root: &Path) -> u64 {
 
 pub fn cleanup(root: &Path) -> Result<(), String> {
     for e in std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
-        std::fs::remove_file(e.path()).map_err(|e| e.to_string())?;
+        if e.file_type().map_err(|e| e.to_string())?.is_file() {
+            std::fs::remove_file(e.path()).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

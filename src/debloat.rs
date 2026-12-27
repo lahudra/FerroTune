@@ -1,8 +1,7 @@
 //! Remove preinstalled Store apps and OneDrive.
 //!
 //! Apps are removed for the current user and from the provisioned image (so new
-//! users do not get them). They can be installed again from the Microsoft Store.
-//! Xbox Game Bar (`XboxGamingOverlay`) is deliberately not in the list.
+//! users do not get them). Recovery depends on package availability.
 
 use std::process::Command;
 
@@ -138,12 +137,23 @@ pub const APPS: &[App] = &[
     app("Microsoft.PCManager", "Microsoft PC Manager", "Microsoft PC Manager", "Очистка и обслуживание ПК от Microsoft.", "Microsoft PC cleanup and maintenance tools.", Maybe),
     app("Microsoft.M365Companions", "Помощники Microsoft 365", "Microsoft 365 Companions", "Быстрый доступ к контактам, файлам и календарю Microsoft 365.", "Quick access to Microsoft 365 people, files and calendar.", Maybe),
     app("Microsoft.Windows.AIHub", "Центр ИИ Windows", "Windows AI Hub", "Компонент ИИ Windows. Удаление может повлиять на функции ИИ.", "Windows AI component. Removal may affect AI features.", Maybe),
+    app("Microsoft.WindowsCamera", "Камера", "Camera", "Без приложения «Камера» для съёмки потребуется другое приложение.", "Use another app to capture video.", Maybe),
+    app("Microsoft.WindowsCalculator", "Калькулятор", "Calculator", "Пропадут калькулятор и конвертеры Windows.", "Removes the calculator and unit converters.", Maybe),
+    app("Microsoft.WindowsTerminal", "Терминал Windows", "Windows Terminal", "Проверь другой терминал для PowerShell и CMD перед удалением.", "Check your alternative console host before removal.", Maybe),
+    app("Microsoft.Paint", "Paint", "Paint", "Потребуется другой редактор изображений.", "Choose another image editor.", Maybe),
+    app("Microsoft.Windows.Photos", "Фотографии", "Microsoft Photos", "Заранее выбери другой просмотрщик фотографий.", "Choose another photo viewer first.", Maybe),
+    app("Microsoft.ScreenSketch", "Ножницы", "Snipping Tool", "Может перестать работать Win+Shift+S и запись экрана.", "Win+Shift+S and screen recording may stop working.", Maybe),
+    app("Microsoft.WindowsNotepad", "Блокнот", "Notepad", "Понадобится другой редактор текстовых файлов.", "Choose another text editor.", Maybe),
+    app("Microsoft.WindowsStore", "Microsoft Store", "Microsoft Store", "Без магазина могут перестать работать обновление и возврат приложений. Восстановление может потребовать ремонта Windows.", "Store updates and app recovery may stop working. Windows repair may be required.", Maybe),
+    app("Microsoft.XboxGamingOverlay", "Xbox Game Bar", "Xbox Game Bar", "Отключит Win+G, игровые виджеты и запись клипов.", "Removes Win+G, gaming widgets and clips.", Maybe),
+    app("Microsoft.Xbox.TCUI", "Xbox TCUI", "Xbox TCUI", "Игры могут потерять диалоги приглашений и выбора учётной записи.", "Games may lose invite and account selection dialogs.", Maybe),
+    app("Microsoft.XboxIdentityProvider", "Поставщик удостоверений Xbox", "Xbox Identity Provider", "Вход в Xbox и игры с авторизацией Xbox может перестать работать.", "Xbox sign-in and games requiring it may stop working.", Maybe),
     app("Microsoft.GamingApp", "Xbox (приложение, Game Pass)", "Xbox app (Game Pass)", "Нужен для игр из Game Pass. Без Game Pass не нужен.", "Needed for Game Pass games. Not needed without Game Pass.", Maybe),
     app("Microsoft.XboxApp", "Xbox Console Companion", "Xbox Console Companion", "Старое приложение для консоли Xbox.", "Old Xbox console companion.", Maybe),
     app("Microsoft.XboxSpeechToTextOverlay", "Xbox: голос в текст", "Xbox speech-to-text", "Субтитры голосового чата в Game Bar.", "Voice chat captions in the Game Bar.", Maybe),
 ];
 
-fn powershell(script: &str) -> Result<String, String> {
+pub(crate) fn powershell(script: &str) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let out = Command::new(crate::nvidia::system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
@@ -209,12 +219,40 @@ pub struct Found {
 }
 
 /// Which entries of [`APPS`] are present (for this user or provisioned), with their size on disk.
+#[cfg(test)]
 pub fn installed() -> Result<Vec<Found>, String> {
+    inventory().map(|(rows,_)|rows)
+}
+
+pub fn inventory() -> Result<(Vec<Found>, String), String> {
     let json = powershell(
-        "$a = @(Get-AppxPackage | Where-Object { -not $_.NonRemovable } | Select-Object Name, @{n='Pfn';e={$_.PackageFamilyName}}, @{n='Dir';e={$_.InstallLocation}}); try { $a += @(Get-AppxProvisionedPackage -Online -ErrorAction Stop | Select-Object @{n='Name';e={$_.DisplayName}}) } catch {}; ConvertTo-Json -Compress -InputObject $a",
+        r#"
+        $ErrorActionPreference='Stop'
+        $names=@('Microsoft.GamingApp','Microsoft.XboxGamingOverlay','Microsoft.Xbox.TCUI','Microsoft.XboxIdentityProvider')
+        $user=@(Get-AppxPackage | Where-Object { -not $_.NonRemovable -and -not $_.IsFramework -and -not $_.IsResourcePackage } | Select-Object Name, @{n='Pfn';e={$_.PackageFamilyName}}, @{n='Dir';e={$_.InstallLocation}})
+        $image=@()
+        $other=$null
+        $count=$null
+        try {
+            $image=@(Get-AppxProvisionedPackage -Online | Select-Object @{n='Name';e={$_.DisplayName}})
+            $count=@($image|Where-Object Name -in $names).Count
+        } catch {}
+        try {
+            $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            $other=@(Get-AppxPackage -AllUsers | Where-Object Name -in $names | Where-Object {
+                @($_.PackageUserInformation | Where-Object { $_.InstallState -eq 'Installed' -and $_.UserSecurityId.ToString() -ne $sid }).Count -gt 0
+            } | Select-Object -ExpandProperty Name -Unique).Count
+        } catch {}
+        ConvertTo-Json -Depth 4 -Compress -InputObject @{packages=@($user+$image);current=@($user|Where-Object Name -in $names).Count;other=$other;image=$count}
+        "#,
     )?;
-    let pkgs: Vec<Pkg> = serde_json::from_str(json.trim()).map_err(|e| format!("Appx list: {e}"))?;
-    Ok(identify(&pkgs))
+    #[derive(Deserialize)]
+    struct Inventory { packages:Vec<Pkg>, current:u32, other:Option<u32>, image:Option<u32> }
+    let data: Inventory = serde_json::from_str(json.trim()).map_err(|e| format!("Appx list: {e}"))?;
+    let count=|n:Option<u32>| n.map(|v|v.to_string()).unwrap_or_else(||"?".into());
+    let info=format!("Xbox · {} {} · {} {} · {} {}",l("профиль","current"),data.current,
+        l("другие","others"),count(data.other),l("новые","new"),count(data.image));
+    Ok((identify(&data.packages),info))
 }
 
 fn identify(pkgs: &[Pkg]) -> Vec<Found> {
@@ -269,12 +307,20 @@ pub fn open_store(pfn: &str) -> Result<(), String> {
     if !pfn.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
         return Err("bad package name".into());
     }
+    if pfn.starts_with("Microsoft.WindowsStore_") {
+        powershell(r#"$ErrorActionPreference='Stop'
+            $pkg=Get-AppxPackage -AllUsers -Name Microsoft.WindowsStore | Where-Object InstallLocation | Select-Object -First 1
+            if (!$pkg) {throw 'Store payload missing. Windows repair required.'}
+            Add-AppxPackage -Register (Join-Path $pkg.InstallLocation AppxManifest.xml) -DisableDevelopmentMode"#)?;
+        return Ok(());
+    }
     crate::sys::open_url(&format!("ms-windows-store://pdp/?PFN={pfn}"));
     Ok(())
 }
 
 /// Remove one app with its companion packages (current user + provisioned image).
 pub fn remove(a: &App) -> Result<(), String> {
+    if crate::sys::other_account() {return Err("Different profile".into())}
     let names = main_names(a.name).chain(companions(a.name).iter().copied()).map(|n| format!("'{}'", n.replace('\'', ""))).collect::<Vec<_>>().join(",");
     powershell(&format!(r#"
         $ErrorActionPreference = 'Stop'
@@ -282,6 +328,15 @@ pub fn remove(a: &App) -> Result<(), String> {
         $errors = @()
         try {{
             $provisioned = @(Get-AppxProvisionedPackage -Online)
+            if ($names -contains 'Microsoft.WindowsStore' -and $names.Count -gt 1) {{ throw 'Store must be selected separately' }}
+            $before = @(foreach ($n in $names) {{ Get-AppxPackage -Name $n | Select-Object -ExpandProperty PackageFullName }})
+            $blocked = @(foreach ($n in $names) {{ Get-AppxPackage -Name $n | Where-Object {{ $_.NonRemovable -or $_.IsFramework -or $_.IsResourcePackage }} }})
+            if ($blocked) {{throw ('Protected: ' + ($blocked.Name -join ', '))}}
+            $consumers = @(Get-AppxPackage | Where-Object {{ $_.PackageFullName -notin $before -and @($_.Dependencies | Where-Object {{ $_.PackageFullName -in $before }}).Count -gt 0 }})
+            if ($consumers) {{throw ('Dependencies: ' + ($consumers.Name -join ', '))}}
+            $log = 'HKLM:\SOFTWARE\FerroTune\AppRemoval'
+            if (!(Test-Path $log)) {{ New-Item -Path $log | Out-Null }}
+            New-ItemProperty -Path $log -Name ([guid]::NewGuid().ToString()) -PropertyType String -Value (@{{time=[DateTime]::UtcNow;targets=$names;user=$before;image=@($provisioned | Where-Object {{ $names -contains $_.DisplayName }} | ForEach-Object PackageName)}}|ConvertTo-Json -Compress) | Out-Null
             foreach ($n in $names) {{
                 foreach ($pkg in $provisioned) {{
                     if ($pkg.DisplayName -like $n) {{
@@ -402,11 +457,25 @@ mod tests {
     }
 
     #[test]
+    fn sensitive_apps_are_independent_opt_ins() {
+        for suffix in ["WindowsCamera","WindowsCalculator","WindowsTerminal","Paint","Windows.Photos","ScreenSketch",
+                       "WindowsNotepad","WindowsStore","XboxGamingOverlay","Xbox.TCUI","XboxIdentityProvider"] {
+            let name=format!("Microsoft.{suffix}");
+            let rows=identify(&[Pkg{name:name.clone(),pfn:None,dir:None}]);
+            assert_eq!(rows.len(),1);
+            let app=&APPS[rows[0].idx];
+            assert_eq!(app.name,name);
+            assert!(!app.default_on());
+            assert!(companions(app.name).is_empty());
+        }
+    }
+
+    #[test]
     fn catalog_sane() {
         for (i, a) in APPS.iter().enumerate() {
             assert!(!a.desc_ru.is_empty() && !a.desc_en.is_empty(), "{}", a.name);
             assert!(APPS.iter().skip(i + 1).all(|b| !like(a.name, b.name) && !like(b.name, a.name)), "overlap {}", a.name);
-            assert!(!a.name.to_lowercase().contains("xboxgamingoverlay") && !a.name.to_lowercase().contains("family"));
+            assert!(!a.name.to_lowercase().contains("family"));
         }
     }
 

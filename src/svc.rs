@@ -82,7 +82,7 @@ pub fn get(name: &str) -> Result<Option<Start>, String> {
         let start = (*cfg).dwStartType;
         Ok(Some(match start {
             SERVICE_AUTO_START => {
-                if delayed(&h) { Start::AutomaticDelayed } else { Start::Automatic }
+                if delayed(&h)? { Start::AutomaticDelayed } else { Start::Automatic }
             }
             SERVICE_DEMAND_START => Start::Manual,
             SERVICE_DISABLED => Start::Disabled,
@@ -91,17 +91,17 @@ pub fn get(name: &str) -> Result<Option<Start>, String> {
     }
 }
 
-unsafe fn delayed(h: &Handle) -> bool {
+unsafe fn delayed(h: &Handle) -> Result<bool,String> {
     let mut info = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: 0 };
     let mut need = 0u32;
-    QueryServiceConfig2W(
+    if QueryServiceConfig2W(
         h.0,
         SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
         &mut info as *mut _ as *mut u8,
         std::mem::size_of::<SERVICE_DELAYED_AUTO_START_INFO>() as u32,
         &mut need,
-    ) != 0
-        && info.fDelayedAutostart != 0
+    ) == 0 { return Err(format!("QueryServiceConfig2 error {}",GetLastError())); }
+    Ok(info.fDelayedAutostart != 0)
 }
 
 pub fn set(name: &str, start: Start) -> Result<(), String> {
@@ -132,7 +132,9 @@ pub fn set(name: &str, start: Start) -> Result<(), String> {
         }
         if raw == SERVICE_AUTO_START {
             let info = SERVICE_DELAYED_AUTO_START_INFO { fDelayedAutostart: delay as i32 };
-            ChangeServiceConfig2W(h.0, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info as *const _ as *const _);
+            if ChangeServiceConfig2W(h.0, SERVICE_CONFIG_DELAYED_AUTO_START_INFO, &info as *const _ as *const _) == 0 {
+                return Err(format!("{name}: ChangeServiceConfig2 error {}", GetLastError()));
+            }
         }
     }
     Ok(())

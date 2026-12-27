@@ -33,6 +33,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     // A discrete Radeon (RX ...) over integrated graphics.
     let Some(gpu) = hw.gpus.iter().filter(|g| g.vendor == Vendor::Amd).max_by_key(|g| amd::family(&g.name) != amd::Family::Other) else { return };
     let fam = amd::family(&gpu.name);
+    let mobile = hw.laptop || gpu.name.to_uppercase().ends_with("M");
     let installed = amd::installed_version();
     ui.set_am_gpu(gpu.name.clone().into());
     ui.set_am_installed(installed.clone().unwrap_or_else(|| gpu.driver.clone()).into());
@@ -87,6 +88,8 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
             let ui = weak.unwrap();
             let version = ui.get_am_version().to_string();
             let no_wu = ui.get_am_no_wu();
+            let slim = ui.get_am_slim();
+            let audio = ui.get_am_audio();
             cancel.store(false, Ordering::SeqCst);
             ui.set_am_busy(true);
             ui.set_am_progress(0.0);
@@ -115,6 +118,10 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                             })?
                         }
                     };
+                    if slim {
+                        if mobile || fam == amd::Family::Other {return Err("Use OEM setup for mobile or unknown GPUs".into())}
+                        return amd::prepare_driver(&pkg,audio);
+                    }
                     // Windows Update must not put its own Radeon driver over the chosen one.
                     if no_wu {
                         if let Some(t) = tweaks::catalog().into_iter().find(|t| t.id == "no_wu_drivers") {
@@ -125,8 +132,8 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                     }
                     amd::launch(&pkg)?;
                     Ok(l(
-                        "✓ Подпись AMD проверена, установщик AMD запущен в своём окне. Для чистой установки отметь в нём «Factory Reset».",
-                        "✓ AMD's signature verified, AMD's installer is running in its own window. For a clean install tick \"Factory Reset\" there.",
+                        "✓ Подпись AMD проверена, установщик AMD запущен в своём окне. Выбери тип установки в окне AMD.",
+                        "✓ AMD's signature verified, AMD's installer is running in its own window. Choose the installation type in AMD Setup.",
                     )
                     .into())
                 })();

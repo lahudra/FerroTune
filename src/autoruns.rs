@@ -96,7 +96,7 @@ pub fn image_of(raw: &str) -> Option<PathBuf> {
 }
 
 /// The program of a command line (full path) and its arguments.
-fn split_command(raw: &str) -> Option<(PathBuf, String)> {
+pub(crate) fn split_command(raw: &str) -> Option<(PathBuf, String)> {
     const EXT: &[&str] = &[".exe", ".sys", ".dll", ".com", ".scr", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".ps1", ".hta", ".cpl", ".pif"];
     let s = expand_env(raw.trim());
     let s = s.strip_prefix(r"\??\").unwrap_or(&s).to_string();
@@ -188,7 +188,7 @@ fn hosted_dll(args: &str) -> Option<PathBuf> {
 }
 
 /// The program a .lnk shortcut starts (from its LinkInfo block; None for shell items and Store apps).
-fn lnk_target(p: &Path) -> Option<PathBuf> {
+pub(crate) fn lnk_target(p: &Path) -> Option<PathBuf> {
     let b = std::fs::read(p).ok()?;
     let u16_at = |i: usize| b.get(i..i + 2).map(|x| u16::from_le_bytes([x[0], x[1]]) as usize);
     let u32_at = |i: usize| b.get(i..i + 4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]) as usize);
@@ -524,7 +524,7 @@ fn trigger_text(xml: &str) -> String {
     }
 }
 
-fn tasks() -> Vec<Item> {
+pub(crate) fn tasks() -> Vec<Item> {
     let root = win_dir().join(r"System32\Tasks");
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
@@ -593,7 +593,7 @@ fn set_task(path: &str, on: bool) -> Result<(), String> {
 const SERVICES: &str = r"SYSTEM\CurrentControlSet\Services";
 const SVC_NOTE: &str = r"SOFTWARE\FerroTune\StartupServices";
 
-fn services_and_drivers() -> Vec<Item> {
+pub(crate) fn services_and_drivers() -> Vec<Item> {
     let mut out = Vec::new();
     let Ok(Some(root)) = Key::open(Hive::Hklm, SERVICES, false) else { return out };
     for name in root.subkeys() {

@@ -30,14 +30,12 @@ common = true
 category = "privacy"
 level = "safe"
 restart = "reboot"
-title_en = "Disable telemetry"
-title_ru = "Отключить телеметрию"
-desc_en = "Turns off Connected User Experiences (DiagTrack), the advertising ID, tailored experiences, inking/typing data collection and feedback prompts."
-desc_ru = "Выключает службу телеметрии DiagTrack, рекламный ID, «персональные рекомендации», сбор данных ввода и рукописного текста, запросы отзывов."
+title_en = "Limit Windows diagnostics"
+title_ru = "Ограничить диагностику Windows"
+desc_en = "Disables DiagTrack and requests the minimum diagnostic level. Home and Pro retain required data. Also limits advertising ID, personalised offers, speech and input history. Scheduled tasks keep their current settings."
+desc_ru = "Отключает DiagTrack и запрашивает минимум диагностики. Home и Pro сохраняют обязательные данные. Ограничивает рекламный ID, персональные предложения и историю ввода. Состояние задач планировщика сохраняется."
 reg = [
-  # The group policy; the second place is the one older FerroTune versions and other tools write.
-  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 }, same_as = [{ hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 } }] },
-  { hive = "HKLM", path = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 }, extra = true },
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\DataCollection', name = "AllowTelemetry", value = { type = "Dword", data = 0 } },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo', name = "Enabled", value = { type = "Dword", data = 0 } },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Privacy', name = "TailoredExperiencesWithDiagnosticDataEnabled", value = { type = "Dword", data = 0 } },
   { hive = "HKCU", path = 'Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy', name = "HasAccepted", value = { type = "Dword", data = 0 }, absent_ok = true },
@@ -534,19 +532,19 @@ reg = [
 
 [[tweak]]
 id = "services_manual"
-oneclick = true
+oneclick = false
 tags = ["background"]
 category = "system"
-level = "safe"
+level = "advanced"
 restart = "reboot"
 title_en = "Set rarely used services to manual"
 title_ru = "Редкие службы — запуск вручную"
-desc_en = "Maps updates and Storage Service no longer start with Windows. They still start on demand when something needs them."
-desc_ru = "Службы обновления карт и хранилища больше не стартуют вместе с Windows. Если они понадобятся, Windows запустит их сама."
+desc_en = "Offline maps can start on demand. Keep the original startup for automatic map updates."
+desc_ru = "Карты запускаются по запросу. Для автоматических обновлений карт сохрани исходный запуск."
 svc = [
   { name = "MapsBroker", start = "Manual", undo = "AutomaticDelayed" },
-  { name = "StorSvc", start = "Manual", undo = "AutomaticDelayed" },
 ]
+
 
 [[tweak]]
 id = "hibernate_off"
@@ -567,36 +565,40 @@ reg = [
 
 [[tweak]]
 id = "services_trim"
-oneclick = true
-tags = ["background", "fps"]
+oneclick = false
+tags = ["background"]
 category = "system"
 level = "advanced"
 restart = "reboot"
-title_en = "Disable background Windows services"
-title_ru = "Отключить фоновые службы Windows"
-desc_en = "Error reporting, diagnostics and troubleshooters, link tracking, compatibility assistant, parental controls, Offline Files, retail demo, WAP push, fax and phone service stop running in the background. Lost: Windows troubleshooters, Family Safety limits, calls through Phone Link."
-desc_ru = "Перестают работать в фоне: отчёты об ошибках, диагностика и средства устранения неполадок, отслеживание ссылок, помощник совместимости, родительский контроль, автономные файлы, демо-режим магазина, WAP push, факс и служба телефона. Не будет: «Устранения неполадок» Windows, ограничений Family Safety и звонков через «Связь с телефоном»."
+title_en = "Disable retail demo service"
+title_ru = "Отключить службу демонстрации в магазине"
+desc_en = "Only for PCs outside retail demo mode. A stopped service already uses no CPU. Undo also restores services saved by older versions."
+desc_ru = "Только для ПК вне демонстрационного режима магазина. Остановленная служба уже не расходует процессорное время. Откат также вернёт службы, сохранённые старой версией."
 svc = [
-  { name = "WerSvc", start = "Disabled", undo = "Manual" },
-  { name = "dmwappushservice", start = "Disabled", undo = "Manual" },
-  { name = "DPS", start = "Disabled", undo = "Automatic" },
-  { name = "WdiServiceHost", start = "Disabled", undo = "Manual" },
-  { name = "WdiSystemHost", start = "Disabled", undo = "Manual" },
-  { name = "diagnosticshub.standardcollector.service", start = "Disabled", undo = "Manual" },
-  { name = "TrkWks", start = "Disabled", undo = "Automatic" },
-  { name = "PcaSvc", start = "Disabled", undo = "AutomaticDelayed" },
-  { name = "WpcMonSvc", start = "Disabled", undo = "Manual" },
-  { name = "CscService", start = "Disabled", undo = "Manual" },
   { name = "RetailDemo", start = "Disabled", undo = "Manual" },
-  { name = "PhoneSvc", start = "Disabled", undo = "Manual" },
-  { name = "Fax", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "amd_experience"
+oneclick = false
+tags = ["privacy", "background"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+requires = ["amd_experience"]
+title_ru = "Отключить сбор статистики AMD User Experience"
+title_en = "Disable AMD User Experience reporting"
+desc_ru = "Запрещает запуск AUEPLauncher после перезагрузки. Применяй только если не участвуешь в программе AMD. Не влияет на службы дисплея и Crash Defender."
+desc_en = "Disables AUEPLauncher on reboot. Use only if you opt out of AMD reporting. Leaves display services and Crash Defender alone."
+svc = [
+  { name = "AUEPLauncher", start = "Disabled", undo = "Manual" },
 ]
 
 [[tweak]]
 id = "print_off"
 tags = ["background"]
 category = "system"
-level = "safe"
+level = "advanced"
 restart = "reboot"
 title_en = "Disable printing (Print Spooler)"
 title_ru = "Отключить печать (диспетчер печати)"
@@ -680,7 +682,6 @@ category = "system"
 level = "risky"
 restart = "reboot"
 special = "defender"
-with = ["services_trim"]
 title_en = "Disable all Windows services, Defender included"
 title_ru = "Отключить все службы Windows, вместе с Defender"
 desc_en = "Full Windows without background junk: everything from \"Disable background Windows services\" plus search indexing, SysMain and Microsoft Defender (real-time protection, cloud, network inspection, its drivers). Most FPS, but the PC is left WITHOUT an antivirus: run only files you trust. Needs Tamper Protection turned off first. Undo, reboot and turn Tamper Protection back on to restore."

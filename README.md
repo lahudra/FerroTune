@@ -2,20 +2,20 @@
 
 Free, open source PC optimizer for Windows 10 and 11, written in Rust. One window for what usually takes
 a dozen tools and forum threads: Windows tweaks, startup, bloat removal, interrupts, drivers, CPU undervolt
-and an FPS benchmark. Every change is journaled and undone with one click.
+and an FPS benchmark. Windows tweaks have a rollback journal. App removal can require reinstallation.
 
 **[Download the latest release](../../releases/latest)**: a single `ferrotune.exe`, no installer. Russian and English.
 
-> Бесплатный оптимизатор Windows с открытым кодом. Всё, что FerroTune меняет, записывается в журнал и
-> откатывается одной кнопкой. Сама программа ничего не меняет без твоего нажатия. Интерфейс на русском и английском.
+> Бесплатный оптимизатор Windows с открытым кодом. Для твиков Windows есть журнал и откат.
+> Для возврата удалённых приложений может потребоваться переустановка. Сама программа ничего не меняет без твоего нажатия. Интерфейс на русском и английском.
 
 ## What it does
 
-- **Optimize in one click.** Turns on the safe tweaks that fit your hardware: telemetry, background services, Edge
+- **Optimize in one click.** Turns on the safe tweaks that fit your hardware: diagnostic data policies, Edge
   in the background, mouse acceleration, Game DVR, power plan, timer resolution, shader cache scanning and more.
   Optionally spreads interrupts over the best CPU cores (AutoAffinity).
-- **Undo everything.** One button on the Overview puts back every change FerroTune made, from its journal.
-- **Windows tweaks.** 37 tweaks in levels (safe, advanced, risky), each with an honest description of what it
+- **Undo tweaks.** Overview restores journaled tweak values. Driver profiles and app cleanup have separate controls.
+- **Windows tweaks.** Tweaks in levels (safe, advanced, risky), each with an honest description of what it
   gives and what it costs. The status reads the real state, including what was set by group policy, the BIOS
   (WPBT) or the graphics driver (HAGS).
 - **Timer check.** Old "FPS boost" guides leave Windows on a slow motherboard timer (`useplatformclock`). FerroTune
@@ -27,8 +27,24 @@ and an FPS benchmark. Every change is journaled and undone with one click.
 - **Startup.** Sign-in programs, Microsoft Store apps, scheduled tasks, services, drivers, Explorer extensions and Internet Explorer add-ons,
   with publishers and signature checks. Entries disabled in Sysinternals Autoruns show up and toggle the same way.
   A hijack check looks at the places malware hides in.
-- **Remove bloat.** Preinstalled Store apps in groups (ads, Microsoft extras, maybe-useful), with sizes. Removed apps
-  can be put back from the Microsoft Store.
+- **Remove bloat.** Camera, Calculator, Terminal, Paint, Photos, Snipping Tool, Notepad, Microsoft Store,
+  Xbox Game Bar, TCUI and Identity Provider are separate opt-ins. Removing the Xbox app alone leaves its
+  independent packages installed. Review dependency warnings before selecting these items. Removal affects
+  the current profile and provisioning for future profiles. Other users keep their registrations.
+  Reinstall links require Store access. Store re-registration requires retained package files.
+  Neither method restores deleted app data or the original provisioning state.
+- **Uninstaller.** The standalone tab lists Win32 and removable Store apps. Standard uninstall runs
+  the vendor uninstaller, MSI or Windows package removal, then scans using the original registration.
+  Force skips the uninstaller and opens a review for damaged Win32 installations, including missing
+  uninstallers. Cancel stops scanning or the rest of a batch after the active installer returns.
+  The scan checks install and profile directories, shortcuts, services, tasks and both registry views
+  (Uninstall, Run, App Paths, COM servers and association commands), including readable loaded users.
+  Select confirmed items individually. Name matches, other profiles, shared components, MSI internals,
+  services, tasks and potential user data remain protected. Folder quarantine refuses reparse points.
+  Run with `--no-elevate` for per-user Win32 cleanup and with elevation for machine installs.
+  Quarantine renames files in place and saves registry values under `SOFTWARE\FerroTune\UninstallQuarantine`.
+  It retains disk usage. Restore with the same account and privilege level. Conflicts are skipped.
+  Restore covers quarantined items only. A vendor uninstall can require reinstallation and separate data backups.
 - **Disk cleanup.** Temp files, Windows Update and Delivery Optimization caches, crash dumps, extracted driver
   installers, shader caches, Recycle Bin, with sizes before you clean.
 - **Disconnected devices.** The optional checkbox in Disk cleanup shows how many absent devices can be removed and how many were found. Expand the inline preview to review device IDs and exclusions. Press Clean to remove eligible entries along with the selected file categories. A rescan clears the checkbox.
@@ -60,11 +76,39 @@ and an FPS benchmark. Every change is journaled and undone with one click.
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the
   official package from NVIDIA's servers, optionally stripped of NVIDIA App, telemetry and overlay, and a clean
   install with Display Driver Uninstaller.
-- **AMD driver.** On a PC with a Radeon the same page offers a tested AMD Software: Adrenalin version per series.
+- **NVIDIA Panel.** Apply or undo the embedded FerroTune-Global.nip preset
+  (90 DWORDs and two Unicode strings). The source export has no executable binding. FerroTune targets
+  the active global NVIDIA profile via [NVAPI DRS](https://github.com/NVIDIA/nvapi). No external Inspector
+  installation is needed. The driver must accept the full preset. Changes are checked before and after
+  saving. Undo restores recorded overrides or inheritance. The [comparison](docs-cs2.csv) documents
+  the earlier experimental selection, superseded by the full preset. Settings may affect power and image quality.
+  No FPS or latency benefit has been measured. Alternate baseline and modified runs of the same demo at
+  fixed resolution, game build and driver after warm-up. Capture at least five runs per setting and compare
+  median and 99th percentile frame times and run-to-run spread.
+- **AMD driver.** The standard installer remains interactive. With a single Radeon adapter, optional staging
+  extracts Display and optionally audio from a signed package readable by Windows tar. It checks the
+  PCI ID, looks for signed catalogs and exports the previous display driver to Previous. Review
+  matching-inf.txt and use Device Manager to install or restore from Previous. This backup covers
+  the display INF package only. AMD reporting (AUEPLauncher) is a separate optional tweak.
+  [Radeon Software Slimmer](https://github.com/GSDragoon/RadeonSoftwareSlimmer) was a design reference.
 - **Drivers.** Ryzen chipset, Intel Driver & Support Assistant, and your motherboard maker's support page.
 
 Drivers are never redistributed: they come from NVIDIA, AMD and Intel at click time, and their signatures are
 checked before anything runs.
+
+## Windows diagnostics
+
+Run `powershell.exe -NoProfile -File .\tools\audit-windows.ps1` for a read-only JSON report on services,
+dependencies, triggers, scheduled tasks, policies and Xbox packages. Elevation is needed for other
+accounts and image provisioning. A query error means unknown. On Windows Pro, setting
+[AllowTelemetry](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-system#allowtelemetry)
+to zero still permits required diagnostic data. Task availability and policy enforcement vary by build.
+One-click optimization leaves print, network and diagnostic support services alone.
+
+Before deployment, test on Windows 11 24H2, 25H2 and 26H2 with disposable profiles. Compare inventory,
+apply twice, undo and compare against the initial state including missing values and delayed start.
+Verify printing, scanning, network connectivity, Xbox sign-in, Store recovery and driver rollback
+on the relevant hardware.
 
 ## Requirements
 
