@@ -123,7 +123,16 @@ impl Drop for Library {
         }
     }
 }
-fn profile(action: Option<bool>) -> Result<String, String> {
+enum Action {
+    Apply,
+    Undo,
+    #[cfg(test)]
+    Stage,
+    #[cfg(test)]
+    ProbePower,
+}
+
+fn profile(action: Action) -> Result<String, String> {
     unsafe {
         let dll = Library(LoadLibraryExW(
             wide("nvapi64.dll").as_ptr(),
@@ -193,16 +202,19 @@ fn profile(action: Option<bool>) -> Result<String, String> {
             }
             st.decode().map(Some)
         };
-        let desired = preset()?;
-        let Some(undo) = action else {
-            let mut count = 0;
-            for &id in desired.keys() {
-                if read(p, id)?.is_some() {
-                    count += 1
-                }
-            }
-            return Ok(format!("{} settings queried, {count} local", desired.len()));
-        };
+        let mut desired = preset()?;
+        #[cfg(test)]
+        if matches!(action, Action::ProbePower) {
+            // Exercise a real write and restore in a disposable session even if all supported IDs match.
+            let id = 0x1057eb71;
+            let next = if read(p, id)? == Some(Data::Number(1)) {
+                5
+            } else {
+                1
+            };
+            desired.insert(id, Some(Data::Number(next)));
+        }
+        let undo = matches!(action, Action::Undo);
         let key = reg::Key::open(Hive::Hklm, JOURNAL, false)?;
         let saved = |name: &str| match &key {
             Some(k) => k.exact(name),
@@ -217,7 +229,9 @@ fn profile(action: Option<bool>) -> Result<String, String> {
         if original.keys().any(|id| !desired.contains_key(id)) {
             return Err("Unknown journal ID".into());
         }
-        let mut changes = Snapshot::new();
+        let mut pending = Vec::new();
+        let mut changes = Vec::new();
+        let mut skipped = Vec::new();
         for (&id, value) in &desired {
             if undo && !original.contains_key(&id) {
                 continue;
@@ -235,8 +249,29 @@ fn profile(action: Option<bool>) -> Result<String, String> {
                     ));
                 }
             }
-            changes.insert(id, target.clone());
+            pending.push((id, current, target.clone()));
+        }
+        // Take every snapshot before staging dependent settings.
+        for (id, current, target) in pending {
+            let status = match &target {
+                Some(data) => set(h, p, &mut Setting::encode(id, data)?),
+                None => reset(h, p, id),
+            };
+            // Unsupported IDs may differ between drivers. Never skip an undo.
+            if !undo && matches!(status, -160 | -158) && read(p, id)? == current {
+                #[cfg(test)]
+                if matches!(action, Action::Stage) {
+                    eprintln!("Skipped {id:#010x}: {status}");
+                }
+                skipped.push(id);
+                continue;
+            }
+            check(status).map_err(|e| format!("{id:#010x}: {e}"))?;
+            changes.push(id);
             original.entry(id).or_insert(current);
+        }
+        for id in &skipped {
+            desired.remove(id);
         }
         // Stage and verify in the private DRS session before committing once.
         let verify = |p: Handle| -> Result<(), String> {
@@ -247,15 +282,29 @@ fn profile(action: Option<bool>) -> Result<String, String> {
             }
             Ok(())
         };
-        if !changes.is_empty() {
-            for (&id, target) in &changes {
-                let status = match target {
+        verify(p)?;
+        #[cfg(test)]
+        if matches!(action, Action::Stage | Action::ProbePower) {
+            if matches!(action, Action::ProbePower) {
+                assert!(changes.contains(&0x1057eb71));
+            }
+            for &id in changes.iter().rev() {
+                let status = match &original[&id] {
                     Some(data) => set(h, p, &mut Setting::encode(id, data)?),
                     None => reset(h, p, id),
                 };
-                check(status).map_err(|e| format!("{id:#010x}: {e}"))?;
+                check(status).map_err(|e| format!("restore {id:#010x}: {e}"))?;
+                if read(p, id)? != original[&id] {
+                    return Err(format!("restore {id:#010x}"));
+                }
             }
-            verify(p)?;
+            return Ok(format!(
+                "{} verified, {} staged and restored, skipped {skipped:x?}",
+                desired.len(),
+                changes.len()
+            ));
+        }
+        if !changes.is_empty() {
             if !undo {
                 let backup = serde_json::to_string(&original).map_err(|e| e.to_string())?;
                 reg::write(Hive::Hklm, JOURNAL, name, Some(&Value::Sz(backup)))?;
@@ -269,13 +318,15 @@ fn profile(action: Option<bool>) -> Result<String, String> {
             reg::write(Hive::Hklm, JOURNAL, name, None)?
         }
         Ok(format!(
-            "NVIDIA · {} {}",
+            "NVIDIA · {} {} · {} {}",
             if undo {
                 l("Восстановлено", "Restored")
             } else {
                 l("FerroTune-Global.nip · изменено", "FerroTune-Global.nip · changed")
             },
-            changes.len()
+            changes.len(),
+            l("драйвер отклонил", "driver rejected"),
+            skipped.len()
         ))
     }
 }
@@ -287,7 +338,19 @@ pub fn setup(ui: &crate::AppWindow) {
         if ui.get_nv_busy() || !ui.get_elevated() || !ui.get_nv_has_gpu() {
             return;
         }
-        ui.set_nv_status(profile(Some(undo)).unwrap_or_else(|e| e).into());
+        ui.set_nv_panel_busy(true);
+        ui.set_nv_busy(true);
+        ui.set_nv_status(l("Проверка глобального профиля…", "Checking global profile…").into());
+        let weak = weak.clone();
+        std::thread::spawn(move || {
+            let message =
+                profile(if undo { Action::Undo } else { Action::Apply }).unwrap_or_else(|e| e);
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                ui.set_nv_busy(false);
+                ui.set_nv_panel_busy(false);
+                ui.set_nv_status(message.into());
+            });
+        });
     });
 }
 
@@ -298,7 +361,8 @@ fn drs_v1_layout() {
 
 #[cfg(test)]
 #[test]
-#[ignore = "requires NVIDIA DRS, read only"]
+#[ignore = "requires NVIDIA DRS, private session without SaveSettings"]
 fn inspect_global() {
-    eprintln!("{}", profile(None).unwrap());
+    eprintln!("{}", profile(Action::Stage).unwrap());
+    eprintln!("{}", profile(Action::ProbePower).unwrap());
 }

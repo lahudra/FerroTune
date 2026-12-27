@@ -426,7 +426,7 @@ impl View<'_> {
         };
         for name in names {
             check(self.cancel)?;
-            let Some(v) = k.exact(&name)? else { continue };
+            let Some(v) = k.get(&name)? else { continue };
             let (Value::Sz(raw) | Value::ExpandSz(raw)) = &v else {
                 continue;
             };
@@ -498,18 +498,21 @@ impl View<'_> {
         }
         Ok(())
     }
-    fn scan(&self, out: &mut Vec<Finding>, warnings: &mut Vec<String>) -> Result<usize, String> {
-        let mut errors = 0;
-        let mut visit = |out: &mut Vec<Finding>, key: &str, all| -> Result<(), String> {
-            if self.trace(key, all, out).is_err() {
+    fn scan(&self, out: &mut Vec<Finding>, warnings: &mut Vec<String>) -> Result<(), String> {
+        let visit = |out: &mut Vec<Finding>,
+                     warnings: &mut Vec<String>,
+                     key: &str,
+                     all|
+         -> Result<(), String> {
+            if let Err(error) = self.trace(key, all, out) {
                 check(self.cancel)?;
-                errors += 1
+                warnings.push(error);
             }
             Ok(())
         };
         let win = r"SOFTWARE\Microsoft\Windows\CurrentVersion";
         for name in ["Run", "RunOnce", "Policies\\Explorer\\Run"] {
-            visit(out, &format!(r"{win}\{name}"), true)?
+            visit(out, warnings, &format!(r"{win}\{name}"), true)?
         }
         for (base, suffixes) in [
             (format!(r"{win}\App Paths"), vec![""]),
@@ -532,7 +535,7 @@ impl View<'_> {
                 Ok(None) => continue,
                 Err(e) => {
                     check(self.cancel)?;
-                    warnings.push(format!("{}{base} · {e}", self.prefix));
+                    warnings.push(e);
                     continue;
                 }
             };
@@ -546,7 +549,7 @@ impl View<'_> {
                             .next()
                             .is_some_and(|v| v.eq_ignore_ascii_case(&sub))
                     }) {
-                        visit(out, &key, true)?;
+                        visit(out, warnings, &key, true)?;
                         if self.hive.is_none() {
                             found(
                                 out,
@@ -564,7 +567,7 @@ impl View<'_> {
                     continue;
                 }
                 for suffix in &suffixes {
-                    visit(out, &format!("{key}{suffix}"), false)?
+                    visit(out, warnings, &format!("{key}{suffix}"), false)?
                 }
             }
         }
@@ -572,7 +575,7 @@ impl View<'_> {
             if segment(&r.publisher) && segment(&r.name) {
                 let key = format!(r"SOFTWARE\{}\{}", r.publisher, r.name);
                 if self.open(&key)?.is_some() {
-                    visit(out, &key, true)?;
+                    visit(out, warnings, &key, true)?;
                     found(
                         out,
                         format!(r"{:?}\{}{key}", self.hive, self.prefix),
@@ -583,7 +586,7 @@ impl View<'_> {
                 }
             }
         }
-        Ok(errors)
+        Ok(())
     }
 }
 
@@ -759,19 +762,23 @@ pub(super) fn run(
                 allowed: &permissions,
                 cancel,
             };
-            match view.scan(&mut out, &mut warnings) {
-                Ok(0) => (),
-                Ok(n) => warnings.push(format!(
-                    "{hive:?} {prefix} · {} · {n}",
-                    l("Пропущено", "Skipped")
-                )),
-                Err(e) => {
-                    check(cancel)?;
-                    warnings.push(format!("{hive:?} {prefix} · {e}"))
-                }
+            let mut skipped = Vec::new();
+            if let Err(error) = view.scan(&mut out, &mut skipped) {
+                check(cancel)?;
+                skipped.push(error);
+            }
+            let label = match hive {
+                Some(Hive::Hklm) => "HKLM",
+                Some(Hive::Hkcu) => "HKCU",
+                None => "HKU",
+            };
+            for e in skipped {
+                warnings.push(format!("{} · {label}\\{e}", l("Пропущено", "Skipped")));
             }
         }
     }
+    warnings.sort();
+    warnings.dedup();
     out.sort_by_key(|f| f.object.is_none());
     let mut seen = HashSet::new();
     out.retain(|f| {

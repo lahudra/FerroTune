@@ -8,6 +8,14 @@ import "fonts/Unbounded-800.ttf";
 
 import { ScrollView, AboutSlint } from "std-widgets.slint";
 
+export struct PowerRow {
+    name: string,
+    guid: string,
+    active: bool,
+    installed: bool,
+    available: bool,
+}
+
 export struct HwRow {
     label: string,
     value: string,
@@ -1083,6 +1091,7 @@ export component AppWindow inherits Window {
     callback nv-reload-list();
     in property <[NvComp]> nv-components;
     in property <bool> nv-busy;
+    in property <bool> nv-panel-busy;
     in property <bool> nv-ready;
     in property <float> nv-progress;
     in property <string> nv-status;
@@ -1165,6 +1174,12 @@ export component AppWindow inherits Window {
     callback deb-restore(int);
     callback deb-run();
     callback deb-rescan();
+    in property <[PowerRow]> plans;
+    in property <bool> plans-busy;
+    in property <bool> plans-undo;
+    in property <string> plans-status;
+    callback plan-action(string);
+
     in property <bool> uninstall-review;
     in property <[bool]> uninstall-locked;
     in property <[string]> uninstall-list;
@@ -1173,6 +1188,7 @@ export component AppWindow inherits Window {
     in property <int> uninstall-count;
     in property <[bool]> uninstall-picked;
     callback uninstall-action(int);
+    callback uninstall-reset-confirm();
 
     in property <[AutoRow]> auto-rows;
     in property <bool> auto-busy;
@@ -1325,7 +1341,7 @@ export component AppWindow inherits Window {
                 }
                 // Fixed positions so the active marker can glide between items.
                 nav := Rectangle {
-                    height: 670px * root.nav-k;
+                    height: 708px * root.nav-k;
                     property <length> h: 36px * root.nav-k;
                     marker := Rectangle {
                         x: 0; width: parent.width; height: nav.h;
@@ -1345,18 +1361,19 @@ export component AppWindow inherits Window {
                     NavItem { width: nav.width; height: nav.h; y: 110px * root.nav-k; icon: "startup"; text: L.t("Автозагрузка", "Startup"); active: root.page == 7; clicked => { root.page = 7; } }
                     NavItem { width: nav.width; height: nav.h; y: 148px * root.nav-k; icon: "package"; text: L.t("Удаление мусора", "Remove bloat"); active: root.page == 8; clicked => { root.page = 8; } }
                     NavItem { width: nav.width; height: nav.h; y: 186px * root.nav-k; icon: "package"; text: L.t("Деинсталлятор", "Uninstaller"); active: root.page == 15; clicked => { root.page = 15; } }
-                    NavItem { width: nav.width; height: nav.h; y: 224px * root.nav-k; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
-                    NavItem { width: nav.width; height: nav.h; y: 262px * root.nav-k; icon: "globe"; text: L.t("Браузеры", "Browsers"); active: root.page == 13; clicked => { root.page = 13; } }
-                    Text { x: 14px; y: 314px * root.nav-k; text: L.t("Железо", "Hardware"); color: C.dim; font-size: 12px; font-weight: 600; }
-                    NavItem { width: nav.width; height: nav.h; y: 334px * root.nav-k; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
-                    NavItem { width: nav.width; height: nav.h; y: 372px * root.nav-k; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
-                    NavItem { width: nav.width; height: nav.h; y: 410px * root.nav-k; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
-                    NavItem { width: nav.width; height: nav.h; y: 448px * root.nav-k; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
-                    NavItem { width: nav.width; height: nav.h; y: 486px * root.nav-k; icon: "lock"; text: L.t("Резервация ядер", "Reserved cores"); active: root.page == 14; clicked => { root.page = 14; } }
-                    NavItem { width: nav.width; height: nav.h; y: 524px * root.nav-k; icon: "fan"; text: L.t("Вентиляторы", "Fans"); active: root.page == 12; clicked => { root.page = 12; } }
-                    Text { x: 14px; y: 576px * root.nav-k; text: L.t("Драйверы", "Drivers"); color: C.dim; font-size: 12px; font-weight: 600; }
-                    NavItem { width: nav.width; height: nav.h; y: 596px * root.nav-k; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
-                    NavItem { width: nav.width; height: nav.h; y: 634px * root.nav-k; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
+                    NavItem { width: nav.width; height: nav.h; y: 224px * root.nav-k; icon: "bolt"; text: L.t("Повер планы", "Power plans"); active: root.page == 16; clicked => { root.page = 16; } }
+                    NavItem { width: nav.width; height: nav.h; y: 262px * root.nav-k; icon: "clean"; text: L.t("Очистка диска", "Disk cleanup"); active: root.page == 9; clicked => { root.page = 9; } }
+                    NavItem { width: nav.width; height: nav.h; y: 300px * root.nav-k; icon: "globe"; text: L.t("Браузеры", "Browsers"); active: root.page == 13; clicked => { root.page = 13; } }
+                    Text { x: 14px; y: 352px * root.nav-k; text: L.t("Железо", "Hardware"); color: C.dim; font-size: 12px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 372px * root.nav-k; icon: "bolt"; text: L.t("Андервольт CPU", "CPU undervolt"); active: root.page == 2; clicked => { root.page = 2; } }
+                    NavItem { width: nav.width; height: nav.h; y: 410px * root.nav-k; icon: "ram"; text: L.t("Тайминги RAM", "RAM timings"); active: root.page == 3; clicked => { root.page = 3; } }
+                    NavItem { width: nav.width; height: nav.h; y: 448px * root.nav-k; icon: "irq"; text: L.t("Прерывания / MSI", "Interrupts / MSI"); active: root.page == 4; clicked => { root.page = 4; } }
+                    NavItem { width: nav.width; height: nav.h; y: 486px * root.nav-k; icon: "gauge"; text: L.t("Задержки и ядра", "Latency & cores"); active: root.page == 10; clicked => { root.page = 10; } }
+                    NavItem { width: nav.width; height: nav.h; y: 524px * root.nav-k; icon: "lock"; text: L.t("Резервация ядер", "Reserved cores"); active: root.page == 14; clicked => { root.page = 14; } }
+                    NavItem { width: nav.width; height: nav.h; y: 562px * root.nav-k; icon: "fan"; text: L.t("Вентиляторы", "Fans"); active: root.page == 12; clicked => { root.page = 12; } }
+                    Text { x: 14px; y: 614px * root.nav-k; text: L.t("Драйверы", "Drivers"); color: C.dim; font-size: 12px; font-weight: 600; }
+                    NavItem { width: nav.width; height: nav.h; y: 634px * root.nav-k; icon: "driver"; text: root.gpu-amd ? L.t("Драйвер AMD", "AMD driver") : L.t("Драйвер NVIDIA", "NVIDIA driver"); active: root.page == 5; clicked => { root.page = 5; } }
+                    NavItem { width: nav.width; height: nav.h; y: 672px * root.nav-k; icon: "board"; text: L.t("Драйверы", "Drivers"); active: root.page == 11; clicked => { root.page = 11; } }
                 }
                 Rectangle { vertical-stretch: 1; }
                 NavItem { icon: "info"; text: L.t("О программе", "About"); active: root.page == 6; clicked => { root.page = 6; } }
@@ -1622,14 +1639,14 @@ export component AppWindow inherits Window {
                                 Text { text: L.t("Вернуть всё как было", "Put everything back"); color: C.text; font-size: 15px; font-weight: 700; }
                                 Text {
                                     text: root.ua-count > 0
-                                        ? L.t("В журнале изменений FerroTune: ", "Changes in FerroTune's journal: ") + root.ua-count + L.t(". Кнопка вернёт каждое ровно к тому, что было до программы: твики, службы, план питания, прерывания.", ". The button puts each one back exactly as it was before the program: tweaks, services, power plan, interrupts.")
+                                        ? L.t("В журнале изменений FerroTune: ", "Changes in FerroTune's journal: ") + root.ua-count + L.t(". Кнопка вернёт каждое ровно к тому, что было до программы: твики, службы, прерывания.", ". The button puts each one back exactly as it was before the program: tweaks, services, interrupts.")
                                         : L.t("Журнал пуст: FerroTune сейчас ничего не меняет в системе.", "The journal is empty: FerroTune changes nothing in the system now.");
                                     color: C.dim; font-size: 13px; wrap: word-wrap;
                                 }
                             }
                             if !root.ua-confirm : Btn {
                                 icon: "undo"; text: L.t("Откатить всё", "Undo everything");
-                                enabled: root.elevated && !root.ua-busy && root.ua-count > 0 && !root.oc-busy;
+                                enabled: root.elevated && !root.ua-busy && root.ua-count > 0 && !root.oc-busy && !root.plans-busy;
                                 clicked => { root.ua-confirm = true; }
                             }
                         }
@@ -2135,7 +2152,7 @@ export component AppWindow inherits Window {
                         spacing: 6px; alignment:start;
                         BarBtn { text: L.t("Панель NVIDIA · глобально","NVIDIA Panel · Global"); enabled: !root.nv-busy && root.elevated && !root.nv-confirm; clicked => {root.nv-panel(false);} }
                         BarBtn { text: L.t("Откат NVIDIA","Undo NVIDIA"); enabled: !root.nv-busy && root.elevated && !root.nv-confirm; clicked => {root.nv-panel(true);} }
-                        Text { text:L.t("CS2 · максимум мощности. Экспериментально, возможен рост нагрева.","CS2 · max performance. Experimental, may increase heat."); color:C.dim; font-size:12px; wrap:word-wrap; vertical-alignment:center; horizontal-stretch:1; }
+                        Text { text:L.t("FerroTune-Global.nip · настройки для всех приложений.","FerroTune-Global.nip · global settings for all apps."); color:C.dim; font-size:12px; wrap:word-wrap; vertical-alignment:center; horizontal-stretch:1; }
                     }
                     if root.nv-busy || root.nv-progress > 0 : HeatBar { value: root.nv-progress; busy: root.nv-busy; }
                     if root.nv-status != "" : Text { text: root.nv-status; color: C.accent2; font-size: 13px; wrap: word-wrap; }
@@ -2148,7 +2165,7 @@ export component AppWindow inherits Window {
                     if root.wide : SafetyPill { score: root.safety-score; y: (parent.height - self.height) / 2; clicked => { root.page = 0; } }
                     Text { text: root.nv-cache-text; color: C.dim; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                     if root.nv-cache-text != "" && !root.nv-busy : BarBtn { text: L.t("Удалить скачанное", "Delete downloads"); enabled: root.elevated; clicked => { root.nv-cleanup(); } }
-                    if root.nv-busy : BarBtn { text: L.t("Отмена", "Cancel"); clicked => { root.nv-cancel(); } }
+                    if root.nv-busy && !root.nv-panel-busy : BarBtn { text: L.t("Отмена", "Cancel"); clicked => { root.nv-cancel(); } }
                     BarBtn {
                         icon: "download"; text: L.t("Скачать и подготовить", "Download and prepare");
                         primary: !root.nv-ready;
@@ -2477,14 +2494,62 @@ export component AppWindow inherits Window {
                 }
             }
 
+            if root.page == 16 : VerticalLayout {
+                width: 100%;
+                padding: 24px; spacing: 12px;
+                Head {
+                    title: L.t("Повер планы", "Power plans");
+                    note: L.t("Профили из файлов .pow меняют в том числе таймеры сна и экрана. Исходный план FerroTune наследует их при создании.", "Imported .pow files include sleep and display timeouts. The original FerroTune plan inherits them when created.");
+                }
+                Scroll {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: start; padding-right: 12px; spacing: 6px;
+                        for plan[i] in root.plans : VerticalLayout {
+                            spacing: 6px;
+                            if i == 0 || i == 5 : Text {
+                                text: i == 0 ? "FerroTune" : L.t("Планы Windows и пользователя", "Windows and user plans");
+                                font-size: 14px; font-weight: 600; color: C.dim;
+                            }
+                            Rectangle {
+                                background: plan.active ? C.accent.with-alpha(0.12) : C.card;
+                                border-radius: 10px;
+                                HorizontalLayout {
+                                    padding: 12px; spacing: 10px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 4px;
+                                        Text { text: plan.name; color: C.text; font-size: 14px; font-weight: 600; overflow: elide; }
+                                        Text { text: plan.installed ? plan.guid : L.t("Встроенный план", "Included plan"); color: C.dim; font-size: 12px; overflow: elide; }
+                                    }
+                                    if plan.active : Text { text: L.t("Активен", "Active"); color: C.ok; vertical-alignment: center; }
+                                    if !plan.active : BarBtn {
+                                        text: !plan.available ? L.t("Только ПК","Desktop only") : plan.installed ? L.t("Включить","Activate") : L.t("Установить и включить","Install and activate");
+                                        enabled: plan.available && root.elevated && !root.plans-busy && !root.ua-busy;
+                                        clicked => { root.plan-action(plan.guid); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if root.plans-status != "" : Text { text: root.plans-status; color: C.text; wrap: word-wrap; font-size: 13px; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    BarBtn { icon: "refresh"; text: L.t("Обновить", "Refresh"); enabled: !root.plans-busy; clicked => { root.plan-action(""); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    BarBtn { icon: "undo"; text: L.t("Вернуть предыдущий план", "Restore previous plan"); enabled: root.elevated && root.plans-undo && !root.plans-busy && !root.ua-busy; clicked => { root.plan-action("undo"); } }
+                }
+            }
+
             if root.page == 15 : VerticalLayout {
+                width: 100%;
                 Head {
                     title: root.uninstall-review ? L.t("Остатки приложений", "App leftovers") : L.t("Деинсталлятор", "Uninstaller");
                     note: root.uninstall-review ? L.t("Выбери объекты для карантина. Защищённые строки доступны для просмотра.", "Select items to quarantine. Protected rows are read-only.") : L.t("Принудительное удаление начнётся с поиска остатков. Откат возвращает только объекты карантина.", "Force starts with a scan. Restore only returns quarantined items.");
                 }
                 padding: 24px; spacing: 8px;
                 HorizontalLayout {
-                    spacing: 6px;
+                    alignment: start; spacing: 6px;
                     if root.uninstall-busy : BarBtn { text: L.t("Отменить","Cancel"); clicked => {root.uninstall-action(-7);} }
                     BarBtn { text: root.uninstall-review ? L.t("К приложениям","Back to apps") : L.t("Обновить","Refresh"); enabled: !root.uninstall-busy; clicked => {root.uninstall-action(-1);} }
                     if root.uninstall-review : BarBtn { text: L.t("Повторить поиск","Rescan"); enabled: !root.uninstall-busy; clicked => {root.uninstall-action(-8);} }
@@ -2493,7 +2558,7 @@ export component AppWindow inherits Window {
                 }
                 if root.uninstall-info != "" : Scroll { max-height: 160px; Text { text: root.uninstall-info; color: C.text; wrap: word-wrap; font-size: 13px; } }
                 Scroll {
-                    vertical-stretch: 1;
+                    vertical-stretch: 1; horizontal-stretch: 1;
                     VerticalLayout {
                         alignment:start; spacing:4px; padding-right:12px;
                         for name[i] in root.uninstall-list : Rectangle {
@@ -2509,7 +2574,8 @@ export component AppWindow inherits Window {
                     }
                 }
                 HorizontalLayout {
-                    spacing:8px; alignment:end;
+                    spacing:8px;
+                    Rectangle { horizontal-stretch: 1; }
                     if root.uninstall-review : BarBtn { text:L.t("В карантин · ","Quarantine · ")+root.uninstall-count; primary:true; enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-6);} }
                     if !root.uninstall-review : BarBtn { text:L.t("Принудительно","Force"); enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-3);} }
                     if !root.uninstall-review : BarBtn { text:L.t("Удалить выбранное ","Uninstall selected ")+root.uninstall-count; primary:true; enabled: !root.uninstall-busy && root.uninstall-count>0; clicked=>{root.uninstall-action(-5);} }
@@ -3390,12 +3456,12 @@ export component AppWindow inherits Window {
     // "Animation effects" is off (which gamers often do), so the main motion uses animation-tick(),
     // read only while something moves: an idle window does not redraw.
     pure function nav-target(p: int) -> length {
-        return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 15 ? 186px : p == 9 ? 224px : p == 13 ? 262px :
-               p == 2 ? 334px : p == 3 ? 372px : p == 4 ? 410px : p == 10 ? 448px : p == 14 ? 486px : p == 12 ? 524px :
-               p == 5 ? 596px : p == 11 ? 634px : -100px;
+        return p == 0 ? 0px : p == 1 ? 72px : p == 7 ? 110px : p == 8 ? 148px : p == 15 ? 186px : p == 16 ? 224px : p == 9 ? 262px : p == 13 ? 300px :
+               p == 2 ? 372px : p == 3 ? 410px : p == 4 ? 448px : p == 10 ? 486px : p == 14 ? 524px : p == 12 ? 562px :
+               p == 5 ? 634px : p == 11 ? 672px : -100px;
     }
     // A low window (a laptop with 150% scaling): the list gets denser instead of losing its last items.
-    property <float> nav-k: clamp((root.height - 150px) / 670px, 0.7, 1);
+    property <float> nav-k: clamp((root.height - 150px) / 708px, 0.63, 1);
     property <length> nav-from: -1px;
     property <length> nav-to;
     init => { root.nav-to = nav-target(root.page); }
@@ -3404,6 +3470,8 @@ export component AppWindow inherits Window {
     property <float> mv-t: root.moving ? clamp((animation-tick() - root.mv-start) / 340ms, 0, 1) : 1;
     property <float> mv-e: 1 - (1 - root.mv-t) * (1 - root.mv-t) * (1 - root.mv-t);
     changed page => {
+        if root.page == 16 { root.plan-action(""); }
+        if root.page != 15 { root.uninstall-reset-confirm(); }
         if root.page == 15 && root.uninstall-list.length == 0 && !root.uninstall-review { root.uninstall-action(-1); }
         root.nav-from = root.nav-to;
         root.nav-to = nav-target(root.page);

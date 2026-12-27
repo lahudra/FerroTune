@@ -396,7 +396,7 @@ desc_ru = "Добавляет папки кэша шейдеров (DirectX, NVI
 
 [[tweak]]
 id = "power_plan"
-oneclick = true
+oneclick = false
 tags = ["fps", "input"]
 category = "gaming"
 level = "advanced"

@@ -12,7 +12,7 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 ## What it does
 
 - **Optimize in one click.** Turns on the safe tweaks that fit your hardware: diagnostic data policies, Edge
-  in the background, mouse acceleration, Game DVR, power plan, timer resolution, shader cache scanning and more.
+  in the background, mouse acceleration, Game DVR, timer resolution, shader cache scanning and more.
   Optionally spreads interrupts over the best CPU cores (AutoAffinity).
 - **Undo tweaks.** Overview restores journaled tweak values. Driver profiles and app cleanup have separate controls.
 - **Windows tweaks.** Tweaks in levels (safe, advanced, risky), each with an honest description of what it
@@ -70,7 +70,12 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
   limit. Nothing runs in the background.
 - **CPU undervolt.** [CoTuner](https://github.com/lahudra/CoTuner) compares per-core Curve Optimizer settings on Ryzen 7000. Each search step measures the previous and proposed offsets with other cores at CO 0. A repeatable slowdown beyond the adaptive threshold stops that core for confirmation. After excluding instability and large throughput losses, it prioritizes single-thread speed, all-thread speed, work per joule when available, then stability margin. Select a core to see median rates and the thresholds estimated from repeated runs. The full profile undergoes stability and performance checks before recommendation.
 - **Intel diagnostics.** Core identification and built-in stress tests with WHEA monitoring. Voltage control is unavailable.
-- **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo verifies the original values and removes settings that were absent before applying the tweak. Reconnect unavailable devices and retry incomplete restores. The separate FerroTune power plan disables USB selective suspend on AC. Newly created plans inherit your display, sleep, power button and battery preferences.
+- **Device power and wake.** The manual tweak covers present USB devices including generic and root hubs, HID, PCI and ACPI. It can affect sleep, wake and battery life. Undo verifies the original values and removes settings that were absent before applying the tweak. Reconnect unavailable devices and retry incomplete restores.
+- **Power plans.** This tab lists Windows and user plans by GUID alongside the original FerroTune plan
+  and four bundled presets (Performance, 2026 AMD, 2026 Intel, 2026). These four are user-supplied
+  FPSHeaven exports with FerroTune display names. Select one to import and activate it. The original
+  FerroTune plan inherits sleep and display settings at creation. Imported presets carry their own values.
+  Restore switches back to the previous plan and keeps imported plans available for reuse.
 - **RAM.** Speed, timings and modules read from the memory controller and the SPD (module and chip maker). TestMem5
   stability presets (TestMem5 is downloaded from its official GitHub on first use and checked against a pinned SHA-256).
 - **NVIDIA driver.** A tested version per GPU series instead of the newest (picked from what players report), the
@@ -79,7 +84,7 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 - **NVIDIA Panel.** Apply or undo the embedded FerroTune-Global.nip preset
   (90 DWORDs and two Unicode strings). The source export has no executable binding. FerroTune targets
   the active global NVIDIA profile via [NVAPI DRS](https://github.com/NVIDIA/nvapi). No external Inspector
-  installation is needed. The driver must accept the full preset. Changes are checked before and after
+  installation is needed. The panel reports settings rejected by the driver. Supported changes are checked before and after
   saving. Undo restores recorded overrides or inheritance. The [comparison](docs-cs2.csv) documents
   the earlier experimental selection, superseded by the full preset. Settings may affect power and image quality.
   No FPS or latency benefit has been measured. Alternate baseline and modified runs of the same demo at

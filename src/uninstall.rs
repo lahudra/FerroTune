@@ -516,7 +516,9 @@ fn work(
 pub fn setup(ui: &AppWindow) {
     let state = Arc::new(Mutex::new(Page::default()));
     let cancel = Arc::new(AtomicBool::new(false));
-    let confirm = std::cell::Cell::new(None);
+    let confirm = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reset = confirm.clone();
+    ui.on_uninstall_reset_confirm(move || reset.set(None));
     let weak = ui.as_weak();
     ui.on_uninstall_action(move |action| {
         let ui = weak.unwrap();

@@ -334,6 +334,7 @@ pub fn hags_runtime() -> Option<bool> {
 
 pub fn before_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
+        "power" => Err(l("Открой вкладку «Повер планы»", "Open Power plans").into()),
         // Looked at again: the cable may have been pulled since the list was drawn, or the service put
         // back by hand after an earlier apply.
         "wifi" | "bluetooth" => radio_needed(t).map_or(Ok(()), Err),
@@ -402,7 +403,6 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
 pub fn after_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "ipv4only" => crate::nic::ipv4_only(false),
-        "power" => power_apply(),
         "nicpower" | "nicflow" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::repair(),
         "timer" => {
@@ -481,6 +481,9 @@ fn run(c: &mut Command) -> Result<(), String> {
 
 // ───────────────────────────── power plan ─────────────────────────────
 
+#[path = "power_plans.rs"]
+pub mod power_plans;
+
 /// FerroTune's power plan GUID (fixed, so it is recognised later).
 pub const PLAN: &str = "fe770e11-7ab0-4c1d-9e5a-0fe2707e0001";
 const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
@@ -558,20 +561,20 @@ fn plan_matches(scheme: &str) -> bool {
     check_plan(scheme, false).unwrap_or(false)
 }
 
-fn power_apply() -> Result<(), String> {
-    let cur = active_scheme().ok_or("powercfg /getactivescheme")?;
-    if cur != PLAN {
-        reg::write(Hive::Hklm, PREV.0, PREV.1, Some(&Value::Sz(cur.clone())))?;
-        if !scheme_exists(PLAN) {
-            // A copy of the current plan keeps the user's sleep and screen timeouts.
-            run(tool("powercfg.exe").args(["/duplicatescheme", &cur, PLAN]))?;
+fn prepare_ferrotune(cur: &str) -> Result<(), String> {
+    // Start with the user's sleep, display and battery preferences.
+    run(tool("powercfg.exe").args(["/duplicatescheme", cur, PLAN]))?;
+    let prepared = (|| {
+        run(tool("powercfg.exe").args(["/changename", PLAN, "FerroTune", "FerroTune: no core parking, no PCIe/USB power saving"]))?;
+        if !check_plan(PLAN, true)? || !plan_matches(PLAN) {
+            return Err(l("Не удалось проверить параметры плана", "Could not verify power plan settings").into());
         }
+        Ok(())
+    })();
+    if prepared.is_err() {
+        run(tool("powercfg.exe").args(["/delete", PLAN]))?;
     }
-    let _ = run(tool("powercfg.exe").args(["/changename", PLAN, "FerroTune", "FerroTune: no core parking, no PCIe/USB power saving"]));
-    if !check_plan(PLAN, true)? || !plan_matches(PLAN) {
-        return Err(l("Не удалось проверить параметры плана", "Could not verify power plan settings").into());
-    }
-    run(tool("powercfg.exe").args(["/setactive", PLAN]))
+    prepared
 }
 
 fn power_undo() -> Result<(), String> {

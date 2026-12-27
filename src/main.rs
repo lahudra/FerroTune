@@ -285,7 +285,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let hw = Rc::new(hw::detect());
-    let catalog = Rc::new(tweaks::catalog());
+    // Keep the legacy power tweak in the catalog for Undo All, outside the selection model.
+    let mut catalog = tweaks::catalog();
+    catalog.retain(|t| t.id != "power_plan");
+    let catalog = Rc::new(catalog);
     let journal = Journal::default();
 
     // A search cut off half way (console closed, power loss): put the GPU's setting back first.
@@ -357,6 +360,7 @@ fn main() -> Result<(), slint::PlatformError> {
     amd_page::setup(&ui, &hw);
     tools_page::setup(&ui, &hw);
     uninstall::setup(&ui);
+    special::power_plans::setup(&ui, hw.laptop);
     reserve_page::setup(&ui);
     latency_page::setup(&ui);
     fan::setup(&ui, &hw);
@@ -562,7 +566,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         "{} {n} {} {} {}",
                         l("Включит", "Turns on"),
                         sys::plural(n, ["твик", "твика", "твиков"], ["tweak", "tweaks"]),
-                        l("под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс, план питания, кэш шейдеров без антивируса и другие.", "for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer, power plan, shader cache without antivirus and more."),
+                        l("под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс, кэш шейдеров без антивируса и другие.", "for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer, shader cache without antivirus and more."),
                         l("Каждый откатывается выключением во вкладке «Твики».", "Each one can be switched off on the Tweaks page.")
                     )
                 }
