@@ -9,15 +9,15 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 > Бесплатный оптимизатор Windows с открытым кодом. Для твиков Windows есть журнал и откат.
 > Для возврата удалённых приложений может потребоваться переустановка. Сама программа ничего не меняет без твоего нажатия. Интерфейс на русском и английском.
 
-## ОГРОМНАЯ БЛАГОДАРНОСТЬ
+## SPECIAL THANKS
 
-Спасибо авторам программ и руководств, чей опыт помог нам создать FerroTune.
+Thank you to the developers and authors whose tools and guides helped us build FerroTune.
 
 ### DEVELOPERS & OPTIMIZATION COMMUNITY
 
-- **[CHRIS TITUS TECH — WINUTIL](https://github.com/ChrisTitusTech/winutil)** — за открытые реализации настроек Windows.
-- **[FR33THY — OPTIMIZATION GUIDES](https://www.youtube.com/fr33thy)** — за работу над настройками питания и пробуждения устройств.
-- **FPSHEAVEN — TINYBOOST & SIMPLE_POWER_MANAGER & OPTIMIZATION GUIDES** — за четыре схемы питания, вошедшие в FerroTune под названиями Performance, 2026, 2026 AMD и 2026 Intel.
+- **[CHRIS TITUS TECH — WINUTIL](https://github.com/ChrisTitusTech/winutil)** — for sharing the source code behind Windows tweaks.
+- **[FR33THY — OPTIMIZATION GUIDES](https://www.youtube.com/fr33thy)** — for documenting device power and wake settings.
+- **FPSHEAVEN — TINYBOOST & SIMPLE_POWER_MANAGER & OPTIMIZATION GUIDES**
 
 ### SOFTWARE & TOOLS
 
