@@ -33,15 +33,10 @@ pub fn running() -> bool {
     crate::sys::process_names().iter().any(|p| p.eq_ignore_ascii_case("Display Driver Uninstaller.exe"))
 }
 
-/// DDU's exe must be Wagnardsoft-signed; an unsigned one is accepted only inside Program Files
-/// (admin-only), where our own signed installer just put it.
+/// Verify existing installations as well as fresh ones.
 fn check_exe(exe: &Path) -> Result<(), String> {
-    match trust::signer(exe) {
-        Ok(who) if who == SIGNER => Ok(()),
-        Ok(who) => Err(format!("{}: {} «{who}»", exe.display(), l("неожиданная подпись", "unexpected signer"))),
-        Err(_) if exe.starts_with(install_dir()) => Ok(()),
-        Err(e) => Err(e),
-    }
+    crate::sys::safe_path(exe)?;
+    trust::require_signer(exe, SIGNER)
 }
 
 /// Make sure DDU is installed. Returns true if FerroTune installed it just now.
@@ -51,7 +46,9 @@ pub fn ensure(work: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     let setup = work.join(format!("DDU-v{VERSION}_setup.exe"));
-    std::fs::write(&setup, SETUP).map_err(|e| format!("{}: {e}", setup.display()))?;
+    use std::io::Write;
+    std::fs::File::create_new(&setup).and_then(|mut f| f.write_all(SETUP))
+        .map_err(|e| format!("{}: {e}", setup.display()))?;
     use sha2::Digest;
     let hash = sha2::Sha256::digest(std::fs::read(&setup).map_err(|e| e.to_string())?);
     let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
@@ -94,11 +91,15 @@ pub fn clean_nvidia_and_restart() -> Result<(), String> {
 }
 
 /// Remove DDU again (silent NSIS uninstaller).
-pub fn uninstall() {
+pub fn uninstall() -> Result<(), String> {
     let un = install_dir().join("uninst.exe");
-    if un.exists() && trust::require_signer(&un, SIGNER).is_ok() {
-        let _ = Command::new(un).arg("/S").status();
+    if !exe_path().try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    check_exe(&un)?;
+    let status = Command::new(un).arg("/S").status().map_err(|e| e.to_string())?;
+    if !status.success() || exe_path().try_exists().map_err(|e| e.to_string())? {
+        return Err(l("Не удалось подтвердить удаление DDU", "DDU removal unconfirmed").into());
     }
+    Ok(())
 }
 
 #[cfg(test)]

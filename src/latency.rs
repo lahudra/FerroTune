@@ -245,35 +245,51 @@ impl Props {
     }
 }
 
-fn stop_session(name: &str) -> u32 {
-    let n = wide(name);
-    let mut p = Props::new(true);
-    unsafe { ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, n.as_ptr(), p.ptr(), EVENT_TRACE_CONTROL_STOP) }
+fn stop_session(handle: CONTROLTRACE_HANDLE, props: &mut Props) -> u32 {
+    unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP) }
 }
 
-fn enable_debug_privilege() {
+struct ModuleAccess(windows_sys::Win32::Foundation::HANDLE, windows_sys::Win32::Security::TOKEN_PRIVILEGES);
+
+impl Drop for ModuleAccess {
+    fn drop(&mut self) {
+        unsafe {
+            if self.1.PrivilegeCount != 0 {
+                windows_sys::Win32::Security::AdjustTokenPrivileges(self.0, 0, &self.1, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn enable_debug_privilege() -> Option<ModuleAccess> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LUID};
     use windows_sys::Win32::Security::*;
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     unsafe {
         let mut token: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) == 0 {
-            return;
+            return None;
         }
         let mut luid = LUID { LowPart: 0, HighPart: 0 };
         let name = wide("SeDebugPrivilege");
         if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
             let tp = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: SE_PRIVILEGE_ENABLED }] };
-            AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            let mut previous: TOKEN_PRIVILEGES = std::mem::zeroed();
+            let mut len = 0;
+            if AdjustTokenPrivileges(token, 0, &tp, std::mem::size_of_val(&previous) as u32, &mut previous, &mut len) != 0 {
+                return Some(ModuleAccess(token, previous));
+            }
         }
         CloseHandle(token);
+        None
     }
 }
 
 /// Loaded kernel modules: (base address, file name), sorted by address.
 fn modules() -> Vec<(u64, String)> {
     use windows_sys::Win32::System::ProcessStatus::{EnumDeviceDrivers, GetDeviceDriverBaseNameW};
-    enable_debug_privilege(); // Windows 11 24H2+ hides kernel addresses without it
+    let _access = enable_debug_privilege(); // Windows 11 24H2+ hides kernel addresses without it
     let mut bases = vec![std::ptr::null_mut(); 1024];
     let mut need = 0u32;
     unsafe {
@@ -309,12 +325,12 @@ fn qpc_freq() -> u64 {
 }
 
 /// The running session, for `stop_at_exit`.
-static RUNNING: Mutex<Option<&'static str>> = Mutex::new(None);
+static RUNNING: Mutex<Option<u64>> = Mutex::new(None);
 
 /// The program closes in the middle of a measurement: without this Windows would go on tracing until the next start.
 pub fn stop_at_exit() {
-    if let Some(name) = RUNNING.lock().ok().and_then(|mut r| r.take()) {
-        stop_session(name);
+    if let Some(value) = RUNNING.lock().ok().and_then(|mut r| r.take()) {
+        stop_session(CONTROLTRACE_HANDLE { Value: value }, &mut Props::new(true));
     }
 }
 
@@ -326,17 +342,19 @@ pub fn measure(secs: u64, cancel: &AtomicBool) -> Result<Report, String> {
 /// The same with a look at the numbers on the way: `tick` gets the seconds so far once a second, and a function that
 /// builds the report up to now. `secs` None = until `cancel`.
 pub fn measure_live(secs: Option<u64>, cancel: &AtomicBool, mut tick: impl FnMut(f64, &dyn Fn() -> Report)) -> Result<Report, String> {
-    let _ = stop_session(SESSION); // left over from a crash
+    let busy = l("Замер задержек уже запущен.", "A latency measurement is already active.");
+    let mut owner = RUNNING.lock().map_err(|_| busy)?;
+    if owner.is_some() { return Err(busy.into()); }
     let since = qpc_now();
     let name = wide(SESSION);
     let mut handle = CONTROLTRACE_HANDLE { Value: 0 };
     let mut props = Props::new(true);
-    let mut err = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
-    let (mut session_name, mut running) = (name.clone(), SESSION);
+    let err = unsafe { StartTraceW(&mut handle, name.as_ptr(), props.ptr()) };
+    let mut session_name = name;
+    if err == 183 { return Err(busy.into()); }
     if err != 0 {
         // Older Windows: fall back to the classic NT Kernel Logger (fails if another tool holds it).
-        running = "NT Kernel Logger";
-        let kname = wide(running);
+        let kname = wide("NT Kernel Logger");
         let mut kprops = Props::new(false);
         let e2 = unsafe { StartTraceW(&mut handle, kname.as_ptr(), kprops.ptr()) };
         if e2 != 0 {
@@ -346,15 +364,11 @@ pub fn measure_live(secs: Option<u64>, cancel: &AtomicBool, mut tick: impl FnMut
                 e => format!("StartTrace: Win32 error {err} / {e}"),
             });
         }
-        err = 0;
         props = kprops;
         session_name = kname;
     }
-    let _ = err;
-
-    if let Ok(mut r) = RUNNING.lock() {
-        *r = Some(running);
-    }
+    *owner = Some(handle.Value);
+    drop(owner);
 
     let freq = qpc_freq();
     let collector = Arc::new(Mutex::new(Collector { since, broken: BROKEN_SECS * freq, felt: FELT_US * freq / 1_000_000, ..Default::default() }));
@@ -365,19 +379,21 @@ pub fn measure_live(secs: Option<u64>, cancel: &AtomicBool, mut tick: impl FnMut
     logfile.Context = Arc::as_ptr(&collector) as *mut _;
     let trace = unsafe { OpenTraceW(&mut logfile) };
     if trace.Value == u64::MAX {
-        unsafe { ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP) };
+        stop_session(handle, &mut props);
         RUNNING.lock().ok().and_then(|mut r| r.take());
         return Err("OpenTrace failed".into());
     }
-    // ProcessTrace blocks until the session stops. `collector` lives on this side until that thread is done.
-    let worker = std::thread::spawn(move || unsafe {
-        ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null());
+    // The callback can run until ProcessTrace returns, even on early exit.
+    let keep_alive = collector.clone();
+    let worker = std::thread::spawn(move || {
+        let _collector = keep_alive;
+        unsafe { ProcessTrace(&trace, 1, std::ptr::null(), std::ptr::null()) }
     });
     let start = Instant::now();
     let mods = std::cell::OnceCell::new();
     let snapshot = |secs: f64, lost: u32, mods: &[(u64, String)]| build_report(&collector.lock().unwrap_or_else(|e| e.into_inner()), mods, freq, secs, lost);
     let mut next = 1.0;
-    while secs.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) && !cancel.load(Ordering::SeqCst) {
+    while !worker.is_finished() && secs.is_none_or(|s| start.elapsed() < Duration::from_secs(s)) && !cancel.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(100));
         let t = start.elapsed().as_secs_f64();
         if t >= next {
@@ -386,14 +402,19 @@ pub fn measure_live(secs: Option<u64>, cancel: &AtomicBool, mut tick: impl FnMut
         }
     }
     let elapsed = start.elapsed().as_secs_f64();
+    let stopped = stop_session(handle, &mut props);
     let lost = unsafe {
-        ControlTraceW(handle, std::ptr::null(), props.ptr(), EVENT_TRACE_CONTROL_STOP);
         // Events that never made it into a buffer, and buffers that came too fast for us.
         (*props.ptr()).EventsLost.saturating_add((*props.ptr()).RealTimeBuffersLost)
     };
+    // A failed stop must not strand a worker waiting for new events.
+    if stopped != 0 { unsafe { CloseTrace(trace) }; }
+    let result = worker.join();
+    if stopped == 0 { unsafe { CloseTrace(trace) }; }
     RUNNING.lock().ok().and_then(|mut r| r.take());
-    let _ = worker.join();
-    unsafe { CloseTrace(trace) };
+    if stopped != 0 { return Err(format!("ControlTrace: {stopped}")); }
+    let rc = result.map_err(|_| "ProcessTrace worker failed")?;
+    if rc != 0 { return Err(format!("ProcessTrace: {rc}")); }
 
     // Drivers may have been loaded meanwhile: the list is read anew.
     Ok(snapshot(elapsed, lost, &modules()))
@@ -500,6 +521,18 @@ mod tests {
 
     /// A real case: "30409765683 us", the PC's whole uptime, from one event without a start time.
     #[test]
+    fn active_measurement_is_not_interrupted() {
+        // Only the in-process guard is exercised. No ETW APIs are called.
+        let mut state = RUNNING.lock().unwrap();
+        if state.is_some() { return; }
+        *state = Some(42);
+        drop(state);
+        let result = measure(0, &AtomicBool::new(true));
+        assert_eq!(RUNNING.lock().unwrap().take(), Some(42));
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn events_without_a_start_time_are_dropped() {
         let since = 300_000_000_000;
         assert_eq!(run_time(since, 0, since + 5_000), None);
@@ -558,7 +591,9 @@ mod tests {
         eprintln!("{seen:?}; {:.1} s, max {:.1} us, 99.9% {:.1} us, long {}, lost {}", r.secs, r.max_dpc_us, r.dpc999_us, r.long_runs, r.lost);
         assert!(seen.len() >= 4 && seen.windows(2).all(|w| w[1].1 >= w[0].1) && seen.last().unwrap().1 > 0);
         assert!(r.dpc999_us > 0.0 && r.dpc999_us <= r.max_dpc_us && r.lost == 0);
-        assert_eq!(stop_session(SESSION), 4201, "the session is gone"); // ERROR_WMI_INSTANCE_NOT_FOUND
+        let mut props = Props::new(true);
+        let status = unsafe { ControlTraceW(CONTROLTRACE_HANDLE { Value: 0 }, wide(SESSION).as_ptr(), props.ptr(), EVENT_TRACE_CONTROL_QUERY) };
+        assert_eq!(status, 4201, "the session is gone"); // ERROR_WMI_INSTANCE_NOT_FOUND
     }
 
     /// Only meaningful as administrator: `cargo test latency_live -- --ignored`.

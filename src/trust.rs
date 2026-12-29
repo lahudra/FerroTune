@@ -18,7 +18,7 @@ use crate::sys::wide;
 
 /// Verify the file's Authenticode signature and return the signer's name ("NVIDIA Corporation").
 pub fn signer(path: &Path) -> Result<String, String> {
-    let wpath = wide(&path.to_string_lossy());
+    let wpath = wide(path.to_str().ok_or("Invalid file path")?);
     let mut file = WINTRUST_FILE_INFO {
         cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
         pcwszFilePath: wpath.as_ptr(),
@@ -122,10 +122,11 @@ unsafe fn leaf_name(state: HANDLE) -> Option<String> {
         return None;
     }
     let sgnr = WTHelperGetProvSignerFromChain(prov, 0, 0, 0);
-    if sgnr.is_null() || (*sgnr).csCertChain == 0 {
+    if sgnr.is_null() || (*sgnr).csCertChain == 0 || (*sgnr).pasCertChain.is_null() {
         return None;
     }
     let cert = (*(*sgnr).pasCertChain).pCert;
+    if cert.is_null() { return None; }
     let mut buf = [0u16; 256];
     let n = CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, std::ptr::null(), buf.as_mut_ptr(), buf.len() as u32);
     (n > 1).then(|| String::from_utf16_lossy(&buf[..n as usize - 1]))
@@ -145,9 +146,26 @@ pub fn require_signer(path: &Path, expected: &str) -> Result<(), String> {
 /// inherited by everything inside, parent permissions not inherited.
 const ADMIN_ONLY: &str = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
 
+/// Validate each parent before creating the next directory or setting permissions.
+pub(crate) fn work_dir(name: &str) -> Result<std::path::PathBuf, String> {
+    let mut root = std::path::PathBuf::from(std::env::var_os("ProgramData").ok_or("ProgramData")?);
+    crate::sys::safe_path(&root)?;
+    for part in ["FerroTune", name] {
+        root.push(part);
+        if let Err(e) = std::fs::create_dir(&root) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists || !root.is_dir() {
+                return Err(format!("{}: {e}", root.display()));
+            }
+        }
+        admin_only(&root)?;
+    }
+    Ok(root)
+}
+
 /// Make `path` (file or folder) writable only by administrators, replacing whatever was set
 /// before (also if someone else created it first: the owner is reset too).
 pub fn admin_only(path: &Path) -> Result<(), String> {
+    crate::sys::safe_path(path)?;
     unsafe {
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(ADMIN_ONLY).as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
@@ -156,8 +174,13 @@ pub fn admin_only(path: &Path) -> Result<(), String> {
         let (mut present, mut defaulted) = (0, 0);
         let mut dacl: *mut ACL = std::ptr::null_mut();
         let mut owner: PSID = std::ptr::null_mut();
-        GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted);
-        GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted);
+        if GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) == 0
+            || present == 0 || dacl.is_null()
+            || GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) == 0 || owner.is_null()
+        {
+            windows_sys::Win32::Foundation::LocalFree(sd as _);
+            return Err("Invalid security descriptor".into());
+        }
         let r = SetNamedSecurityInfoW(
             wide(&path.to_string_lossy()).as_ptr(),
             SE_FILE_OBJECT,

@@ -44,7 +44,7 @@ struct Load {
 }
 
 fn scale() -> f64 {
-    std::env::var("FERROTUNE_GB_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5)
+    if cfg!(debug_assertions) { std::env::var("FERROTUNE_GB_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1.5) } else { 1.5 }
 }
 
 /// The round script: `t` = seconds since start, `frame` adds jitter and rare spikes.
@@ -277,7 +277,7 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
                 Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
                 ..Default::default()
             };
-            let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None).map_err(e)?;
+            let swap = factory.CreateSwapChainForHwnd(&device, hwnd.0, &desc, None, None).map_err(e)?;
             let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(e)?;
             let mut rtv = None;
             device.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(e)?;
@@ -325,7 +325,6 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
                     let mut msg: MSG = std::mem::zeroed();
                     while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
                         if msg.message == WM_QUIT {
-                            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd.0);
                             return Err("aborted".into());
                         }
                         TranslateMessage(&msg);
@@ -353,7 +352,6 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
                     while pool.left.load(Ordering::SeqCst) != 0 {
                         if Instant::now() > deadline {
                             drop(g);
-                            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd.0);
                             return Err("benchmark worker stopped".into());
                         }
                         g = pool.done.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
@@ -371,7 +369,7 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
                     ctx.DrawInstanced(3, 1, 0, 3 + i);
                 }
                 ctx.DrawInstanced(3, 1, 0, 2);
-                let _ = swap.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+                swap.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok().map_err(e)?;
 
                 let now = Instant::now();
                 if t > WARMUP {
@@ -383,7 +381,6 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
                 }
             }
             std::hint::black_box((at, cold_at));
-            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd.0);
             Ok(analyze(&times))
         }
     })();
@@ -394,29 +391,17 @@ pub fn run(secs: u64) -> std::result::Result<Result, String> {
 /// Entry for `ferrotune --bench-game <secs> [--out <file>]`.
 pub fn main(args: &[String]) -> i32 {
     let secs = args.first().and_then(|s| s.parse().ok()).unwrap_or(DEFAULT_SECS).clamp(10, 600);
-    let out = args.iter().skip_while(|a| *a != "--out").nth(1);
-    let (code, text) = match run(secs) {
-        Ok(r) => (0, serde_json::to_string(&r).unwrap_or_default()),
-        Err(e) => (1, format!("{{\"error\":{}}}", serde_json::to_string(&e).unwrap_or_default())),
-    };
-    match out {
-        Some(p) => {
-            let _ = std::fs::write(p, &text);
-        }
-        None => println!("{text}"),
-    }
-    code
+    crate::bench::write_out(args, run(secs))
 }
 
 /// Run in a separate FerroTune process (its own full-screen window) and wait for the result.
 pub fn run_child(secs: u64) -> std::result::Result<Result, String> {
-    let out = std::env::temp_dir().join(format!("ferrotune-gamebench-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let out = crate::bench::result_path()?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let st = std::process::Command::new(exe).arg(FLAG).arg(secs.to_string()).arg("--out").arg(&out).status().map_err(|e| e.to_string())?;
     let text = std::fs::read_to_string(&out).map_err(|_| format!("benchmark: {st}"))?;
     let _ = std::fs::remove_file(&out);
-    if text.contains("\"error\"") {
+    if !st.success() || text.contains("\"error\"") {
         return Err(if text.contains("aborted") { crate::sys::l("Замер отменён", "Benchmark cancelled").into() } else { text });
     }
     serde_json::from_str(&text).map_err(|_| text)
@@ -443,7 +428,7 @@ fn load(name: &str) -> Option<Saved> {
 
 /// (latest, the one before it)
 pub fn history() -> (Option<Saved>, Option<Saved>) {
-    if std::env::var("FERROTUNE_GB_DEMO").is_ok() {
+    if cfg!(debug_assertions) && std::env::var("FERROTUNE_GB_DEMO").is_ok() {
         // screenshots only
         let s = |when: &str, avg, low1, low01| Some(Saved { when: when.into(), avg, low1, low01 });
         return (s("11.12 20:05", 624.0, 225.0, 146.0), s("11.12 19:40", 598.0, 204.0, 131.0));

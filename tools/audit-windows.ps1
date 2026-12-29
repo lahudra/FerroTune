@@ -2,6 +2,7 @@
 $ErrorActionPreference='Stop'
 $os=Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $services=foreach($n in 'DiagTrack','dmwappushservice','WerSvc','DPS','WdiServiceHost','WdiSystemHost',
+'diagsvc','wercplsupport','TroubleshootingSvc','whesvc',
 'diagnosticshub.standardcollector.service','PcaSvc','TrkWks','WpcMonSvc','CscService','RetailDemo','PhoneSvc','Fax',
 'Spooler','PrintNotify','PrintScanBrokerService','stisvc','MapsBroker','StorSvc','WlanSvc','bthserv',
 'RpcSs','DcomLaunch','RpcEptMapper','NlaSvc','Dnscache','Dhcp','BFE','mpssvc','WinDefend','SysMain','WSearch'){

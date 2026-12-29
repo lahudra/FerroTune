@@ -72,8 +72,8 @@ fn refresh(ui: &AppWindow) {
                 single: format!("{:.1}", b.single).into(),
                 multi: format!("{:.1}", b.multi).into(),
                 efficiency: b.efficiency.map_or_else(|| "—".to_owned(), |e| format!("{e:.2}")).into(),
-                single_bar: (b.single / single) as f32,
-                multi_bar: (b.multi / multi) as f32,
+                single_bar: if single > 0.0 { (b.single / single) as f32 } else { 0.0 },
+                multi_bar: if multi > 0.0 { (b.multi / multi) as f32 } else { 0.0 },
                 selected: b.selected,
             }).collect::<Vec<_>>();
             scores.push(ModelRc::new(VecModel::from(bars)));

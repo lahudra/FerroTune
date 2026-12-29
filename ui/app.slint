@@ -1,4 +1,4 @@
-﻿import "fonts/Onest-400.ttf";
+import "fonts/Onest-400.ttf";
 import "fonts/Onest-500.ttf";
 import "fonts/Onest-600.ttf";
 import "fonts/Onest-700.ttf";
@@ -29,6 +29,8 @@ export struct TweakRow {
     id: string,
     title: string,
     desc: string,
+    service-details: string,
+    nested-service: bool,
     category: string,
     advanced: bool,
     risky: bool,
@@ -39,7 +41,6 @@ export struct TweakRow {
     available: bool,
     reason: string,
     restart: string,
-    can-undo: bool,
     tags: [string],
 }
 
@@ -581,6 +582,8 @@ global Tags {
 component TweakCard inherits Rectangle {
     in property <TweakRow> tw;
     callback toggle;
+    callback expand;
+    property <bool> expandable: tw.id == "telemetry";
     // On = applied; a pending flip shows the state it will have after "Apply changes".
     property <bool> applied: tw.status == 2;
     property <bool> on: applied != tw.selected;
@@ -588,39 +591,75 @@ component TweakCard inherits Rectangle {
     background: tw.selected ? C.accent2.with-alpha(0.06) : ta.has-hover && tw.available ? C.card-hover : C.card;
     border-width: 1px;
     border-color: tw.selected ? C.accent2.with-alpha(0.7) : tw.risky ? C.bad.with-alpha(0.35) : ta.has-hover && tw.available ? C.line.brighter(0.25) : C.line;
-    opacity: tw.available ? 1.0 : 0.75;
+    opacity: tw.available || expandable ? 1.0 : 0.75;
     animate background, border-color { duration: 120ms; }
-    ta := TouchArea { enabled: tw.available; mouse-cursor: tw.available ? pointer : default; clicked => { root.toggle(); } }
-    HorizontalLayout {
-        padding: 16px; padding-left: 18px; spacing: 16px;
-        VerticalLayout {
-            spacing: 7px; horizontal-stretch: 1;
-            FlexboxLayout {
-                alignment: start; cross-axis-alignment: center;
-                spacing: 8px;
-                Text { text: tw.title; color: C.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
-                for g in tw.tags : Badge { text: Tags.text(g); fg: Tags.color(g); }
-                if tw.risky : Badge { text: L.t("опасно", "risky"); fg: C.bad; }
+    ta := TouchArea {
+        y: 0px;
+        height: header.height;
+        enabled: tw.available || root.expandable;
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { if root.expandable { root.expand(); } else { root.toggle(); } }
+    }
+    VerticalLayout {
+        header := HorizontalLayout {
+            padding: 16px; padding-left: 18px; spacing: 16px;
+            VerticalLayout {
+                spacing: 7px; horizontal-stretch: 1;
+                FlexboxLayout {
+                    alignment: start; cross-axis-alignment: center;
+                    spacing: 8px;
+                    Text { text: tw.title; color: C.text; font-size: 15px; font-weight: 600; vertical-alignment: center; }
+                    for g in tw.tags : Badge { text: Tags.text(g); fg: Tags.color(g); }
+                    if tw.risky : Badge { text: L.t("опасно", "risky"); fg: C.bad; }
+                }
+                Text { text: tw.desc; color: C.dim; font-size: 13px; wrap: word-wrap; }
+                HorizontalLayout {
+                    spacing: 12px;
+                    if tw.selected : Text {
+                        text: root.on ? L.t("Включится после «Применить изменения»", "Turns on with Apply changes") : L.t("Выключится и вернётся как было после «Применить изменения»", "Turns off and goes back to how it was with Apply changes");
+                        color: C.accent2; font-size: 12px; font-weight: 600;
+                    }
+                    if !tw.selected && tw.status == 1 : Text {
+                        text: L.t("Частично: часть уже выключена вручную или другой программой. Включи, чтобы довести до конца.", "Partly done: some of it was already changed by hand or by another tool. Switch on to finish it.");
+                        color: C.warn; font-size: 12px; font-weight: 600;
+                    }
+                    if !tw.selected && tw.status != 1 && tw.restart != "" : Text { text: L.t("Заработает ", "Takes effect ") + tw.restart; color: C.dim; font-size: 12px; }
+                    if !tw.available : Text { text: L.t("Недоступно: ", "Unavailable: ") + tw.reason; color: C.warn; font-size: 12px; }
+                    Rectangle { horizontal-stretch: 1; }
+                }
             }
-            Text { text: tw.desc; color: C.dim; font-size: 13px; wrap: word-wrap; }
-            HorizontalLayout {
-                spacing: 12px;
-                if tw.selected : Text {
-                    text: root.on ? L.t("Включится после «Применить изменения»", "Turns on with Apply changes") : L.t("Выключится и вернётся как было после «Применить изменения»", "Turns off and goes back to how it was with Apply changes");
-                    color: C.accent2; font-size: 12px; font-weight: 600;
-                }
-                if !tw.selected && tw.status == 1 : Text {
-                    text: L.t("Частично: часть уже выключена вручную или другой программой. Включи, чтобы довести до конца.", "Partly done: some of it was already changed by hand or by another tool. Switch on to finish it.");
-                    color: C.warn; font-size: 12px; font-weight: 600;
-                }
-                if !tw.selected && tw.status != 1 && tw.restart != "" : Text { text: L.t("Заработает ", "Takes effect ") + tw.restart; color: C.dim; font-size: 12px; }
-                if !tw.available : Text { text: L.t("Недоступно: ", "Unavailable: ") + tw.reason; color: C.warn; font-size: 12px; }
-                Rectangle { horizontal-stretch: 1; }
+            VerticalLayout {
+                alignment: center;
+                Toggle { label: tw.title; on: root.on; enabled: tw.available; toggled(v) => { root.toggle(); } }
             }
         }
+        @children
+    }
+}
+
+component ServiceGroup inherits VerticalLayout {
+    in property <TweakRow> tw;
+    callback toggle;
+    spacing: 6px;
+    padding-top: 8px;
+    Rectangle { height: 1px; background: C.line; }
+    HorizontalLayout {
+        spacing: 12px;
         VerticalLayout {
-            alignment: center;
-            Toggle { label: tw.title; on: root.on; enabled: tw.available; toggled(v) => { root.toggle(); } }
+            horizontal-stretch: 1; spacing: 4px;
+            Text { text: tw.title; color: C.text; font-weight: 600; font-size: 14px; wrap: word-wrap; }
+            Text { text: tw.service-details; color: C.text; font-size: 13px; wrap: word-wrap; }
+            Text { text: tw.desc; color: C.dim; font-size: 12px; wrap: word-wrap; }
+            if !tw.available : Text { text: tw.reason; color: C.warn; font-size: 12px; wrap: word-wrap; }
+            if tw.selected : Text {
+                text: tw.status == 2 ? L.t("К откату", "Pending undo") : L.t("К отключению", "Pending disable");
+                color: C.accent2; font-size: 12px;
+            }
+        }
+        Toggle {
+            y: (parent.height - self.height) / 2;
+            label: tw.title; on: (tw.status == 2) != tw.selected; enabled: tw.available;
+            toggled(v) => { root.toggle(); }
         }
     }
 }
@@ -971,6 +1010,13 @@ export component AppWindow inherits Window {
 
     in property <[HwRow]> hw;
     in property <[TweakRow]> tweaks;
+    in property <int> tweak-count;
+    in property <int> pending-services;
+    property <bool> services-open;
+    function expand-services() {
+        root.services-open = !root.services-open;
+        if root.services-open { root.refresh-services(); }
+    }
     in property <string> version;
     in property <string> status-text;
     in property <bool> busy;
@@ -979,7 +1025,7 @@ export component AppWindow inherits Window {
     in property <[DrvRow]> drv-rows;
     in property <bool> ram-ryzen;
     in property <string> ram-status;
-    in property <bool> ram-loading: true;
+    in property <bool> ram-loading;
     in property <bool> ram-has;
     in property <bool> ram-need-pawnio;
     in property <string> ram-title;
@@ -1006,7 +1052,6 @@ export component AppWindow inherits Window {
     callback drv-run(int);
     in property <int> applied-count;
     in property <int> selected-count;
-    in property <int> undo-count;
     in-out property <int> page: 0;
     in-out property <string> filter: "all";
 
@@ -1106,6 +1151,7 @@ export component AppWindow inherits Window {
     in-out property <bool> nv-t-hda: false;
     in-out property <bool> nv-t-ansel: false;
     in-out property <bool> nv-auto-reboot: true;
+    in-out property <bool> nv-clear-shaders: true;
     in-out property <bool> nv-confirm: false;
     callback nv-mode-changed();
     callback nv-toggle(int);
@@ -1165,7 +1211,11 @@ export component AppWindow inherits Window {
     in property <[AppRow]> deb-rows;
     in property <bool> deb-busy;
     in property <string> deb-status;
+    in property <int> deb-remnant-count;
+    in-out property <bool> deb-remnant-on: false;
+    changed deb-remnant-on => { root.deb-onedrive-changed(); }
     in property <bool> deb-onedrive;
+    in property <bool> deb-onedrive-leftovers;
     in-out property <bool> deb-onedrive-on: false;
     in property <[AppRow]> deb-gone;
     in property <string> deb-summary;
@@ -1320,8 +1370,8 @@ export component AppWindow inherits Window {
 
     callback toggle(int);
     callback apply-selected();
-    callback undo-selected();
     callback select-common();
+    callback refresh-services();
     in-out property <bool> risky-ask;
     in-out property <bool> risky-confirmed;
     in property <string> risky-names;
@@ -1438,7 +1488,7 @@ export component AppWindow inherits Window {
                         }
                         if root.ck-bad : VerticalLayout {
                             alignment: center;
-                            Btn { text: root.ck-busy ? L.t("Чиню…", "Repairing…") : L.t("Починить", "Repair"); primary: true; enabled: root.elevated && !root.ck-busy && !root.oc-busy && !root.ua-busy; clicked => { root.ck-fix(); } }
+                            Btn { text: root.ck-busy ? L.t("Чиню…", "Repairing…") : L.t("Починить", "Repair"); primary: true; enabled: root.elevated && !root.busy && !root.ck-busy && !root.oc-busy && !root.ua-busy; clicked => { root.ck-fix(); } }
                         }
                     }
                 }
@@ -1464,7 +1514,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 Rectangle {
                                     width: 230px; height: 56px; border-radius: 16px;
-                                    property <bool> live: !root.oc-busy && root.elevated && (root.oc-count > 0 || root.oc-aa);
+                                    property <bool> live: !root.oc-busy && !root.busy && !root.ua-busy && !root.ck-busy && root.elevated && (root.oc-count > 0 || root.oc-aa);
                                     background: !live ? C.card : octa.pressed ? @linear-gradient(90deg, C.accent.darker(0.15), C.accent2.darker(0.15)) : @linear-gradient(90deg, C.accent, C.accent2);
                                     drop-shadow-blur: live && octa.has-hover ? 26px : 14px; drop-shadow-color: live ? C.accent.with-alpha(0.45) : transparent;
                                     transform-scale-x: octa.pressed ? 0.97 : 1.0; transform-scale-y: octa.pressed ? 0.97 : 1.0;
@@ -1489,10 +1539,10 @@ export component AppWindow inherits Window {
                         Rectangle { height: 1px; background: C.text.with-alpha(0.08); }
                         HorizontalLayout {
                             spacing: 16px;
-                            Text { text: L.t("Твики включены: ", "Tweaks on: ") + root.applied-count + " / " + root.tweaks.length; color: C.text; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: L.t("Твики включены: ", "Tweaks on: ") + root.applied-count + " / " + root.tweak-count; color: C.text; font-size: 13px; font-weight: 600; vertical-alignment: center; }
                             HeatBar {
                                 horizontal-stretch: 1; y: (parent.height - self.height) / 2;
-                                value: root.tweaks.length == 0 ? 0 : root.applied-count / root.tweaks.length * root.fill;
+                                value: root.tweak-count == 0 ? 0 : root.applied-count / root.tweak-count * root.fill;
                             }
                             Btn { text: L.t("Открыть твики", "Open tweaks"); clicked => { root.page = 1; } }
                         }
@@ -1656,7 +1706,7 @@ export component AppWindow inherits Window {
                             }
                             if !root.ua-confirm : Btn {
                                 icon: "undo"; text: L.t("Откатить всё", "Undo everything");
-                                enabled: root.elevated && !root.ua-busy && root.ua-count > 0 && !root.oc-busy && !root.plans-busy;
+                                enabled: root.elevated && !root.ua-busy && !root.busy && !root.ck-busy && root.ua-count > 0 && !root.oc-busy && !root.plans-busy;
                                 clicked => { root.ua-confirm = true; }
                             }
                         }
@@ -1716,7 +1766,47 @@ export component AppWindow inherits Window {
                         for t[i] in root.tweaks : VerticalLayout {
                             if t.common && (root.filter == "all" || t.category == root.filter) : VerticalLayout {
                                 padding-bottom: 10px;
-                                TweakCard { tw: t; toggle => { root.toggle(i); } }
+                                TweakCard {
+                                    tw: t;
+                                    toggle => { root.toggle(i); }
+                                    expand => { root.expand-services(); }
+                                    if t.id == "telemetry" : VerticalLayout {
+                                        padding-left: 18px; padding-right: 16px; padding-bottom: 14px; spacing: 8px;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Btn {
+                                                text: root.services-open ? L.t("Свернуть службы", "Hide services") : L.t("Показать службы", "Show services");
+                                                clicked => { root.expand-services(); }
+                                            }
+                                            if root.pending-services > 0 : Text {
+                                                text: L.t("Изменений: ", "Pending: ") + root.pending-services;
+                                                color: C.accent2; font-size: 12px; vertical-alignment: center;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
+                                            if root.services-open : Btn {
+                                                text: L.t("Обновить службы", "Refresh services");
+                                                enabled: !root.busy && !root.ua-busy && !root.oc-busy;
+                                                clicked => { root.refresh-services(); }
+                                            }
+                                        }
+                                        if root.services-open : VerticalLayout {
+                                            spacing: 5px;
+                                            Text { text: t.service-details; color: C.text; font-size: 13px; wrap: word-wrap; }
+                                            Text {
+                                                text: L.t("DiagTrack управляется основным переключателем. Остальные службы выбираются отдельно. Уже запущенные службы могут работать до перезагрузки.",
+                                                          "The main switch controls DiagTrack. Choose the other services separately. Running services may stay active until reboot.");
+                                                color: C.dim; font-size: 12px; wrap: word-wrap;
+                                            }
+                                            // Empty rows for unrelated tweaks must not accumulate spacing.
+                                            VerticalLayout {
+                                                spacing: 0px;
+                                                for child[k] in root.tweaks : VerticalLayout {
+                                                    if child.nested-service : ServiceGroup { tw: child; toggle => { root.toggle(k); } }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if root.filter == "all" : SectionHead {
@@ -1725,7 +1815,7 @@ export component AppWindow inherits Window {
                                       "Whether these help depends on your hardware and how you use the PC. Read and pick yourself.");
                         }
                         for t[i] in root.tweaks : VerticalLayout {
-                            if !t.common && (root.filter == "all" || t.category == root.filter) : VerticalLayout {
+                            if !t.common && !t.nested-service && (root.filter == "all" || t.category == root.filter) : VerticalLayout {
                                 padding-bottom: 10px;
                                 TweakCard { tw: t; toggle => { root.toggle(i); } }
                             }
@@ -1760,7 +1850,7 @@ export component AppWindow inherits Window {
                         BarBtn {
                             text: L.t("Применить изменения", "Apply changes") + (root.selected-count > 0 ? " (" + root.selected-count + ")" : "");
                             primary: true;
-                            enabled: !root.busy && root.elevated && root.selected-count > 0;
+                            enabled: !root.busy && !root.oc-busy && !root.ua-busy && !root.ck-busy && root.elevated && root.selected-count > 0;
                             clicked => { root.apply-selected(); }
                         }
                     }
@@ -2138,6 +2228,12 @@ export component AppWindow inherits Window {
                                 note: L.t("Display Driver Uninstaller вычищает драйвер NVIDIA целиком и перезагружает ПК. После входа в Windows FerroTune сам ставит новый драйвер. На время Windows запрещается ставить свой драйвер (твик «Windows не ставит драйверы сама», откатывается).",
                                           "Display Driver Uninstaller wipes the NVIDIA driver completely and restarts the PC. After you sign in, FerroTune installs the new driver by itself. Windows is kept from installing its own driver (tweak \"Windows does not install drivers by itself\", undoable).");
                             }
+                            CheckRow {
+                                checked <=> root.nv-clear-shaders; enabled: !root.nv-busy; toggled => { root.nv-confirm = false; }
+                                title: L.t("Очистить кэш шейдеров после установки", "Clear shader caches after installation");
+                                note: L.t("Кэш NVIDIA и DirectX. При первом запуске игры могут дольше загружаться, пока шейдеры собираются заново.",
+                                          "NVIDIA and DirectX caches. Games may take longer to load while shaders are rebuilt.");
+                            }
                         }
                     }
                     if root.nv-confirm : Card {
@@ -2280,10 +2376,10 @@ export component AppWindow inherits Window {
                                 text: L.t("Обычная установка запускает AMD Setup. Для ноутбуков и гибридной графики проверь поддержку производителя. Для отката используй «Вернуть драйвер» или сохранённый INF в диспетчере устройств.", "Normal installation opens AMD Setup. Check OEM support for laptops and hybrid graphics. Use Roll Back Driver or the saved INF in Device Manager.");
                                 color: C.dim; font-size: 13px; wrap: word-wrap;
                             }
-                            CheckRow { checked <=> root.am-slim; title: L.t("Подготовить только драйвер", "Stage driver only"); note: L.t("Без Adrenalin и его фоновых приложений. Экспорт текущего INF. Установка вручную.", "Excludes Adrenalin and background apps. Exports the current driver. Manual installation."); }
-                            if root.am-slim : CheckRow { checked <=> root.am-audio; title: L.t("Включить HDMI / DisplayPort Audio","Include HDMI / DisplayPort Audio"); note: L.t("Для звука на мониторе или ТВ.","For monitor or TV audio."); }
+                            CheckRow { checked <=> root.am-slim; enabled: !root.am-busy; title: L.t("Подготовить только драйвер", "Stage driver only"); note: L.t("Без Adrenalin и его фоновых приложений. Экспорт текущего INF. Установка вручную.", "Excludes Adrenalin and background apps. Exports the current driver. Manual installation."); }
+                            if root.am-slim : CheckRow { checked <=> root.am-audio; enabled: !root.am-busy; title: L.t("Включить HDMI / DisplayPort Audio","Include HDMI / DisplayPort Audio"); note: L.t("Для звука на мониторе или ТВ.","For monitor or TV audio."); }
                             if !root.am-slim : CheckRow {
-                                checked <=> root.am-no-wu;
+                                checked <=> root.am-no-wu; enabled: !root.am-busy;
                                 title: L.t("Не давать Windows подменять драйвер", "Keep Windows from replacing the driver");
                                 note: L.t("Перед установкой включает твик «Windows не ставит драйверы сама»: иначе Windows Update может поставить свою версию поверх выбранной. Откатывается во вкладке «Твики».",
                                           "Turns on the tweak \"Windows does not install drivers by itself\" first, or Windows Update may put its own version over the chosen one. Undo it on the Tweaks page.");
@@ -2576,7 +2672,7 @@ export component AppWindow inherits Window {
                 width: 100%;
                 Head {
                     title: root.uninstall-review ? (root.uninstall-files ? L.t("2/2 · Файлы и ярлыки", "2/2 · Files and shortcuts") : L.t("1/2 · Реестр и службы", "1/2 · Registry and services")) : L.t("Деинсталлятор", "Uninstaller");
-                    note: root.uninstall-review ? L.t("Выбери объекты для карантина. Защищённые строки доступны для просмотра.", "Select items to quarantine. Protected rows are read-only.") : L.t("После удаления проверим реестр, затем файлы. Откат возвращает только объекты карантина.", "After uninstall, review registry entries and then files. Restore only returns quarantined items.");
+                    note: root.uninstall-review ? L.t("Выбери остатки и способ очистки. Откат доступен только для карантина.", "Select leftovers and how to remove them. Only quarantined items can be restored.") : L.t("После удаления проверим реестр, затем файлы. Откат возвращает только объекты карантина.", "After uninstall, review registry entries and then files. Restore only returns quarantined items.");
                 }
                 padding: 24px; spacing: 8px;
                 HorizontalLayout {
@@ -2612,6 +2708,10 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing:8px;
                     Rectangle { horizontal-stretch: 1; }
+                    if root.uninstall-review && root.uninstall-count > 0 : BarBtn {
+                        text: L.t("Удалить навсегда · ","Delete permanently · ") + root.uninstall-count;
+                        enabled: !root.uninstall-busy; clicked => { root.uninstall-action(-10); }
+                    }
                     if root.uninstall-review : BarBtn {
                         text: root.uninstall-files ? L.t("В карантин · ","Quarantine · ")+root.uninstall-count :
                             (root.uninstall-count > 0 ? L.t("В карантин и далее · ","Quarantine and next · ")+root.uninstall-count : L.t("Далее · поиск файлов","Next · scan files"));
@@ -2624,14 +2724,14 @@ export component AppWindow inherits Window {
                 padding: 32px; padding-bottom: 16px; spacing: 14px;
                 Head {
                     title: L.t("Удаление мусора", "Remove bloat");
-                    note: L.t("Удаление для текущего и новых профилей. Возможна потеря данных. Возврат зависит от наличия пакета. Компоненты Xbox выбираются отдельно.", "Removal affects this and new profiles. Data may be lost. Recovery depends on package availability. Select Xbox components separately.");
+                    note: L.t("Удаление для текущего и новых профилей. Данные приложений и проверенные остатки удаляются безвозвратно. Компоненты Xbox выбираются отдельно.", "Removal affects this and new profiles. App data and verified leftovers are permanently deleted. Select Xbox components separately.");
                 }
                 Scroll {
                     vertical-stretch: 1;
                     VerticalLayout {
                         padding-right: 12px; spacing: 8px; alignment: start;
                         Text { text: L.t("Удаление затрагивает текущий профиль и новые профили. Данные приложений могут быть потеряны. Другие пользователи сохранят свои копии. ? — нет доступа к проверке.", "Removal affects this account and new profiles. App data may be lost. Other accounts keep their copies. ? means inspection unavailable."); color: C.dim; font-size: 12px; wrap: word-wrap; }
-                        if root.deb-rows.length == 0 && !root.deb-onedrive && !root.deb-busy : Card {
+                        if root.deb-rows.length == 0 && root.deb-remnant-count == 0 && !root.deb-onedrive && !root.deb-busy : Card {
                             HorizontalLayout {
                                 padding: 24px; spacing: 20px;
                                 Rectangle {
@@ -2655,9 +2755,19 @@ export component AppWindow inherits Window {
                                 padding: 14px;
                                 CheckRow {
                                     checked <=> root.deb-onedrive-on;
-                                    title: "OneDrive";
-                                    note: L.t("Удаляется программа и автозапуск синхронизации. Файлы, уже лежащие на ПК, остаются в папке OneDrive; файлы только в облаке остаются в облаке.",
+                                    title: root.deb-onedrive-leftovers ? L.t("Остатки OneDrive", "OneDrive leftovers") : "OneDrive";
+                                    note: root.deb-onedrive-leftovers ? L.t("Удалит кэш, служебные настройки и пустую папку со значком OneDrive. Папки с личными файлами сохранятся.", "Removes caches, settings and the empty OneDrive icon folder. Folders with personal files stay intact.") : L.t("Удаляется программа и автозапуск синхронизации. Файлы, уже лежащие на ПК, остаются в папке OneDrive; файлы только в облаке остаются в облаке.",
                                               "Removes the app and its sync at startup. Files already on this PC stay in the OneDrive folder; cloud-only files stay in the cloud.");
+                                }
+                            }
+                        }
+                        if root.deb-remnant-count > 0 : Card {
+                            VerticalLayout {
+                                padding: 14px;
+                                CheckRow {
+                                    checked <=> root.deb-remnant-on;
+                                    title: L.t("Остатки удалённых приложений · ", "Removed app leftovers · ") + root.deb-remnant-count;
+                                    note: L.t("Безвозвратно удалит проверенные служебные файлы и ключи. Для удалённого Xbox возможен сброс кэша входа и настроек кнопки Game Bar.", "Permanently removes verified files and registry entries. May reset Xbox sign-in cache and Game Bar controller shortcuts after removal.");
                                 }
                             }
                         }
@@ -2728,7 +2838,7 @@ export component AppWindow inherits Window {
                 }
                 if root.deb-status != "" : Scroll {
                     max-height: 96px; vertical-stretch: 0;
-                    Text { text: root.deb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
+                    Text { width: parent.width - 16px; text: root.deb-status; color: C.dim; font-size: 12px; wrap: word-wrap; }
                 }
                 Bar {
                     HorizontalLayout {
@@ -3457,14 +3567,44 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    Card {
+                        VerticalLayout {
+                            padding: 22px; spacing: 10px; alignment: start;
+                            Text { text: L.t("ОГРОМНАЯ БЛАГОДАРНОСТЬ", "SPECIAL THANKS"); color: C.accent2; font-size: 20px; font-weight: 700; wrap: word-wrap; }
+                            Text { text: "DEVELOPERS & OPTIMIZATION COMMUNITY"; color: C.dim; font-size: 13px; font-weight: 700; wrap: word-wrap; }
+                            for credit in [
+                                "CHRIS TITUS TECH — WINUTIL",
+                                "FR33THY — OPTIMIZATION GUIDES",
+                                "FPSHEAVEN — TINYBOOST & SIMPLE_POWER_MANAGER & OPTIMIZATION GUIDES"
+                            ] : Text { text: credit; color: C.text; font-size: 15px; font-weight: 700; wrap: word-wrap; }
+                            Rectangle { height: 1px; background: C.line; }
+                            Text { text: "SOFTWARE & TOOLS"; color: C.dim; font-size: 13px; font-weight: 700; }
+                            HorizontalLayout {
+                                spacing: 16px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 7px; alignment: start;
+                                    for tool in [
+                                        "NVCLEANSTALL", "DDU (DISPLAY DRIVER UNINSTALLER)", "NVIDIA PROFILE INSPECTOR",
+                                        "DEVICE CLEANUP TOOL", "IRQCONTROL", "LATENCYMON", "AUTORUNS",
+                                        "REVO UNINSTALLER", "GEEK UNINSTALLER"
+                                    ] : Text { text: tool; color: C.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1; spacing: 7px; alignment: start;
+                                    for tool in [
+                                        "ZENTIMINGS", "TESTMEM5", "CORECYCLER", "PRIME95", "Y-CRUNCHER", "HWINFO",
+                                        "CINEBENCH R23", "LAUNCHTIMERRESOLUTION", "SWITCH POWER SCHEME (SORDUM)", "FAN CONTROL"
+                                    ] : Text { text: tool; color: C.text; font-size: 14px; font-weight: 600; wrap: word-wrap; }
+                                }
+                            }
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 16px;
                         Card {
                             horizontal-stretch: 1;
                             VerticalLayout {
                                 padding: 20px; spacing: 10px; alignment: start;
-                                Text { text: L.t("Огромная благодарность", "Special thanks"); color: C.accent2; font-size: 20px; font-weight: 700; wrap: word-wrap; }
-                                Text { text: "FR33THY · FPSHEAVEN · Chris Titus Tech (WinUtil)"; color: C.text; font-size: 16px; font-weight: 700; wrap: word-wrap; }
                                 Text { text: L.t("Спасибо FR33THY за настройки питания устройств, FPSHEAVEN за четыре плана питания и Chris Titus Tech за открытый проект WinUtil.", "Thank you to FR33THY for device power tweaks, FPSHEAVEN for four power plans and Chris Titus Tech for sharing WinUtil."); color: C.text; font-size: 13px; wrap: word-wrap; }
                                 Text {
                                     text: L.t("Многие твики основаны на WinUtil от Chris Titus Tech (MIT). Андервольт делает наш CoTuner, память проверяет TestMem5.", "Many tweaks are based on Chris Titus Tech's WinUtil (MIT). Undervolting is done by our own CoTuner, memory is tested with TestMem5.");
@@ -3514,6 +3654,13 @@ export component AppWindow inherits Window {
     property <float> mv-t: root.moving ? clamp((animation-tick() - root.mv-start) / 340ms, 0, 1) : 1;
     property <float> mv-e: 1 - (1 - root.mv-t) * (1 - root.mv-t) * (1 - root.mv-t);
     changed page => {
+        if root.page == 1 { root.refresh-services(); }
+        if root.page == 3 && root.tm-presets.length == 0 && !root.ram-loading { root.ram-refresh(); }
+        if root.page == 5 && root.nv-has-gpu && !root.gpu-amd && root.nv-drivers-note == "" { root.nv-reload-list(); }
+        if root.page == 7 && root.auto-status == "" && !root.auto-loading { root.auto-reload(); }
+        if root.page == 8 && root.deb-status == "" && !root.deb-busy { root.deb-rescan(); }
+        if root.page == 9 && root.clean-total == "" && !root.clean-busy { root.clean-scan(); }
+        if root.page == 13 { root.br-refresh(); }
         if root.page == 16 { root.plan-action(""); }
         if root.page != 15 { root.uninstall-skip = false; root.uninstall-reset-confirm(); }
         if root.page == 15 && root.uninstall-list.length == 0 && !root.uninstall-review { root.uninstall-action(-1); }

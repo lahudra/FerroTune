@@ -160,8 +160,11 @@ pub fn scan(wait_secs: u64, secs: u64, cancel: &AtomicBool, mut progress: impl F
         return Err(l("Не удалось прочитать загрузку ядер.", "Could not read the per-core load.").into());
     }
     let cpu_busy = busy(&t0, &t1);
-    let mut core_load: Vec<(usize, f64)> = crate::autoaffinity::topology()
-        .iter()
+    let cores = crate::autoaffinity::topology();
+    if cores.is_empty() || cores.iter().flat_map(|c| &c.logical).any(|&i| i as usize >= cpu_busy.len()) {
+        return Err(l("Не удалось определить все ядра.", "Incomplete CPU topology.").into());
+    }
+    let mut core_load: Vec<(usize, f64)> = cores.iter()
         .map(|c| (c.index, c.logical.iter().map(|&x| cpu_busy.get(x as usize).copied().unwrap_or(0.0)).sum::<f64>() / c.logical.len().max(1) as f64))
         .collect();
     core_load.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -176,9 +179,7 @@ pub fn scan(wait_secs: u64, secs: u64, cancel: &AtomicBool, mut progress: impl F
 }
 
 fn path() -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from(std::env::var("ProgramData").ok()?).join("FerroTune");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("game-scan.json"))
+    crate::autoaffinity::data_file("game-scan.json")
 }
 
 /// The last scan, also from an earlier FerroTune run.
@@ -187,6 +188,8 @@ pub fn load() -> Option<GameScan> {
         return Some(g);
     }
     let g: GameScan = serde_json::from_slice(&std::fs::read(path()?).ok()?).ok()?;
+    let count = crate::autoaffinity::topology().len();
+    if g.core_load.len() != count || g.game_cores.iter().any(|&i| i >= count) { return None; }
     *LAST.lock().unwrap() = Some(g.clone());
     Some(g)
 }

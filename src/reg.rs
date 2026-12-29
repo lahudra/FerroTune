@@ -89,6 +89,23 @@ fn err(code: u32, what: &str) -> String {
 }
 
 impl Key {
+    // Private application hive, never mounted under HKLM or HKCU.
+    pub(crate) fn private_file(path: &std::path::Path, write: bool) -> Result<Key, String> {
+        let mut h = std::ptr::null_mut();
+        let access = if write { KEY_READ | KEY_WRITE } else { KEY_READ };
+        let file = wide(path.to_str().ok_or("Invalid hive path")?);
+        let code = unsafe { RegLoadAppKeyW(file.as_ptr(), &mut h, access, REG_PROCESS_APPKEY, 0) };
+        if code == ERROR_SUCCESS { Ok(Key(h)) } else { Err(err(code, "RegLoadAppKeyW")) }
+    }
+
+    pub(crate) fn child(&self, name: &str) -> Result<Key, String> {
+        Self::open_raw(self.0, name, KEY_READ)?.ok_or_else(|| format!("Missing key {name}"))
+    }
+
+    pub(crate) fn create_child(&self, path: &str) -> Result<Key, String> {
+        Self::create_raw(self.0, path)
+    }
+
     pub fn open(hive: Hive, path: &str, write: bool) -> Result<Option<Key>, String> {
         Self::open_raw(hive.raw(), path, if write { KEY_READ | KEY_WRITE } else { KEY_READ } | KEY_WOW64_64KEY)
     }
@@ -111,11 +128,15 @@ impl Key {
     }
 
     pub fn create(hive: Hive, path: &str) -> Result<Key, String> {
+        Self::create_raw(hive.raw(), path)
+    }
+
+    fn create_raw(root: HKEY, path: &str) -> Result<Key, String> {
         let mut h: HKEY = std::ptr::null_mut();
         let p = wide(path);
         let r = unsafe {
             RegCreateKeyExW(
-                hive.raw(),
+                root,
                 p.as_ptr(),
                 0,
                 std::ptr::null(),
@@ -176,6 +197,10 @@ impl Key {
     }
 
     pub fn subkeys(&self) -> Vec<String> {
+        self.checked_subkeys().unwrap_or_default()
+    }
+
+    pub fn checked_subkeys(&self) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for i in 0.. {
             let mut buf = [0u16; 256];
@@ -192,14 +217,15 @@ impl Key {
                     std::ptr::null_mut(),
                 )
             };
-            if r == ERROR_NO_MORE_ITEMS || (r != ERROR_SUCCESS && r != ERROR_MORE_DATA) {
+            if r == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if r == ERROR_SUCCESS {
-                out.push(from_wide(&buf[..len as usize]));
+            if r != ERROR_SUCCESS {
+                return Err(err(r, "RegEnumKeyExW"));
             }
+            out.push(String::from_utf16(&buf[..len as usize]).map_err(|e| e.to_string())?);
         }
-        out
+        Ok(out)
     }
 
     /// Names of all values in this key.
@@ -231,7 +257,7 @@ impl Key {
             if r != ERROR_SUCCESS {
                 return Err(err(r, "RegEnumValueW"));
             }
-            out.push(from_wide(&buf[..len as usize]));
+            out.push(String::from_utf16(&buf[..len as usize]).map_err(|e| e.to_string())?);
         }
         Ok(())
     }
@@ -265,13 +291,17 @@ pub fn move_key(hive: Hive, from: &str, to: &str) -> Result<(), String> {
     // RegCopyTree copies the security descriptor too: the target needs full access, not just KEY_WRITE.
     let mut d: HKEY = std::ptr::null_mut();
     let tw = wide(to);
+    let mut disposition = 0;
     let r = unsafe {
-        RegCreateKeyExW(hive.raw(), tw.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, std::ptr::null(), &mut d, std::ptr::null_mut())
+        RegCreateKeyExW(hive.raw(), tw.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS | KEY_WOW64_64KEY, std::ptr::null(), &mut d, &mut disposition)
     };
     if r != ERROR_SUCCESS {
         return Err(err(r, to));
     }
     let dst = Key(d);
+    if disposition != REG_CREATED_NEW_KEY {
+        return Err(format!("{to}: destination already exists"));
+    }
     let r = unsafe { RegCopyTreeW(src.0, std::ptr::null(), dst.0) };
     if r != ERROR_SUCCESS {
         return Err(err(r, to));
@@ -293,7 +323,7 @@ pub fn move_key(hive: Hive, from: &str, to: &str) -> Result<(), String> {
 }
 
 /// Delete a key and everything under it (tests clean up their scratch keys with it).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub fn delete_tree(hive: Hive, path: &str) -> Result<(), String> {
     let (parent, name) = path.rsplit_once('\\').ok_or("bad key path")?;
     let mut h: HKEY = std::ptr::null_mut();
@@ -312,6 +342,14 @@ pub fn delete_tree(hive: Hive, path: &str) -> Result<(), String> {
 
 pub fn key_exists(hive: Hive, path: &str) -> bool {
     matches!(Key::open(hive, path, false), Ok(Some(_)))
+}
+
+/// A failed or lossy read must never authorize a write or be journaled as absence.
+pub fn read_exact(hive: Hive, path: &str, name: &str) -> Result<Option<Value>, String> {
+    match Key::open(hive, path, false)? {
+        Some(k) => k.exact(name),
+        None => Ok(None),
+    }
 }
 
 /// Read one value; missing key or value gives `None`.
@@ -384,6 +422,21 @@ mod tests {
     }
 
     const T: &str = r"Software\FerroTune\UnitTest";
+
+    #[test]
+    fn lossy_registry_data_is_not_absence_or_binary() {
+        let path = format!(r"{T}Exact");
+        let key = Key::create(Hive::Hkcu, &path).unwrap();
+        let bytes = [42u8];
+        let name = wide("unsupported");
+        let rc = unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_NONE, bytes.as_ptr(), 1) };
+        assert_eq!(rc, ERROR_SUCCESS);
+        assert!(read_exact(Hive::Hkcu, &path, "unsupported").is_err());
+        assert_eq!(read_exact(Hive::Hkcu, &path, "missing").unwrap(), None);
+        key.delete_value("unsupported").unwrap();
+        drop(key);
+        delete_key_if_empty(Hive::Hkcu, &path).unwrap();
+    }
 
     #[test]
     fn roundtrip_all_types() {

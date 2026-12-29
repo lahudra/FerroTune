@@ -39,19 +39,25 @@ fn timing_hint(name: &str) -> &'static str {
 }
 
 fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
-    if let Some(ui) = weak.upgrade() {
-        ui.set_ram_loading(true);
-    }
+    let Some(ui) = weak.upgrade() else { return };
+    if ui.get_ram_loading() { return; }
+    ui.set_ram_loading(true);
     std::thread::spawn(move || {
         let mods = crate::ram::modules();
         let ddr5 = mods.iter().any(|m| m.smbios_type == 34) || (mods.is_empty() && ryzen);
         let pawnio = cotuner::api::pawnio_installed();
         let timings = if ryzen && pawnio { Some(crate::ram::read(ddr5)) } else { None };
         let power = if ryzen && pawnio { crate::ram::power().ok() } else { None };
-        let spd = if ryzen && pawnio && ddr5 { crate::ram::spd().unwrap_or_default() } else { Vec::new() };
+        let (spd, spd_error) = if ryzen && pawnio && ddr5 {
+            match crate::ram::spd() {
+                Ok(v) => (v, None),
+                Err(e) => (Vec::new(), Some(e)),
+            }
+        } else { (Vec::new(), None) };
         let amd = ryzen;
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_ram_loading(false);
+            ui.set_ram_warn("".into());
             let run = l("Запустить", "Run");
             ui.set_tm_presets(ModelRc::new(VecModel::from(
                 crate::testmem::presets(ddr5, amd)
@@ -126,14 +132,14 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
                     }
                     ui.set_ram_clk(ModelRc::new(VecModel::from(clk)));
                     // EXPO / XMP check by the speed in the kit's part number.
-                    let rated = mods.iter().filter_map(|m| crate::ram::rated_from_part(&m.part, t.ddr5)).max();
+                    let rated = mods.iter().filter_map(|m| crate::ram::rated_from_part(&m.part, t.ddr5)).min();
                     ui.set_ram_warn(match rated {
                         Some(r) if t.rate + 100 < r => format!(
                             "{} {} MT/s, {} {r}. {}",
                             l("Память работает на", "Memory runs at"),
                             t.rate,
                             l("а по названию планок рассчитана на", "but its part number says"),
-                            l("Похоже, EXPO/XMP в BIOS выключен: включи профиль, это бесплатная скорость.", "EXPO/XMP looks off in the BIOS: turn the profile on, it is free speed.")
+                            l("Проверь совместимость EXPO/XMP в BIOS. Маркировка планки не подтверждает стабильность профиля.", "Check EXPO/XMP compatibility in BIOS. A module rating does not confirm profile stability.")
                         )
                         .into(),
                         _ => "".into(),
@@ -163,6 +169,9 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
                     }
                 }
             }
+            if let Some(error) = spd_error {
+                ui.set_ram_note(format!("{} SPD: {error}", ui.get_ram_note()).trim().into());
+            }
         });
     });
 }
@@ -170,7 +179,7 @@ fn ram_load(weak: slint::Weak<AppWindow>, ryzen: bool) {
 fn setup_ram(ui: &AppWindow, hw: &crate::hw::HwInfo) {
     let ryzen = hw.cpu_vendor == crate::hw::Vendor::Amd;
     ui.set_ram_ryzen(ryzen);
-    ram_load(ui.as_weak(), ryzen);
+    if ui.get_page() == 3 { ram_load(ui.as_weak(), ryzen); }
     {
         let weak = ui.as_weak();
         ui.on_ram_refresh(move || ram_load(weak.clone(), ryzen));
@@ -179,6 +188,7 @@ fn setup_ram(ui: &AppWindow, hw: &crate::hw::HwInfo) {
         let weak = ui.as_weak();
         ui.on_tm_run(move |i| {
             let ui = weak.unwrap();
+            if ui.get_tm_busy() || !ui.get_elevated() { return; }
             let Some(name) = ui.get_tm_presets().row_data(i as usize).map(|c| c.name.to_string()) else { return };
             let Some(cfg) = [true, false].iter().flat_map(|&d| crate::testmem::presets(d, ryzen)).find(|p| p.title == name).map(|p| p.cfg) else { return };
             ui.set_tm_busy(true);
@@ -198,7 +208,7 @@ fn setup_ram(ui: &AppWindow, hw: &crate::hw::HwInfo) {
                             Ok(()) => format!(
                                 "{} {name}. {}",
                                 l("TestMem5 запущен:", "TestMem5 started:"),
-                                l("Тест сам остановится в конце. Ошибки TestMem5 покажет в своём окне; ни одной ошибки — память стабильна.", "It stops by itself at the end. TestMem5 shows errors in its window; zero errors means stable memory.")
+                                l("В конце тест остановится и покажет найденные ошибки в своём окне.", "TestMem5 stops automatically and displays any errors in its window.")
                             ),
                             Err(e) => e,
                         }
@@ -212,16 +222,20 @@ fn setup_ram(ui: &AppWindow, hw: &crate::hw::HwInfo) {
         let weak = ui.as_weak();
         ui.on_ram_install_pawnio(move || {
             let ui = weak.unwrap();
+            if !ui.get_elevated() || ui.get_ram_loading() { return; }
             ui.set_ram_loading(true);
             let weak = weak.clone();
             std::thread::spawn(move || {
-                let dir = std::env::temp_dir();
-                let r = cotuner::api::pawnio_install(&dir);
-                let _ = weak.upgrade_in_event_loop(move |ui| match r {
-                    Ok(()) => ram_load(ui.as_weak(), ryzen),
-                    Err(e) => {
-                        ui.set_ram_loading(false);
-                        ui.set_ram_note(e.into());
+                let r = crate::trust::work_dir("PawnIO").and_then(|dir| {
+                    let setup = dir.join("PawnIO_setup.exe");
+                    if setup.try_exists().map_err(|e| e.to_string())? { return Err(format!("{} already exists", setup.display())); }
+                    cotuner::api::pawnio_install(&dir)
+                });
+                let _ = weak.upgrade_in_event_loop(move |ui| {
+                    ui.set_ram_loading(false);
+                    match r {
+                        Ok(()) => ram_load(ui.as_weak(), ryzen),
+                        Err(e) => ui.set_ram_note(e.into()),
                     }
                 });
             });
@@ -477,7 +491,7 @@ fn setup_cleanup(ui: &AppWindow) {
             let _ = weak.upgrade_in_event_loop(move |_| clean_scan(w2, messages.join(" · ")));
         });
     });
-    clean_scan(ui.as_weak(), String::new());
+    if ui.get_page() == 9 { ui.invoke_clean_scan(); }
 }
 
 // ───────────────────────────── debloat ─────────────────────────────
@@ -506,13 +520,13 @@ fn deb_summary(ui: &AppWindow) {
     let rows = ui.get_deb_rows();
     let picked: Vec<i32> = rows.iter().filter(|r| r.on).map(|r| r.idx).collect();
     let od = ui.get_deb_onedrive() && ui.get_deb_onedrive_on();
-    let n = picked.len() + od as usize;
+    let n = picked.len() + od as usize + if ui.get_deb_remnant_on() { ui.get_deb_remnant_count() as usize } else { 0 };
     let bytes: u64 = DEB_SIZE.with(|m| picked.iter().map(|i| m.borrow().get(i).copied().unwrap_or(0)).sum());
     ui.set_deb_summary(
         if n == 0 {
             SharedString::new()
         } else if bytes > 0 {
-            format!("{} {n} · {} {}", l("Выбрано", "Selected"), l("освободится", "frees"), human_size(bytes)).into()
+            format!("{} {n} · {} {}", l("Выбрано", "Selected"), l("размер приложений", "app size"), human_size(bytes)).into()
         } else {
             format!("{} {n}", l("Выбрано", "Selected")).into()
         },
@@ -527,17 +541,34 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
     }
     std::thread::spawn(move || {
         let mut scope = String::new();
-        let found = debloat::inventory().map(|(rows, info)| { scope = info; rows });
+        let found = debloat::inventory().map(|(rows, info)| {
+            scope = info.split_whitespace().collect::<Vec<_>>().join(" ");
+            rows
+        });
         let gone = found.as_ref().map(|f| debloat::removed(f)).unwrap_or_default();
+        let mut issues = Vec::new();
+        let remnants = crate::uninstall::residue::leftovers(&gone, &mut issues);
+        let store = debloat::store_restore();
         let onedrive = debloat::onedrive_installed();
+        let leftovers = !onedrive && crate::uninstall::residue::has_onedrive_remnants()
+            .unwrap_or_else(|e| { issues.push(format!("OneDrive: {e}")); false });
+        let mut status = if done.is_empty() { scope } else { done };
+        if !issues.is_empty() {
+            status.push_str(&format!(" · {} {}", l("Пропущено при проверке:", "Skipped during scan:"), issues.join(" | ")));
+        }
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_deb_busy(false);
-            ui.set_deb_onedrive(onedrive);
+            ui.set_deb_remnant_count(remnants.len() as i32);
+            ui.set_deb_remnant_on(false);
+            DEB_REMNANTS.with(|m| *m.borrow_mut() = remnants);
+            ui.set_deb_onedrive(onedrive || leftovers);
+            ui.set_deb_onedrive_leftovers(leftovers);
+            ui.set_deb_onedrive_on(false);
             match found {
                 Ok(mut found) => {
                     found.sort_by_key(|f| (debloat::APPS[f.idx].group as u8, f.idx));
                     let heads = [
-                        l("Реклама и чужие приложения", "Ads and third-party apps"),
+                        l("Игры и сторонние приложения", "Games and third-party apps"),
                         l("Лишнее от Microsoft", "Microsoft extras"),
                         l("Может пригодиться: проверь сам", "Might be useful: your call"),
                     ];
@@ -565,8 +596,7 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
                         })
                         .collect();
                     DEB_SIZE.with(|m| *m.borrow_mut() = found.iter().map(|f| (f.idx as i32, f.bytes)).collect());
-                    let pfns: std::collections::HashMap<usize, String> = found.iter().filter_map(|f| f.pfn.clone().map(|p| (f.idx, p))).collect();
-                    DEB_PFN.with(|m| *m.borrow_mut() = pfns);
+                    DEB_TARGETS.with(|m| *m.borrow_mut() = found.into_iter().map(|f| (f.idx, f)).collect());
                     ui.set_deb_rows(ModelRc::new(VecModel::from(rows)));
                     ui.set_deb_gone(ModelRc::new(VecModel::from(
                         gone.iter()
@@ -574,25 +604,37 @@ fn deb_scan(weak: slint::Weak<AppWindow>, done: String) {
                                 let a = &debloat::APPS[*i];
                                 AppRow { idx: *i as i32, title: l(a.title_ru, a.title_en).into(), desc: SharedString::new(), size: SharedString::new(), group: a.group as i32, head: SharedString::new(), on: false }
                             })
+                            .chain(store.iter().map(|_| AppRow { title:"Microsoft Store".into(), ..Default::default() }))
                             .collect::<Vec<_>>(),
                     )));
-                    DEB_GONE.with(|g| *g.borrow_mut() = gone.into_iter().map(|(_, p)| p).collect());
+                    DEB_GONE.with(|g| *g.borrow_mut() = gone.into_iter().map(|(_, p)| p).chain(store).collect());
                     deb_summary(&ui);
-                    ui.set_deb_status(if !done.is_empty() { done.into() } else { scope.into() });
+                    ui.set_deb_status(status.into());
                 }
-                Err(e) => ui.set_deb_status(e.into()),
+                Err(e) => {
+                    DEB_TARGETS.with(|m|m.borrow_mut().clear());
+                    DEB_GONE.with(|m|m.borrow_mut().clear());
+                    ui.set_deb_gone(ModelRc::default());
+                    ui.set_deb_rows(ModelRc::default());
+                    deb_summary(&ui);
+                    ui.set_deb_status(format!("{status} {e}").trim().into());
+                }
             }
         });
     });
 }
 
 thread_local! {
-    static DEB_PFN: std::cell::RefCell<std::collections::HashMap<usize, String>> = Default::default();
+    static DEB_REMNANTS: std::cell::RefCell<Vec<crate::uninstall::residue::AppRemnant>> = Default::default();
+    static DEB_TARGETS: std::cell::RefCell<std::collections::HashMap<usize, debloat::Found>> = Default::default();
 }
 
 fn setup_debloat(ui: &AppWindow) {
     let weak=ui.as_weak();
-    ui.on_deb_rescan(move ||deb_scan(weak.clone(),String::new()));
+    ui.on_deb_rescan(move || {
+        let ui = weak.unwrap();
+        if !ui.get_deb_busy() && !ui.get_uninstall_busy() { deb_scan(weak.clone(), String::new()); }
+    });
     {
         let weak = ui.as_weak();
         ui.on_deb_toggle(move |i| {
@@ -626,11 +668,12 @@ fn setup_debloat(ui: &AppWindow) {
         let weak = ui.as_weak();
         ui.on_deb_restore(move |i| {
             let ui = weak.unwrap();
+            if ui.get_deb_busy() || ui.get_uninstall_busy() { return; }
             if let Some(pfn) = DEB_GONE.with(|g| g.borrow().get(i as usize).cloned()) {
                 if let Err(e) = debloat::open_store(&pfn) {
                     ui.set_deb_status(e.into());
                 } else {
-                    if pfn.starts_with("Microsoft.WindowsStore_") {
+                    if pfn.eq_ignore_ascii_case("Microsoft.WindowsStore_8wekyb3d8bbwe") {
                         deb_scan(weak.clone(),l("Проверяю регистрацию Store","Checking Store registration").into());
                         return;
                     }
@@ -645,13 +688,14 @@ fn setup_debloat(ui: &AppWindow) {
             let ui = weak.unwrap();
             let picked: Vec<usize> = ui.get_deb_rows().iter().filter(|r| r.on).map(|r| r.idx as usize).collect();
             if ui.get_deb_busy() || ui.get_uninstall_busy(){return}
-            if picked.len()>1 && picked.iter().any(|&i|debloat::APPS[i].name=="Microsoft.WindowsStore") {
-                ui.set_deb_status(l("Выбери Microsoft Store отдельно: магазин нужен для возврата приложений.","Select Microsoft Store separately. Restoring apps requires it.").into());
-                return;
-            }
-            let pfns: Vec<Option<String>> = DEB_PFN.with(|m| picked.iter().map(|i| m.borrow().get(i).cloned()).collect());
+            let targets: Vec<_> = DEB_TARGETS.with(|m| picked.iter().filter_map(|i| {
+                m.borrow().get(i).map(|f| (f.pfn.clone(), f.families.clone()))
+            }).collect());
+            if targets.len() != picked.len() { return; }
+            let cleanup_only = ui.get_deb_onedrive_leftovers();
             let onedrive = ui.get_deb_onedrive() && ui.get_deb_onedrive_on();
-            if picked.is_empty() && !onedrive {
+            let remnants = if ui.get_deb_remnant_on() { DEB_REMNANTS.with(|m| m.borrow().clone()) } else { Vec::new() };
+            if picked.is_empty() && !onedrive && remnants.is_empty() {
                 return;
             }
             ui.set_deb_busy(true);
@@ -660,17 +704,23 @@ fn setup_debloat(ui: &AppWindow) {
                 let mut errors = Vec::new();
                 let mut done = 0;
                 let mut notes = Vec::new();
-                let total = picked.len() + onedrive as usize;
-                for (i, pfn) in picked.into_iter().zip(pfns) {
+                let total = picked.len() + onedrive as usize + remnants.len();
+                for entry in remnants {
+                    match entry.remove() {
+                        Ok(()) => done += 1,
+                        Err(e) => errors.push(e),
+                    }
+                }
+                for (i, (pfn, families)) in picked.into_iter().zip(targets) {
                     let a = &debloat::APPS[i];
                     let text = format!("{} {}…", l("Удаляю", "Removing"), l(a.title_ru, a.title_en));
                     let _ = weak.upgrade_in_event_loop(move |ui| ui.set_deb_status(text.into()));
-                    match debloat::remove(a) {
+                    match debloat::remove(a, &families) {
                         Ok(note) => {
                             if !note.trim().is_empty() { notes.push(note.trim().to_owned()); }
                             done += 1;
                             if let Some(p) = pfn {
-                                debloat::remember_removed(a, &p);
+                                if let Err(e) = debloat::remember_removed(&p) { notes.push(format!("{p} · {e}")); }
                             }
                         }
                         Err(e) => errors.push(e),
@@ -678,8 +728,11 @@ fn setup_debloat(ui: &AppWindow) {
                 }
                 if onedrive {
                     let _ = weak.upgrade_in_event_loop(|ui| ui.set_deb_status(l("Удаляю OneDrive…", "Removing OneDrive…").into()));
-                    match debloat::remove_onedrive() {
-                        Ok(()) => done += 1,
+                    match debloat::remove_onedrive(cleanup_only) {
+                        Ok(note) => {
+                            if !note.is_empty() { notes.push(note); }
+                            done += 1;
+                        }
                         Err(e) => errors.push(e),
                     }
                 }
@@ -687,7 +740,7 @@ fn setup_debloat(ui: &AppWindow) {
                     notes.extend(errors);
                     format!("{} {done}/{total} · {} {}", l("Удалено", "Removed"), l("Остались данные или нужна проверка.", "Data remains or needs verification."), notes.join(" | "))
                 } else if errors.is_empty() {
-                    format!("✓ {} {done}. {}", l("Удалено:", "Removed:"), l("Вернуть можно кнопкой «Вернуть» внизу списка.", "Bring any back with Restore at the bottom of the list."))
+                    format!("✓ {} {done}.", l("Удалено:", "Removed:"))
                 } else {
                     format!("{} {done}/{total} · {}", l("Удалено", "Removed"), errors.join(" | "))
                 };
@@ -700,7 +753,7 @@ fn setup_debloat(ui: &AppWindow) {
         let weak = ui.as_weak();
         ui.on_deb_onedrive_changed(move || deb_summary(&weak.unwrap()));
     }
-    deb_scan(ui.as_weak(), String::new());
+    if ui.get_page() == 8 { ui.invoke_deb_rescan(); }
 }
 
 // ───────────────────────────── autostart (our own Autoruns) ─────────────────────────────
@@ -767,7 +820,15 @@ fn auto_load(weak: slint::Weak<AppWindow>, full: AutoList) {
     let weak2 = weak.clone();
     // Items are not sent through the event loop closure (Rc lives on the UI thread): poll the channel.
     AUTO_TIMER.with(|timer| timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(100), move || {
-        if let Ok(v) = rx.try_recv() {
+        let result = rx.try_recv();
+        if let Err(std::sync::mpsc::TryRecvError::Disconnected) = result {
+            AUTO_TIMER.with(|t| t.stop());
+            if let Some(ui) = weak2.upgrade() {
+                ui.set_auto_loading(false);
+                ui.set_auto_status(l("Не удалось прочитать автозагрузку", "Startup scan failed").into());
+            }
+        }
+        if let Ok(v) = result {
             // Only what the user can actually see in the lists.
             let names: Vec<String> = v.iter().filter(|i| !i.flag.is_empty() && !i.windows).map(|i| i.name.clone()).collect();
             let flagged = names.len();
@@ -798,7 +859,7 @@ thread_local! {
 
 fn setup_autostart(ui: &AppWindow) {
     let full: AutoList = Rc::new(std::cell::RefCell::new(Vec::new()));
-    auto_load(ui.as_weak(), full.clone());
+    if ui.get_page() == 7 { auto_load(ui.as_weak(), full.clone()); }
     {
         let (weak, full) = (ui.as_weak(), full.clone());
         ui.on_auto_reload(move || auto_load(weak.clone(), full.clone()));
@@ -811,6 +872,7 @@ fn setup_autostart(ui: &AppWindow) {
         let (weak, full) = (ui.as_weak(), full.clone());
         ui.on_auto_toggle(move |i| {
             let ui = weak.unwrap();
+            if ui.get_auto_loading() { return; }
             let Some(it) = full.borrow().get(i as usize).cloned() else { return };
             match crate::autoruns::set_enabled(&it, !it.enabled) {
                 Ok(()) => {

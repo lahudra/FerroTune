@@ -33,7 +33,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     // A discrete Radeon (RX ...) over integrated graphics.
     let Some(gpu) = hw.gpus.iter().filter(|g| g.vendor == Vendor::Amd).max_by_key(|g| amd::family(&g.name) != amd::Family::Other) else { return };
     let fam = amd::family(&gpu.name);
-    let mobile = hw.laptop || gpu.name.to_uppercase().ends_with("M");
+    let mobile = hw.laptop || amd::mobile_rx(&gpu.name);
     let installed = amd::installed_version();
     ui.set_am_gpu(gpu.name.clone().into());
     ui.set_am_installed(installed.clone().unwrap_or_else(|| gpu.driver.clone()).into());
@@ -86,6 +86,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let weak = ui.as_weak();
         ui.on_am_install(move || {
             let ui = weak.unwrap();
+            if ui.get_am_busy() || !ui.get_elevated() { return; }
             let version = ui.get_am_version().to_string();
             let no_wu = ui.get_am_no_wu();
             let slim = ui.get_am_slim();
@@ -103,6 +104,18 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                     });
                 };
                 let r = (|| -> Result<String, String> {
+                    if version != NEWEST && !amd::drivers(fam).iter().any(|d| d.version == version) {
+                        return Err("Unsupported Radeon driver".into());
+                    }
+                    if slim && (mobile || fam == amd::Family::Other) {
+                        return Err(l("Для мобильной или неопознанной карты используй установщик производителя.",
+                            "Use OEM setup for mobile or unknown GPUs.").into());
+                    }
+                    if slim && version == NEWEST {
+                        return Err(l("Для распаковки INF выбери полный пакет с номером версии. Автоопределение AMD не содержит драйвер.",
+                            "Choose a numbered full driver package for INF extraction. AMD auto-detect does not contain a driver.").into());
+                    }
+                    let _guard = crate::sys::exclusive(r"Global\FerroTune-AMD")?;
                     let root = amd::work_root()?;
                     let pkg = match amd::cached(&root, &version).filter(|_| version != NEWEST) {
                         Some(p) => p,
@@ -118,19 +131,29 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                             })?
                         }
                     };
+                    if cancel.load(Ordering::SeqCst) { return Err(l("Отменено", "Cancelled").into()); }
                     if slim {
-                        if mobile || fam == amd::Family::Other {return Err("Use OEM setup for mobile or unknown GPUs".into())}
                         return amd::prepare_driver(&pkg,audio);
                     }
                     // Windows Update must not put its own Radeon driver over the chosen one.
+                    let journal = Journal::default();
+                    let mut enabled = None;
                     if no_wu {
-                        if let Some(t) = tweaks::catalog().into_iter().find(|t| t.id == "no_wu_drivers") {
-                            if tweaks::status(&t) != Status::Applied {
-                                tweaks::apply(&t, &Journal::default())?;
-                            }
+                        if crate::nv_job::pending() {
+                            return Err(l("Дождись завершения установки NVIDIA", "Wait for NVIDIA setup").into());
+                        }
+                        let t = tweaks::catalog().into_iter().find(|t| t.id == "no_wu_drivers").ok_or("Windows Update policy missing")?;
+                        if tweaks::status(&t) != Status::Applied && !journal.checked_has(&t.id)? {
+                            tweaks::apply(&t, &journal)?;
+                            enabled = Some(t);
                         }
                     }
-                    amd::launch(&pkg)?;
+                    if let Err(err) = amd::launch(&pkg) {
+                        if let Some(t) = enabled {
+                            tweaks::undo(&t, &journal).map_err(|e| format!("{err} · Windows Update: {e}"))?;
+                        }
+                        return Err(err);
+                    }
                     Ok(l(
                         "✓ Подпись AMD проверена, установщик AMD запущен в своём окне. Выбери тип установки в окне AMD.",
                         "✓ AMD's signature verified, AMD's installer is running in its own window. Choose the installation type in AMD Setup.",
@@ -154,7 +177,8 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let weak = ui.as_weak();
         ui.on_am_cleanup(move || {
             let ui = weak.unwrap();
-            let r = amd::work_root().and_then(|root| amd::cleanup(&root));
+            if ui.get_am_busy() || !ui.get_elevated() { return; }
+            let r = crate::sys::exclusive(r"Global\FerroTune-AMD").and_then(|_guard| amd::cleanup(&amd::work_root()?));
             ui.set_am_status(match r {
                 Ok(()) => l("✓ Скачанные файлы удалены", "✓ Downloaded files deleted").into(),
                 Err(e) => e.into(),

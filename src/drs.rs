@@ -68,20 +68,8 @@ fn preset() -> Result<Snapshot, String> {
 
 // Use a private process name so Inspector cannot forward the file to another open window.
 fn import_nip() -> Result<std::process::ExitStatus, String> {
-    use std::os::windows::fs::MetadataExt;
     use std::{fs, process::Command};
     let root = crate::nvidia::work_root()?;
-    for path in [root.parent().ok_or("Invalid work directory")?, &root] {
-        if fs::symlink_metadata(path)
-            .map_err(|e| e.to_string())?
-            .file_attributes()
-            & 0x400
-            != 0
-        {
-            return Err("Unsafe Inspector directory".into());
-        }
-    }
-    crate::trust::admin_only(&root)?;
     let id = std::process::id();
     let dir = root.join(format!(
         "npi-{id}-{}",
@@ -229,14 +217,7 @@ impl Drop for Session {
         }
     }
 }
-struct Library(*mut c_void);
-impl Drop for Library {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::FreeLibrary(self.0);
-        }
-    }
-}
+use crate::sys::Library;
 enum Action {
     Apply,
     Undo,
@@ -396,6 +377,9 @@ fn profile(action: Action) -> Result<String, String> {
             pending.push((id, current, target.clone()));
         }
         if matches!(action, Action::Apply) {
+            if pending.is_empty() {
+                return Ok(format!("NVIDIA · {} {}/{}", l("уже настроено", "already configured"), desired.len(), desired.len()));
+            }
             let mut backup = original.clone();
             for (id, prior, _) in &pending {
                 backup.entry(*id).or_insert_with(|| prior.clone());
@@ -408,7 +392,11 @@ fn profile(action: Action) -> Result<String, String> {
                         serde_json::to_string(values).map_err(|e| e.to_string())?,
                     ))
                 };
-                reg::write(Hive::Hklm, JOURNAL, name, value.as_ref())
+                reg::write(Hive::Hklm, JOURNAL, name, value.as_ref())?;
+                if reg::read_exact(Hive::Hklm, JOURNAL, name)? != value {
+                    return Err("DRS backup verification failed".into());
+                }
+                Ok::<(), String>(())
             };
             if backup != original {
                 persist(&backup)?;
@@ -426,9 +414,7 @@ fn profile(action: Action) -> Result<String, String> {
                     backup.remove(&id);
                 }
             }
-            if !pending.is_empty() {
-                persist(&backup)?;
-            }
+            persist(&backup)?;
             let status = status?;
             let report = format!(
                 "FerroTune-Global.nip · {} {matched}/{} · {} {}",
@@ -437,10 +423,12 @@ fn profile(action: Action) -> Result<String, String> {
                 l("не подтверждено", "unverified"),
                 desired.len() - matched
             );
-            return if status.success() {
+            return if !status.success() {
+                Err(format!("Inspector · {status} · {report}"))
+            } else if matched == desired.len() {
                 Ok(report)
             } else {
-                Err(format!("Inspector · {status} · {report}"))
+                Err(report)
             };
         }
         // Take every snapshot before staging dependent settings.
@@ -504,7 +492,7 @@ fn profile(action: Action) -> Result<String, String> {
             verify(p)?;
         }
         if undo && !original.is_empty() {
-            reg::write(Hive::Hklm, JOURNAL, name, None)?
+            crate::tweaks::write_checked(Hive::Hklm, JOURNAL, name, None)?
         }
         Ok(format!(
             "NVIDIA · {} {} · {} {}",
@@ -527,13 +515,19 @@ pub fn setup(ui: &crate::AppWindow) {
         if ui.get_nv_busy() || !ui.get_elevated() || !ui.get_nv_has_gpu() {
             return;
         }
+        if crate::nv_job::pending() {
+            ui.set_nv_status(l("Дождись установки драйвера NVIDIA", "Wait for the NVIDIA installation").into());
+            return;
+        }
         ui.set_nv_panel_busy(true);
         ui.set_nv_busy(true);
         ui.set_nv_status(l("Проверка глобального профиля…", "Checking global profile…").into());
         let weak = weak.clone();
         std::thread::spawn(move || {
-            let message =
-                profile(if undo { Action::Undo } else { Action::Apply }).unwrap_or_else(|e| e);
+            let message = crate::nvidia::work_root()
+                .and_then(|root| crate::nv_job::lock_idle(&root))
+                .and_then(|_guard| profile(if undo { Action::Undo } else { Action::Apply }))
+                .unwrap_or_else(|e| e);
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 ui.set_nv_busy(false);
                 ui.set_nv_panel_busy(false);

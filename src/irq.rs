@@ -12,7 +12,7 @@ use windows_sys::Win32::Devices::Properties::DEVPROPKEY;
 
 use crate::reg::{self, Hive, Value};
 use crate::sys::from_wide;
-use crate::tweaks::{Category, Level, RegOp, Restart, Tweak};
+use crate::tweaks::{RegOp, Tweak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -339,6 +339,19 @@ pub fn read_settings(instance: &str) -> Settings {
     Settings { msi, priority, cpus }
 }
 
+/// PnP driver version and last installation time for the same device instance.
+pub fn driver_info(instance: &str) -> Option<(String, Option<u64>)> {
+    use windows_sys::Win32::Devices::Properties::{DEVPKEY_Device_DriverVersion, DEVPKEY_Device_InstallDate};
+    let mut dev = 0;
+    if unsafe { CM_Locate_DevNodeW(&mut dev, crate::sys::wide(instance).as_ptr(), CM_LOCATE_DEVNODE_NORMAL) } != CR_SUCCESS {
+        return None;
+    }
+    let version = prop_string(dev, &DEVPKEY_Device_DriverVersion)?;
+    let date = prop_bytes(dev, &DEVPKEY_Device_InstallDate)
+        .and_then(|b| b.try_into().ok()).map(u64::from_le_bytes).filter(|d| *d != 0);
+    Some((version, date))
+}
+
 /// True when the device is present, started and has no problem code.
 pub fn is_started(instance: &str) -> bool {
     let id = crate::sys::wide(instance);
@@ -386,11 +399,14 @@ pub fn restart_device(instance: &str) -> Result<(), String> {
         .creation_flags(0x0800_0000)
         .output()
         .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!("pnputil {}: {} {}", out.status, crate::sys::console_text(&out.stdout).trim(), crate::sys::console_text(&out.stderr).trim()));
+    }
     for _ in 0..60 {
         std::thread::sleep(std::time::Duration::from_millis(500));
         if is_started(instance) {
             std::thread::sleep(std::time::Duration::from_secs(2)); // let the driver settle
-            return Ok(());
+            if is_started(instance) { return Ok(()); }
         }
     }
     Err(format!("{instance}: {} ({})", crate::sys::l("устройство не запустилось после перезапуска", "device did not start again after the restart"), crate::sys::console_text(&out.stdout).trim()))
@@ -500,24 +516,7 @@ pub fn as_tweak(dev: &Device, want: &Settings) -> Tweak {
     ];
     let journal = crate::tweaks::Journal::default();
     reg.extend(crate::nic::rss_ops(&dev.instance, want.cpus, |path, name| journal.before(&id, path, name)));
-    Tweak {
-        id,
-        category: Category::System,
-        level: Level::Advanced,
-        common: false,
-        oneclick: false,
-        restart: Restart::Reboot,
-        requires: vec![],
-        tags: vec![],
-        title_en: dev.name.clone(),
-        title_ru: dev.name.clone(),
-        desc_en: String::new(),
-        desc_ru: String::new(),
-        reg,
-        svc: vec![],
-        special: None,
-        with: vec![],
-    }
+    crate::tweaks::dyn_tweak(&id, &dev.name, reg)
 }
 
 #[cfg(test)]

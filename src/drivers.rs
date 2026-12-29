@@ -3,8 +3,6 @@
 //! NVIDIA (our own page), and the motherboard maker's support page for Realtek audio / LAN / Wi-Fi.
 //! Nothing is bundled: installers come from the vendor at click time and must carry its signature.
 
-use std::path::PathBuf;
-
 use crate::hw::{HwInfo, Vendor};
 use crate::sys::l;
 
@@ -173,12 +171,6 @@ pub fn board_fallback(board: &str) -> Option<&'static str> {
     })
 }
 
-fn work_dir() -> Result<PathBuf, String> {
-    let d = crate::nvidia::work_root()?.parent().ok_or("work root")?.join("drivers");
-    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    Ok(d)
-}
-
 /// The current auto-detect installer link from AMD's driver page.
 pub fn amd_installer_url() -> Result<String, String> {
     let page = crate::net::get_text_h(AMD_PAGE, &format!("{}\r\n", crate::net::BROWSER_UA))?;
@@ -190,11 +182,14 @@ pub fn amd_installer_url() -> Result<String, String> {
 
 /// Download the vendor's installer, check its signature, start it (it shows its own window).
 pub fn run_installer(kind: Kind, progress: impl FnMut(u64, u64) -> bool) -> Result<(), String> {
-    let dir = work_dir()?;
+    let dir = crate::trust::work_dir("drivers")?;
     let (url, headers, file) = match kind {
         Kind::Amd => {
             let url = amd_installer_url()?;
             let name = url.rsplit('/').next().unwrap_or("amd-setup.exe").to_string();
+            if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+                return Err("Invalid AMD installer name".into());
+            }
             (url, format!("{}\r\nReferer: https://www.amd.com/\r\n", crate::net::BROWSER_UA), name)
         }
         Kind::Intel => (INTEL_DSA.to_string(), format!("{}\r\n", crate::net::BROWSER_UA), "Intel-Driver-and-Support-Assistant-Installer.exe".to_string()),
@@ -205,6 +200,7 @@ pub fn run_installer(kind: Kind, progress: impl FnMut(u64, u64) -> bool) -> Resu
     if kind == Kind::Intel || !exe.exists() {
         crate::net::download_h(&url, &headers, &exe, progress)?;
     }
+    crate::sys::safe_path(&exe)?;
     let signed = if kind == Kind::Amd { crate::amd::signed_by_amd(&exe) } else { crate::trust::require_signer(&exe, "Intel Corporation") };
     if let Err(e) = signed {
         let _ = std::fs::remove_file(&exe);

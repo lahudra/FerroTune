@@ -35,25 +35,7 @@ pub(super) fn check(cancel: &AtomicBool) -> Result<(), String> {
         Ok(())
     }
 }
-pub(super) fn local(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-    let mut parts = path.components();
-    matches!(parts.next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
-        && parts.next()==Some(Component::RootDir)
-        && parts.all(|c|matches!(c,Component::Normal(v) if v.to_str().is_some_and(|s|!s.ends_with(['.',' '])&&!s.contains(':'))))
-}
-pub(super) fn safe(path: &Path) -> Result<(), String> {
-    if !local(path) {
-        return Err("Invalid local path".into());
-    }
-    for p in path.ancestors() {
-        let meta = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
-        if meta.file_attributes() & 0x400 != 0 {
-            return Err(format!("Reparse point: {}", p.display()));
-        }
-    }
-    Ok(())
-}
+pub(super) use crate::sys::{local_path as local, safe_path as safe};
 // Compare the complete tree metadata again immediately before quarantine and restore.
 pub(super) fn stamp(root: &Path, cancel: &AtomicBool) -> Result<Stamp, String> {
     check(cancel)?;
@@ -114,7 +96,7 @@ fn move_only(from: &Path, to: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn journal_hive() -> Hive {
+pub(super) fn journal_hive() -> Hive {
     if crate::sys::is_elevated() {
         Hive::Hklm
     } else {
@@ -122,6 +104,7 @@ fn journal_hive() -> Hive {
     }
 }
 pub(super) fn apply(obj: &Object, id: &str, undo: bool, cancel: &AtomicBool) -> Result<(), String> {
+    check(cancel)?;
     match obj {
         Object::Path(path, expected) => {
             let backup = path.with_file_name(format!(".ferrotune-{id}.quarantine"));
@@ -158,7 +141,7 @@ pub(super) fn apply(obj: &Object, id: &str, undo: bool, cancel: &AtomicBool) -> 
             if *leaf {
                 let mut names = Vec::new();
                 k.collect_names(&mut names)?;
-                if !k.subkeys().is_empty()
+                if !k.checked_subkeys()?.is_empty()
                     || names
                         .iter()
                         .any(|n| !values.iter().any(|(name, _)| n == name))
@@ -195,6 +178,19 @@ pub(super) fn apply(obj: &Object, id: &str, undo: bool, cancel: &AtomicBool) -> 
         }
     }
 }
+// Elevated quarantine is machine-wide. Never restore another account's HKCU into the current one.
+fn decode_record(raw: &str, user: Option<&[u8]>) -> Result<Object, String> {
+    if raw.trim_start().starts_with('{') {
+        // Versions before owner tracking stored just the object.
+        return serde_json::from_str(raw).map_err(|e| e.to_string());
+    }
+    let (owner, obj): (Vec<u8>, Object) = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    if Some(owner.as_slice()) != user {
+        return Err(l("Карантин другой учётной записи", "Quarantine belongs to another user").into());
+    }
+    Ok(obj)
+}
+
 pub(super) fn put(obj: &Object, cancel: &AtomicBool) -> Result<(), String> {
     check(cancel)?;
     let id = format!(
@@ -209,7 +205,8 @@ pub(super) fn put(obj: &Object, cancel: &AtomicBool) -> Result<(), String> {
     if journal.exact(&id)?.is_some() {
         return Err("Backup exists".into());
     }
-    let record = Value::Sz(serde_json::to_string(obj).map_err(|e| e.to_string())?);
+    let user = crate::sys::current_user_sid().ok_or("Cannot identify quarantine owner")?;
+    let record = Value::Sz(serde_json::to_string(&(user, obj)).map_err(|e| e.to_string())?);
     journal.set(&id, &record)?;
     if journal.exact(&id)? != Some(record) {
         return Err("Backup verification failed".into());
@@ -229,19 +226,23 @@ pub(super) fn restore(cancel: &AtomicBool) -> Result<String, String> {
         return Err("Different account".into());
     }
     let mut report = Vec::new();
+    let user = crate::sys::current_user_sid();
     if let Some(k) = reg::Key::open(journal_hive(), STORE, true)? {
         let mut ids = Vec::new();
         k.collect_names(&mut ids)?;
         for id in ids {
             check(cancel)?;
-            if !id.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
-                return Err("Invalid backup ID".into());
-            }
-            let Some(Value::Sz(raw)) = k.exact(&id)? else {
-                return Err("Invalid backup".into());
+            let recover_item = || -> Result<(), String> {
+                if id.is_empty() || !id.bytes().all(|c| c.is_ascii_digit() || c == b'-') {
+                    return Err("Invalid backup ID".into());
+                }
+                let Some(Value::Sz(raw)) = k.exact(&id)? else {
+                    return Err("Invalid backup".into());
+                };
+                let item = decode_record(&raw, user.as_deref())?;
+                apply(&item, &id, true, cancel)
             };
-            let item = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-            match apply(&item, &id, true, cancel) {
+            match recover_item() {
                 Ok(()) => {
                     k.delete_value(&id)?;
                     report.push(format!("{id} OK"))
@@ -307,6 +308,17 @@ mod tests {
         fs::remove_file(path.join("app.exe")).unwrap();
         fs::remove_dir(path).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+    #[test]
+    fn quarantine_preserves_legacy_records_and_rejects_other_accounts() {
+        let obj = Object::Registry { hive: Hive::Hkcu, key: "Example".into(), values: Vec::new(), leaf: false };
+        let old = serde_json::to_string(&obj).unwrap();
+        let new = serde_json::to_string(&([1u8, 2], &obj)).unwrap();
+        assert_eq!(decode_record(&old, Some(&[1, 2])).unwrap(), obj);
+        assert_eq!(decode_record(&new, Some(&[1, 2])).unwrap(), obj);
+        assert!(decode_record(&new, Some(&[3])).is_err());
+        assert!(decode_record(&new, None).is_err());
+        assert!(decode_record("[[1,2]]", Some(&[1, 2])).is_err());
     }
     #[test]
     fn registry_backup_preserves_types_and_unrelated_values() {

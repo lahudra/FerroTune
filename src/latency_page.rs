@@ -396,6 +396,7 @@ struct Meter {
 impl Meter {
     /// `at_once`: by the hotkey, from inside the game. By the button there is time to switch back to it first.
     fn start(&self, ui: &AppWindow, at_once: bool) {
+        if ui.get_lat_busy() || ui.get_aa_busy() || ui.get_gs_busy() || ui.get_oc_busy() { return; }
         let secs = u64::try_from(ui.get_lat_secs()).ok().filter(|&s| s > 0); // 0 = until stopped
         let m = self.clone();
         m.cancel.store(false, Ordering::SeqCst);
@@ -476,6 +477,12 @@ thread_local! {
     static CAPTURE: slint::Timer = slint::Timer::default();
 }
 
+/// Windows terminates other threads before running main-thread TLS destructors.
+pub(crate) fn stop_hotkey() {
+    CAPTURE.with(|timer| timer.stop());
+    HOTKEY.with(|h| h.borrow_mut().take());
+}
+
 /// Use this key from now on. None = no key.
 fn use_hotkey(ui: &AppWindow, meter: &Meter, key: Option<crate::hotkey::Key>) -> Result<(), String> {
     HOTKEY.with(|h| h.borrow_mut().take()); // the old one must be free before the new one is asked for
@@ -500,7 +507,7 @@ fn setup_hotkey(ui: &AppWindow, meter: &Meter) {
         let (weak, meter) = (ui.as_weak(), meter.clone());
         ui.on_hk_clear(move || {
             let ui = weak.unwrap();
-            hotkey::save(None);
+            if let Err(e) = hotkey::save(None) { ui.set_hk_status(e.into()); return; }
             let _ = use_hotkey(&ui, &meter, None);
             ui.set_hk_status(SharedString::new());
         });
@@ -534,7 +541,10 @@ fn setup_hotkey(ui: &AppWindow, meter: &Meter) {
                 match use_hotkey(&ui, &meter, key.or(old)) {
                     Ok(()) => {
                         if key.is_some() {
-                            hotkey::save(key);
+                            if let Err(e) = hotkey::save(key) {
+                                let _ = use_hotkey(&ui, &meter, old);
+                                ui.set_hk_status(e.into());
+                            }
                         }
                     }
                     Err(e) => {
@@ -564,6 +574,7 @@ pub fn setup(ui: &AppWindow) {
         let (weak, cancel) = (ui.as_weak(), cancel.clone());
         ui.on_aa_run(move || {
             let ui = weak.unwrap();
+            if ui.get_lat_busy() || ui.get_aa_busy() || ui.get_gs_busy() || ui.get_oc_busy() { return; }
             cancel.store(false, Ordering::SeqCst);
             clear_found(&ui);
             ui.set_aa_bench(false);
@@ -847,7 +858,7 @@ fn setup_bench(ui: &AppWindow) {
 
 /// A made-up result and PC, for screenshots.
 fn made_up() -> bool {
-    std::env::var("FERROTUNE_FAKE_SEARCH").is_ok()
+    cfg!(debug_assertions) && std::env::var("FERROTUNE_FAKE_SEARCH").is_ok()
 }
 
 fn last_search() -> Option<SearchOut> {
@@ -862,6 +873,17 @@ fn live() -> Live {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore = "temporarily registers F24 on a test desktop, sends no input"]
+    fn hotkey_shutdown_releases_worker_before_tls_cleanup() {
+        let key = serde_json::from_str(r#"{"mods":0,"vk":135}"#).unwrap();
+        HOTKEY.with(|h| *h.borrow_mut() = Some(crate::hotkey::bind(key, || {}).unwrap()));
+        stop_hotkey();
+        stop_hotkey();
+        assert!(HOTKEY.with(|h| h.borrow().is_none()));
+        drop(crate::hotkey::bind(key, || {}).unwrap());
+    }
 
     #[test]
     fn times_and_long_runs_read_well() {

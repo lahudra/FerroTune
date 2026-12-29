@@ -95,7 +95,7 @@ fn wifi_link_up() -> Option<bool> {
 
 /// Screenshots of the blocked cards: pretend both radios are in use.
 fn fake() -> bool {
-    std::env::var_os("FERROTUNE_FAKE_RADIO").is_some()
+    cfg!(debug_assertions) && std::env::var_os("FERROTUNE_FAKE_RADIO").is_some()
 }
 
 /// Why Wi-Fi must stay on, or None when the PC is online some other way.
@@ -105,7 +105,11 @@ pub fn wifi_needed() -> Option<String> {
     }
     // Without its service Wi-Fi cannot connect, yet the idle adapter reports "up" then (seen after the
     // tweak and a restart).
-    let wifi_up = if crate::svc::running("WlanSvc") { wifi_link_up() } else { Some(false) };
+    let wifi_up = match crate::svc::inspect("WlanSvc") {
+        Ok(Some((_, windows_sys::Win32::System::Services::SERVICE_STOPPED))) | Ok(None) => Some(false),
+        Ok(Some(_)) => wifi_link_up(),
+        Err(_) => None,
+    };
     wifi_reason(wifi_up, links_up().as_deref(), wifi())
 }
 
@@ -245,6 +249,7 @@ fn classic_connected() -> Vec<String> {
         if dll.is_null() {
             return out;
         }
+        let _library = crate::sys::Library(dll);
         let (Some(first), Some(next), Some(close)) = (
             GetProcAddress(dll, c"BluetoothFindFirstDevice".as_ptr().cast()),
             GetProcAddress(dll, c"BluetoothFindNextDevice".as_ptr().cast()),

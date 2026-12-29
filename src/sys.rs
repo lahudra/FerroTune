@@ -1,6 +1,7 @@
 //! Small Win32 helpers: wide strings, elevation, UI language.
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
@@ -8,6 +9,51 @@ use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_EL
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+pub(crate) struct Library(pub(crate) *mut c_void);
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() { windows_sys::Win32::Foundation::FreeLibrary(self.0); }
+        }
+    }
+}
+
+/// The kernel releases this handle even when the worker process is interrupted.
+pub(crate) fn exclusive(name: &str) -> Result<std::os::windows::io::OwnedHandle, String> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ALREADY_EXISTS}, System::Threading::CreateMutexW};
+    unsafe {
+        let name = wide(name);
+        let raw = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if raw.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        let busy = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = OwnedHandle::from_raw_handle(raw);
+        if busy { return Err(l("Эта операция уже выполняется.", "This operation is already running.").into()); }
+        Ok(handle)
+    }
+}
+
+pub(crate) fn local_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    matches!(parts.next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)))
+        && parts.next()==Some(Component::RootDir)
+        && parts.all(|c|matches!(c,Component::Normal(v) if v.to_str().is_some_and(|s|!s.ends_with(['.',' '])&&!s.contains(':'))))
+}
+pub(crate) fn safe_path(path: &Path) -> Result<(), String> {
+    use std::{fs, os::windows::fs::MetadataExt};
+    if !local_path(path) {
+        return Err("Invalid local path".into());
+    }
+    for p in path.ancestors() {
+        let meta = fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(format!("Reparse point: {}", p.display()));
+        }
+    }
+    Ok(())
+}
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -54,6 +100,10 @@ unsafe fn process_user(h: HANDLE) -> Option<Vec<u8>> {
     }
     let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
     Some(std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize).to_vec())
+}
+
+pub(crate) fn current_user_sid() -> Option<Vec<u8>> {
+    unsafe { process_user(GetCurrentProcess()) }
 }
 
 /// Is FerroTune running under another account than the one at the desktop? Happens when a standard
@@ -107,6 +157,15 @@ pub fn console_text(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_worker_cannot_replace_owner() {
+        let id = format!(r"Local\FerroTune-Test-{}", std::process::id());
+        let first = exclusive(&id).unwrap();
+        assert!(exclusive(&id).is_err());
+        drop(first);
+        assert!(exclusive(&id).is_ok());
+    }
 
     #[test]
     fn same_account_here() {

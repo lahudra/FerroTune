@@ -23,6 +23,15 @@ pub enum Family {
     Other,
 }
 
+pub(crate) fn mobile_rx(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.contains("LAPTOP") || upper.split_once("RX ").is_some_and(|(_, model)| {
+        let model = model.trim_start();
+        let suffix = model.trim_start_matches(|c: char| c.is_ascii_digit());
+        suffix.len() < model.len() && suffix.starts_with(['M', 'S'])
+    })
+}
+
 impl Family {
     fn key(self) -> &'static str {
         match self {
@@ -107,9 +116,7 @@ pub fn installed_version() -> Option<String> {
 
 /// %ProgramData%\FerroTune\amd, writable only by administrators.
 pub fn work_root() -> Result<PathBuf, String> {
-    let root = crate::nvidia::work_root()?.parent().ok_or("work root")?.join("amd");
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    Ok(root)
+    trust::work_dir("amd")
 }
 
 /// The same folder without creating it (works without admin rights).
@@ -133,7 +140,7 @@ pub fn signed_by_amd(p: &Path) -> Result<(), String> {
 /// Downloaded package for this version, if it is there and signed by AMD.
 pub fn cached(root: &Path, version: &str) -> Option<PathBuf> {
     let p = root.join(file_name(version));
-    (p.exists() && signed_by_amd(&p).is_ok()).then_some(p)
+    (crate::sys::safe_path(&p).is_ok() && signed_by_amd(&p).is_ok()).then_some(p)
 }
 
 /// Download a package from AMD's servers (or the auto-detect installer for NEWEST) and check AMD's signature.
@@ -150,9 +157,6 @@ pub fn download(root: &Path, version: &str, progress: impl FnMut(u64, u64) -> bo
     };
     // The auto-detect installer changes with every release: never reuse an old copy.
     let dest = root.join(file_name(version));
-    if version == NEWEST {
-        let _ = std::fs::remove_file(&dest);
-    }
     let headers = format!("{}\r\nReferer: https://www.amd.com/\r\n", crate::net::BROWSER_UA);
     crate::net::download_h(&url, &headers, &dest, progress)?;
     trust::admin_only(&dest)?;
@@ -172,19 +176,25 @@ fn package_part(path:&str,audio:bool)->bool {
     path.starts_with("packages/drivers/display/") || audio && path.starts_with("packages/drivers/audio/")
 }
 
+// A VEN/DEV prefix alone would also accept another board's SUBSYS-only entry.
+const INF_IDS: &str = r#"
+    $ids = @((@($pnp.HardwareID) + @($pnp.CompatibleID)) |
+        Where-Object { $_ -match '^PCI\\VEN_1002&DEV_[0-9a-f]{4}(&|$)' } |
+        ForEach-Object { [regex]::Escape($_) })
+    if (!$ids.Count) { throw 'No Radeon hardware IDs' }
+    $modelPattern = '^\s*[^;=]+=[^;]*,\s*"?(?:' + ($ids -join '|') + ')"?\s*(?:[,;]|$)'
+"#;
+
 // Keep complete signed driver directories and let Windows decide which INFs match.
 pub fn prepare_driver(exe:&Path,audio:bool)->Result<String,String>{
     use std::os::windows::process::CommandExt;
     use std::os::windows::fs::OpenOptionsExt;
     let root=work_root()?;
-    trust::admin_only(&root)?;
     trust::admin_only(exe)?;
     let locked=std::fs::OpenOptions::new().read(true).share_mode(1).open(exe).map_err(|e|e.to_string())?;
     signed_by_amd(exe)?;
     let token=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
     let dir=root.join(format!("driver-{token}"));
-    std::fs::create_dir(&dir).map_err(|e|e.to_string())?;
-    trust::admin_only(&dir)?;
     let tar=||{
         let mut c=std::process::Command::new(crate::nvidia::system_tool("tar.exe"));
         c.creation_flags(0x08000000);
@@ -203,6 +213,11 @@ pub fn prepare_driver(exe:&Path,audio:bool)->Result<String,String>{
         }
     }
     if !folders.iter().any(|s|s.to_ascii_lowercase().ends_with("/display")){return Err("No AMD display INF".into())}
+    if audio && !folders.iter().any(|s| s.to_ascii_lowercase().ends_with("/audio")) {
+        return Err(l("В пакете нет выбранного аудиодрайвера HDMI", "Selected HDMI audio driver missing in package").into());
+    }
+    std::fs::create_dir(&dir).map_err(|e|e.to_string())?;
+    trust::admin_only(&dir)?;
     if !tar().arg("-xf").arg(exe).arg("-C").arg(&dir).args(&folders).status().map_err(|e|e.to_string())?.success(){
         return Err("AMD extraction failed".into())
     }
@@ -213,12 +228,13 @@ pub fn prepare_driver(exe:&Path,audio:bool)->Result<String,String>{
         $gpu=@(Get-CimInstance Win32_PnPSignedDriver | Where-Object {{ $_.DeviceClass -eq 'DISPLAY' -and $_.DeviceID -like 'PCI\VEN_1002*' }})
         if ($gpu.Count -ne 1 -or $gpu[0].InfName -notmatch '^oem\d+\.inf$') {{throw 'Expected one AMD display adapter and an OEM driver'}}
         $inf=@(Get-ChildItem -LiteralPath "$root\Packages\Drivers\Display" -Filter '*.inf' -File -Recurse)
-        if ($gpu[0].DeviceID -notmatch '^(PCI\\VEN_1002&DEV_[0-9a-f]{{4}})&') {{throw 'Invalid PCI hardware ID'}}
-        $hardware=$Matches[1]
-        $candidates=@($inf | Where-Object {{Select-String -LiteralPath $_.FullName -SimpleMatch $hardware -Quiet}})
+        $pnp = Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Display'" | Where-Object DeviceID -eq $gpu[0].DeviceID
+        {INF_IDS}
+        $candidates=@($inf | Where-Object {{Select-String -LiteralPath $_.FullName -Pattern $modelPattern -Quiet}})
         if (!$candidates.Count) {{throw 'GPU hardware ID missing in INF'}}
         foreach($pkg in $candidates) {{
-            if(!(Get-ChildItem -LiteralPath $pkg.DirectoryName -File -Filter '*.cat' | Where-Object {{(Get-AuthenticodeSignature -LiteralPath $_.FullName).Status -eq 'Valid'}})) {{throw 'Missing valid driver catalog'}}
+            $cat=Select-String -LiteralPath $pkg.FullName -Pattern '^\s*CatalogFile(?:\.NTamd64)?\s*=\s*"?([\w.-]+\.cat)"?\s*(?:;.*)?$' | Select-Object -First 1
+            if(!$cat -or (Get-AuthenticodeSignature -LiteralPath (Join-Path $pkg.DirectoryName $cat.Matches[0].Groups[1].Value)).Status -ne 'Valid') {{throw 'Missing valid driver catalog'}}
         }}
         $candidates.FullName | Set-Content "$root\matching-inf.txt"
         $backup=New-Item -ItemType Directory -Path "$root\Previous"
@@ -244,18 +260,33 @@ fn driver_layout(){
 
 /// Start AMD's installer (its own window).
 pub fn launch(exe: &Path) -> Result<(), String> {
+    crate::sys::safe_path(exe)?;
+    signed_by_amd(exe)?;
     std::process::Command::new(exe).current_dir(exe.parent().unwrap_or(Path::new("."))).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+fn downloads(root: &Path) -> Result<Vec<PathBuf>, String> {
+    crate::sys::safe_path(root)?;
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(v) = name.to_str().and_then(|s| s.strip_prefix("amd-")).and_then(|s| s.strip_suffix(".exe")) else { continue; };
+        if (v == NEWEST || v.split('.').count() == 3 && v.split('.').all(|s| s.parse::<u32>().is_ok()))
+            && entry.file_type().map_err(|e| e.to_string())?.is_file() && crate::sys::safe_path(&entry.path()).is_ok() {
+            paths.push(entry.path());
+        }
+    }
+    Ok(paths)
+}
+
 pub fn used_bytes(root: &Path) -> u64 {
-    std::fs::read_dir(root).map(|d| d.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
+    downloads(root).unwrap_or_default().iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum()
 }
 
 pub fn cleanup(root: &Path) -> Result<(), String> {
-    for e in std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
-        if e.file_type().map_err(|e| e.to_string())?.is_file() {
-            std::fs::remove_file(e.path()).map_err(|e| e.to_string())?;
-        }
+    for p in downloads(root)? {
+        std::fs::remove_file(p).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -265,7 +296,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cleanup_keeps_unrelated_files_and_inf_backups() {
+        let dir = std::env::temp_dir().join(format!("ft-amd-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("Previous")).unwrap();
+        for name in ["amd-newest.exe", "amd-26.1.1.exe", "amd-notes.exe", "Previous/driver.inf"] {
+            std::fs::write(dir.join(name), b"xyz").unwrap();
+        }
+        assert_eq!(used_bytes(&dir), 6);
+        cleanup(&dir).unwrap();
+        assert_eq!(used_bytes(&dir), 0);
+        assert!(dir.join("Previous/driver.inf").exists() && dir.join("amd-notes.exe").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn radeon_inf_requires_a_whole_device_id() {
+        crate::debloat::powershell(&format!(r#"
+            $ErrorActionPreference = 'Stop'
+            $pnp = [pscustomobject]@{{
+                HardwareID = @('PCI\VEN_1002&DEV_ABCD&SUBSYS_12345678')
+                CompatibleID = @('PCI\VEN_1002&DEV_ABCD','PCI\CC_0300')
+            }}
+            {INF_IDS}
+            foreach ($line in @('GPU=Install,PCI\VEN_1002&DEV_ABCD&SUBSYS_12345678','GPU=Install, pci\ven_1002&dev_abcd ;ok')) {{
+                if ($line -notmatch $modelPattern) {{throw $line}}
+            }}
+            foreach ($line in @('GPU=Install,PCI\VEN_1002&DEV_ABCD&SUBSYS_87654321','GPU=Install,PCI\VEN_1002&DEV_ABCDE',
+                                ';GPU=Install,PCI\VEN_1002&DEV_ABCD','GPU=Install,PCI\CC_0300')) {{
+                if ($line -match $modelPattern) {{throw $line}}
+            }}
+        "#)).unwrap();
+    }
+
+    #[test]
     fn families() {
+        assert!(mobile_rx("AMD Radeon RX 7600M XT"));
+        assert!(mobile_rx("AMD Radeon RX 7600S"));
+        assert!(!mobile_rx("AMD Radeon RX 7600 XT"));
         assert_eq!(family("AMD Radeon RX 9070 XT"), Family::Rdna4);
         assert_eq!(family("AMD Radeon RX 9060 XT"), Family::Rdna4);
         assert_eq!(family("AMD Radeon RX 7800 XT"), Family::Rdna3);
@@ -302,14 +370,14 @@ mod tests {
             return;
         }
         let headers = format!("{}\r\nReferer: https://www.amd.com/\r\n", crate::net::BROWSER_UA);
-        let tmp = std::env::temp_dir().join("ferrotune-amd-probe.bin");
+        let tmp = std::env::temp_dir().join(format!("ferrotune-amd-probe-{}.bin", std::process::id()));
         for d in catalog().driver {
             let mut got = 0u64;
             let r = crate::net::download_h(&d.url, &headers, &tmp, |done, total| {
                 got = total;
                 done < (1 << 20)
             });
-            let _ = std::fs::remove_file(tmp.with_extension("part"));
+            assert!(!tmp.with_extension(format!("{}.part", std::process::id())).exists());
             assert!(got > 500_000_000, "{}: {r:?} size {got}", d.version);
         }
     }

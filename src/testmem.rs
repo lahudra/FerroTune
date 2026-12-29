@@ -53,8 +53,8 @@ pub fn presets(ddr5: bool, amd: bool) -> Vec<Preset> {
     v.push(Preset {
         cfg: "Extreme @ anta777.cfg",
         title: "Extreme · anta777",
-        desc_ru: "Тщательная финальная проверка, идёт долго. Если прошла без ошибок, память стабильна.",
-        desc_en: "Thorough final check, runs long. Passing it means the memory is stable.",
+        desc_ru: "Тщательная финальная проверка, идёт долго. Показывает ошибки, возникшие во время теста.",
+        desc_en: "Thorough final check, runs long. Reports errors observed during the test.",
     });
     v.push(Preset {
         cfg: "Absolut @ anta777.cfg",
@@ -65,17 +65,23 @@ pub fn presets(ddr5: bool, amd: bool) -> Vec<Preset> {
     v
 }
 
-fn root() -> Result<PathBuf, String> {
-    let pd = std::env::var("ProgramData").map_err(|_| "ProgramData is not set".to_string())?;
-    let root = PathBuf::from(pd).join("FerroTune");
-    std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
-    crate::trust::admin_only(&root)?;
-    Ok(root.join("TestMem5"))
-}
-
+// The archive is pinned. Check the extracted code again when reusing a cached installation.
 fn exe() -> Option<PathBuf> {
-    let p = root().ok()?.join(VERSION).join("TM5.exe");
-    p.is_file().then_some(p)
+    use sha2::Digest;
+    let dir = PathBuf::from(std::env::var_os("ProgramData")?).join("FerroTune").join("TestMem5").join(VERSION);
+    for (name, size, digest) in [
+        ("TM5.exe", 32256, "240f653535d1fbc637ccd619a1834c8ac0409e3103eb9ab760b1ac8df6652a77"),
+        ("TM5.dll", 56832, "25e072fe5a1e9b13bb026e35fd6b042a50974ad58b9d04b2f84348373f6eeed5"),
+        ("bin/MT0.dll", 12288, "7b5b9b0f8b98f3b237a2f130e2b6702392d46b322fc9686ad57c4c1f978b6f3c"),
+    ] {
+        let file = dir.join(name);
+        crate::sys::safe_path(&file).ok()?;
+        if std::fs::metadata(&file).ok()?.len() != size
+            || format!("{:x}", sha2::Sha256::digest(std::fs::read(file).ok()?)) != digest {
+            return None;
+        }
+    }
+    Some(dir.join("TM5.exe"))
 }
 
 pub fn installed() -> bool {
@@ -84,12 +90,10 @@ pub fn installed() -> bool {
 
 /// Download, verify and unpack the official archive (once).
 pub fn ensure(mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
+    let root = crate::trust::work_dir("TestMem5")?;
     if let Some(e) = exe() {
         return Ok(e);
     }
-    let root = root()?;
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
     let archive = root.join("TestMem5.7z");
     crate::net::download(URL, &archive, |got, total| {
         if total > 0 {
@@ -105,7 +109,16 @@ pub fn ensure(mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
         return Err(l("Скачанный TestMem5 не совпал с проверенным архивом, запускать не буду.", "The downloaded TestMem5 does not match the verified archive; not running it.").into());
     }
     let dir = root.join(VERSION);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    if dir.try_exists().map_err(|e| e.to_string())? {
+        crate::sys::safe_path(&dir)?;
+        for file in ["TM5.exe", "TM5.dll", "bin"] {
+            if dir.join(file).try_exists().map_err(|e| e.to_string())? {
+                return Err(format!("TestMem5: {} · {}", l("Повреждённый кэш", "Invalid cache"), dir.display()));
+            }
+        }
+    } else {
+        std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    }
     // Windows' own tar (libarchive) unpacks 7z.
     let out = std::process::Command::new(crate::nvidia::system_tool("tar.exe"))
         .arg("-xf")
@@ -126,7 +139,8 @@ pub fn ensure(mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
 pub fn launch(cfg: &str) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     let exe = exe().ok_or(l("TestMem5 не скачан", "TestMem5 is not downloaded"))?;
-    if !exe.with_file_name("bin").join(cfg).is_file() {
+    let path = exe.with_file_name("bin").join(cfg);
+    if !path.is_file() || crate::sys::safe_path(&path).is_err() {
         return Err(format!("{}: {cfg}", l("Нет пресета", "Preset missing")));
     }
     // TM5 reads its own command line: Config File="name.cfg"

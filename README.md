@@ -9,19 +9,28 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 > Бесплатный оптимизатор Windows с открытым кодом. Для твиков Windows есть журнал и откат.
 > Для возврата удалённых приложений может потребоваться переустановка. Сама программа ничего не меняет без твоего нажатия. Интерфейс на русском и английском.
 
-## Огромная благодарность FR33THY, FPSHEAVEN и Chris Titus Tech (WinUtil)
+## ОГРОМНАЯ БЛАГОДАРНОСТЬ
 
-Спасибо за то, что делитесь опытом, инструментами и результатами своей работы. Ваш вклад помог создать FerroTune.
+Спасибо авторам программ и руководств, чей опыт помог нам создать FerroTune.
 
-- **[FR33THY](https://www.youtube.com/fr33thy)** — за работу над настройками питания и пробуждения устройств.
-- **FPSHEAVEN** — за четыре схемы питания, вошедшие в FerroTune под названиями Performance, 2026, 2026 AMD и 2026 Intel.
-- **[Chris Titus Tech · WinUtil](https://github.com/ChrisTitusTech/winutil)** — за открытые реализации настроек Windows и идеи для FerroTune.
+### DEVELOPERS & OPTIMIZATION COMMUNITY
+
+- **[CHRIS TITUS TECH — WINUTIL](https://github.com/ChrisTitusTech/winutil)** — за открытые реализации настроек Windows.
+- **[FR33THY — OPTIMIZATION GUIDES](https://www.youtube.com/fr33thy)** — за работу над настройками питания и пробуждения устройств.
+- **FPSHEAVEN — TINYBOOST & SIMPLE_POWER_MANAGER & OPTIMIZATION GUIDES** — за четыре схемы питания, вошедшие в FerroTune под названиями Performance, 2026, 2026 AMD и 2026 Intel.
+
+### SOFTWARE & TOOLS
+
+**NVCLEANSTALL** · **DDU (DISPLAY DRIVER UNINSTALLER)** · **NVIDIA PROFILE INSPECTOR** · **DEVICE CLEANUP TOOL**<br>
+**IRQCONTROL** · **LATENCYMON** · **AUTORUNS** · **REVO UNINSTALLER** · **GEEK UNINSTALLER**<br>
+**ZENTIMINGS** · **TESTMEM5** · **CORECYCLER** · **PRIME95** · **Y-CRUNCHER** · **HWINFO** · **CINEBENCH R23**<br>
+**LAUNCHTIMERRESOLUTION** · **SWITCH POWER SCHEME (SORDUM)** · **FAN CONTROL**
 
 ## What it does
 
-- **Optimize in one click.** Turns on the safe tweaks that fit your hardware: diagnostic data policies, Edge
-  in the background, mouse acceleration, Game DVR, timer resolution, shader cache scanning and more.
-  Optionally spreads interrupts over the best CPU cores (AutoAffinity).
+- **Optimize in one click.** Applies eligible settings for diagnostic data, Edge, mouse acceleration,
+  Game DVR, timer resolution and more. It can turn off hibernation on desktops. SysMain, Multiplane
+  Overlay (MPO) and antivirus exclusions require a separate manual choice. AutoAffinity is optional.
 - **Undo tweaks.** Overview restores journaled tweak values. Driver profiles and app cleanup have separate controls.
 - **Windows tweaks.** Tweaks in levels (safe, advanced, risky), each with an honest description of what it
   gives and what it costs. The status reads the real state, including what was set by group policy, the BIOS
@@ -35,12 +44,18 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
 - **Startup.** Sign-in programs, Microsoft Store apps, scheduled tasks, services, drivers, Explorer extensions and Internet Explorer add-ons,
   with publishers and signature checks. Entries disabled in Sysinternals Autoruns show up and toggle the same way.
   A hijack check looks at the places malware hides in.
-- **Remove bloat.** Camera, Calculator, Terminal, Paint, Photos, Snipping Tool, Notepad, Microsoft Store,
+- **Remove bloat.** Camera, Calculator, Terminal, Paint, Photos, Snipping Tool, Notepad,
   Xbox Game Bar, TCUI and Identity Provider are separate opt-ins. Removing the Xbox app alone leaves its
-  independent packages installed. Review dependency warnings before selecting these items. Removal affects
+  independent packages installed. Games, third-party apps, media tools and Xbox entries start unchecked.
+  Both inventory and removal require the exact package name and publisher ID. The Store, runtimes, codecs,
+  security components and driver panels are excluded from Debloat. The [test list](tests/debloat-families.txt)
+  pairs verified package families with Store product IDs where available. Removal affects
   the current profile and provisioning for future profiles. Other users keep their registrations.
-  FerroTune checks both scopes again after removal and reports remaining package data folders and
-  other users' registrations. Personal files and synced OneDrive folders are left alone.
+  FerroTune checks for local saves, notes and documents in known package locations before removal.
+  Windows can discard private app data during uninstall. Back up your data first. FerroTune checks both
+  scopes again and permanently removes verified temporary files and registry remnants.
+  Verified OneDrive installer leftovers and stale startup entries can also be removed. Synced folders
+  are left alone. This tab bypasses quarantine and the Recycle Bin. Files in use may remain.
   Reinstall links require Store access. Store re-registration requires retained package files.
   Neither method restores deleted app data or the original provisioning state.
 - **Uninstaller.** The standalone tab lists Win32 and removable Store apps. Standard uninstall runs
@@ -53,6 +68,8 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
   Select confirmed items individually or together. Name matches, other profiles, shared components, MSI internals,
   services, tasks and potential user data remain protected. Folder quarantine refuses reparse points.
   Run with `--no-elevate` for per-user Win32 cleanup and with elevation for machine installs.
+  At each review step, confirm either **Quarantine** or **Delete permanently** for the selection.
+  Permanent deletion bypasses the Recycle Bin and cannot be undone.
   Quarantine renames files in place and saves registry values under `SOFTWARE\FerroTune\UninstallQuarantine`.
   It retains disk usage. Restore with the same account and privilege level. Conflicts are skipped.
   Restore covers quarantined items only. A vendor uninstall can require reinstallation and separate data backups.
@@ -97,6 +114,8 @@ and an FPS benchmark. Windows tweaks have a rollback journal. App removal can re
   before cleanup and again before setup. MPO, HDCP, Ansel and HD Audio tweaks are opt-in.
   With MPO unchecked, FerroTune restores the pre-install Windows setting, including an absent value.
   A Windows Update driver restriction enabled for the install is reverted when setup finishes.
+  Both installation modes clear NVIDIA and DirectX shader caches by default after driver setup.
+  You can uncheck this in Clean install. Busy files are skipped. Games may rebuild shaders on first launch.
 - **NVIDIA Panel.** Apply the original embedded FerroTune-Global.nip (90 DWORDs and two Unicode strings)
   to the active global profile. FerroTune bundles [NVIDIA Profile Inspector 3.0.2.1](https://github.com/Orbmu2k/nvidiaProfileInspector/releases/tag/v3.0.2.1)
   ([MIT license](assets/nvidia/Inspector-LICENSE.txt)) and runs a silent merge only when requested.
@@ -126,6 +145,32 @@ accounts and image provisioning. A query error means unknown. On Windows Pro, se
 [AllowTelemetry](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-system#allowtelemetry)
 to zero still permits required diagnostic data. Task availability and policy enforcement vary by build.
 One-click optimization leaves print, network and diagnostic support services alone.
+
+Expand **Limit Windows telemetry** under **Windows tweaks** to see all ten services.
+Opening the list leaves the main switch unchanged. The optional switches are independent
+and stay out of one-click optimization. FerroTune queries the Service Control Manager on
+page entry, when expanding the list and on **Refresh services**.
+Each service shows both startup mode and current state. The switch controls startup only.
+An already running service can remain active until reboot. Undo restores the original startup
+mode, including delayed automatic start. A missing service is skipped.
+
+- DiagTrack stays in the Windows telemetry tweak.
+- Optional troubleshooting switches cover diagsvc, wercplsupport and TroubleshootingSvc in one
+  group and DPS, WdiServiceHost and WdiSystemHost in another. Disabling these can break automatic fixes.
+- Windows Error Reporting (WerSvc), device health monitoring (whesvc) and WAP Push (dmwappushservice)
+  have separate manual switches. [Keep WAP Push enabled on Intune-managed devices](https://learn.microsoft.com/en-us/troubleshoot/mem/intune/device-management/cannot-sync-windows-10-devices).
+
+Separate manual switches cover [Office diagnostic data](https://learn.microsoft.com/en-us/microsoft-365-apps/privacy/manage-privacy-controls),
+[OneDrive sync](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-system),
+biometrics, Narrator online descriptions, [Notepad AI](https://learn.microsoft.com/en-us/windows/client-management/manage-notepad)
+and [Paint generation tools](https://learn.microsoft.com/en-us/windows/client-management/mdm/policy-csp-windowsai#disablecocreator).
+Verify another sign-in method before disabling biometrics and download cloud-only files before blocking sync.
+The tips and ads switch covers Settings suggestions, Windows tips and Explorer sync provider notifications.
+Automatic app delivery and Start recommendations remain separate. Clicking a pinned app can still install it.
+
+The switches report saved configuration. Office must support the selected policy.
+Undo restores the startup types and registry values recorded before first use, including missing values.
+FerroTune cannot reconstruct settings changed by other tools before it took a snapshot.
 
 Before deployment, test on Windows 11 24H2, 25H2 and 26H2 with disposable profiles. Compare inventory,
 apply twice, undo and compare against the initial state including missing values and delayed start.

@@ -42,11 +42,6 @@ pub fn user_run_off(name: &str) -> bool {
     !approved_state(Hive::Hkcu, "Run", name)
 }
 
-/// Forget that switch, so the entry starts again.
-pub fn user_run_allow(name: &str) -> Result<(), String> {
-    crate::reg::write(Hive::Hkcu, &format!(r"{APPROVED}\Run"), name, None)
-}
-
 pub fn expand_env(s: &str) -> String {
     let mut out = String::new();
     let mut rest = s;
@@ -121,6 +116,16 @@ pub fn list() -> Vec<Entry> {
 
 /// Switch an entry on or off (same bytes Task Manager writes).
 pub fn set_enabled(e: &Entry, on: bool) -> Result<(), String> {
+    let present = match e.approved {
+        "StartupFolder" => std::path::Path::new(&e.command).is_file(),
+        sub => matches!(crate::reg::read_exact(e.hive, if sub == "Run32" { RUN32 } else { RUN }, &e.name)?,
+            Some(Value::Sz(cmd) | Value::ExpandSz(cmd)) if cmd == e.command),
+    };
+    if !present { return Err(l("Запись изменилась. Обнови список.", "Entry changed. Refresh the list.").into()); }
+    set_approval(e.hive, &format!(r"{APPROVED}\{}", e.approved), &e.name, on)
+}
+
+fn set_approval(hive: Hive, path: &str, name: &str, on: bool) -> Result<(), String> {
     let mut data = vec![0u8; 12];
     data[0] = if on { 2 } else { 3 };
     if !on {
@@ -130,13 +135,30 @@ pub fn set_enabled(e: &Entry, on: bool) -> Result<(), String> {
             .unwrap_or(0);
         data[4..].copy_from_slice(&ft.to_le_bytes());
     }
-    crate::reg::write(e.hive, &format!(r"{APPROVED}\{}", e.approved), &e.name, Some(&Value::Binary(data)))
+    crate::tweaks::startup_switch(hive, path, on, &[(name, Some(Value::Binary(data)))], |v| match v {
+        None => Some(true),
+        Some(Value::Binary(b)) => b.first().map(|x| x & 1 == 0),
+        _ => None,
+    })
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_approval_roundtrip() {
+        let path = format!(r"Software\FerroTune\TestStartup{}", std::process::id());
+        for original in [None, Some(Value::Binary(vec![6; 12])), Some(Value::Binary(vec![7; 12]))] {
+            let enabled = !matches!(&original, Some(Value::Binary(b)) if b[0] == 7);
+            crate::reg::write(Hive::Hkcu, &path, "app", original.as_ref()).unwrap();
+            for _ in 0..2 { set_approval(Hive::Hkcu, &path, "app", !enabled).unwrap(); }
+            set_approval(Hive::Hkcu, &path, "app", enabled).unwrap();
+            assert_eq!(crate::reg::read_exact(Hive::Hkcu, &path, "app").unwrap(), original);
+        }
+        crate::reg::delete_tree(Hive::Hkcu, &path).unwrap();
+    }
 
     #[test]
     fn targets() {

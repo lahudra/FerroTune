@@ -126,9 +126,9 @@ fn ram_gb() -> f64 {
 }
 
 /// NVIDIA's Windows driver version 32.0.15.6636 is "566.36" on their site: last five digits.
-fn nvidia_version(win: &str) -> Option<String> {
+pub(crate) fn nvidia_version(win: &str) -> Option<String> {
     let digits: String = win.split('.').skip(2).collect();
-    if digits.len() < 5 {
+    if digits.len() < 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let d = &digits[digits.len() - 5..];
@@ -142,7 +142,7 @@ fn gpus() -> Vec<Gpu> {
     // A card that was swapped out keeps its key here: only the ones in the PC now count.
     let present = crate::irq::display_keys();
     for sub in class.subkeys() {
-        if !sub.chars().all(|c| c.is_ascii_digit()) || (!present.is_empty() && !present.contains(&sub)) {
+        if !sub.chars().all(|c| c.is_ascii_digit()) || !present.contains(&sub) {
             continue;
         }
         let path = format!(r"{CLASS}\{sub}");
@@ -187,8 +187,10 @@ fn laptop() -> bool {
     }
     unsafe {
         // 1 desktop, 3 workstation, 4-5 and 7 servers (what the board's firmware says about itself).
-        if matches!(PowerDeterminePlatformRoleEx(2), 1 | 3 | 4 | 5 | 7) {
-            return false;
+        match PowerDeterminePlatformRoleEx(2) {
+            2 | 8 => return true, // Mobile or slate, also when the battery is absent.
+            1 | 3 | 4 | 5 | 7 => return false,
+            _ => (),
         }
         let mut s: SYSTEM_POWER_STATUS = std::mem::zeroed();
         // BatteryFlag 128 = no system battery; 255 = unknown.
@@ -217,10 +219,10 @@ pub fn detect() -> HwInfo {
     let major = if build >= 22000 { "11" } else { "10" };
     let windows = format!("Windows {major} {edition} {display} (build {build}.{ubr})");
 
-    let gpus = match std::env::var("FERROTUNE_FAKE_GPU") {
+    let gpus = match cfg!(debug_assertions).then(|| std::env::var("FERROTUNE_FAKE_GPU")) {
         // FERROTUNE_FAKE_GPU="AMD Radeon RX 7800 XT": preview another card's pages (screenshots).
-        Ok(name) => vec![Gpu { vendor: vendor_of(&name), name, driver: "32.0.21045.11001".into() }],
-        Err(_) => gpus(),
+        Some(Ok(name)) => vec![Gpu { vendor: vendor_of(&name), name, driver: "32.0.21045.11001".into() }],
+        _ => gpus(),
     };
     // Some laptops call themselves a desktop: the graphics card's name tells.
     let laptop = laptop() || gpus.iter().any(|g| g.name.to_ascii_lowercase().contains("laptop"));
@@ -247,6 +249,7 @@ mod tests {
     fn nvidia_version_format() {
         assert_eq!(nvidia_version("32.0.15.6636").as_deref(), Some("566.36"));
         assert_eq!(nvidia_version("32.0.16.1742").as_deref(), Some("617.42"));
+        assert_eq!(nvidia_version("32.0.版本.999"), None);
     }
 
     #[test]

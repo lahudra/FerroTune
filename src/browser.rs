@@ -6,7 +6,7 @@
 //! Deliberately left alone: hardware acceleration (off = video and scrolling move to the CPU), browser
 //! updates (security), extensions, passwords, network preloading (pages would open slower).
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -254,21 +254,11 @@ pub fn tweak_by_id(id: &str) -> Option<Tweak> {
     BROWSERS.iter().find(|b| b.key == key && !b.path.is_empty()).map(as_tweak)
 }
 
-/// Remove the policy keys this tweak created, if nothing is left in them: Chrome's "managed by your
-/// organization" goes by the key, and an empty maker's key is litter. Stops at `Policies`.
-pub fn clean_keys(t: &Tweak) {
-    for op in &t.reg {
-        let mut p = op.path.as_str();
-        while p.rsplit('\\').next().is_some_and(|last| !last.eq_ignore_ascii_case("policies") && !last.eq_ignore_ascii_case("microsoft")) {
-            if reg::delete_key_if_empty(op.hive, p).is_err() || reg::key_exists(op.hive, p) {
-                break;
-            }
-            match p.rfind('\\') {
-                Some(i) => p = &p[..i],
-                None => break,
-            }
-        }
-    }
+/// Ordered nearest first. The journal records how many did not exist before apply.
+pub(crate) fn policy_parents(path: &str) -> impl Iterator<Item = &str> {
+    path.rmatch_indices('\\').map(|(i, _)| &path[..i]).take_while(|p| {
+        p.rsplit('\\').next().is_some_and(|name| !name.eq_ignore_ascii_case("policies") && !name.eq_ignore_ascii_case("microsoft"))
+    })
 }
 
 /// Set while `edge_debloat` is on only because this page switched it on.
@@ -283,33 +273,38 @@ fn apply(b: &Browser) -> Result<(), String> {
         return Err(l("у этого браузера нет таких настроек", "this browser has no such settings").into());
     }
     let j = Journal::default();
+    let browser = as_tweak(b);
     if b.key == "edge" {
-        if let Some(t) = edge_debloat().filter(|t| tweaks::status(t) != Status::Applied) {
-            // Its own journal entry: it stays a normal tweak on the Tweaks page. Partly on before: not ours to undo.
-            let ours = !j.has(&t.id);
-            tweaks::apply(&t, &j)?;
-            if ours {
-                reg::write(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1, Some(&Value::Dword(1)))?;
+        if let Some(mut t) = edge_debloat().filter(|t| tweaks::status(t) != Status::Applied) {
+            if !j.checked_has(&t.id)? {
+                t.reg.push(RegOp {
+                    hive: Hive::Hklm, path: EDGE_NOTE.0.into(), name: EDGE_NOTE.1.into(),
+                    value: Some(Value::Dword(1)), undo: None, extra: true, absent_ok: false, same_as: Vec::new(),
+                });
             }
+            return tweaks::apply_batch(&[t, browser], tweaks::Batch::Edge, &j);
         }
     }
-    tweaks::apply(&as_tweak(b), &j)
+    tweaks::apply(&browser, &j)
 }
 
 fn undo(b: &Browser) -> Result<(), String> {
     let j = Journal::default();
     tweaks::undo(&as_tweak(b), &j)?;
-    if b.key == "edge" && reg::read(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1).is_some() {
-        if let Some(t) = edge_debloat().filter(|t| j.has(&t.id)) {
-            tweaks::undo(&t, &j)?;
+    if b.key == "edge" && reg::read_exact(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1)? == Some(Value::Dword(1)) {
+        if j.checked_has("edge_debloat")? {
+            tweaks::undo(&edge_debloat().ok_or("Missing Edge tweak")?, &j)?;
         }
-        forget_edge_note();
+        forget_edge_note()?;
     }
     Ok(())
 }
 
-fn forget_edge_note() {
-    let _ = reg::write(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1, None);
+pub(crate) fn forget_edge_note() -> Result<(), String> {
+    if reg::read_exact(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1)? == Some(Value::Dword(1)) {
+        tweaks::write_checked(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1, None)?;
+    }
+    Ok(())
 }
 
 fn gb(bytes: u64) -> String {
@@ -329,7 +324,8 @@ fn rows(list: &[&'static Browser], default: Option<&str>) -> Vec<BrowserRow> {
             title: title(b).into(),
             is_default: default == Some(b.key),
             supported: !b.path.is_empty(),
-            on: !b.path.is_empty() && tweaks::status(&as_tweak(b)) == Status::Applied,
+            on: !b.path.is_empty() && tweaks::status(&as_tweak(b)) == Status::Applied
+                && (b.key != "edge" || edge_debloat().is_some_and(|t| tweaks::status(&t) == Status::Applied)),
         })
         .collect()
 }
@@ -354,7 +350,8 @@ fn show(ui: &AppWindow, list: &[&'static Browser], default: Option<&str>) {
     }
     ui.set_br_on(!items.is_empty() && items.iter().all(|i| i.on));
     ui.set_br_items(ModelRc::from(Rc::new(VecModel::from(items))));
-    ui.set_br_can_undo(Journal::default().has(&format!("{PREFIX}{}", b.key)));
+    ui.set_br_can_undo(Journal::default().has(&format!("{PREFIX}{}", b.key))
+        || b.key == "edge" && reg::read(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1) == Some(Value::Dword(1)));
     ui.set_br_manual(
         match b.key {
             "operagx" => l(
@@ -391,24 +388,22 @@ fn show_usage(ui: &AppWindow, b: &Browser) {
 }
 
 pub fn setup(ui: &AppWindow) {
-    let list: Rc<Vec<&'static Browser>> = Rc::new(installed());
-    let default = default_exe().and_then(|e| identify(&e)).map(|b| b.key);
-    ui.set_br_sel(list.iter().position(|b| default == Some(b.key)).unwrap_or(0) as i32);
-    show(ui, &list, default);
+    let list = Rc::new(RefCell::new(Vec::<&'static Browser>::new()));
+    let default = || default_exe().and_then(|e| identify(&e)).map(|b| b.key);
     {
         let (weak, list) = (ui.as_weak(), list.clone());
         ui.on_br_select(move |i| {
             let ui = weak.unwrap();
             ui.set_br_sel(i);
             ui.set_br_status(SharedString::new());
-            show(&ui, &list, default);
+            show(&ui, &list.borrow(), default());
         });
     }
     {
         let (weak, list) = (ui.as_weak(), list.clone());
         ui.on_br_tick(move || {
             let ui = weak.unwrap();
-            if let Some(b) = list.get(ui.get_br_sel().max(0) as usize) {
+            if let Some(b) = list.borrow().get(ui.get_br_sel().max(0) as usize) {
                 show_usage(&ui, b);
             }
         });
@@ -443,26 +438,35 @@ pub fn setup(ui: &AppWindow) {
     {
         let (weak, list, run) = (ui.as_weak(), list.clone(), run.clone());
         ui.on_br_apply(move |on| {
-            if let Some(b) = list.get(weak.unwrap().get_br_sel().max(0) as usize) {
-                run(vec![b], on);
-            }
+            let selected = list.borrow().get(weak.unwrap().get_br_sel().max(0) as usize).copied();
+            if let Some(b) = selected { run(vec![b], on); }
         });
     }
     {
         let list = list.clone();
-        ui.on_br_apply_all(move || run(list.iter().copied().filter(|b| !b.path.is_empty()).collect(), true));
+        ui.on_br_apply_all(move || {
+            let targets = list.borrow().iter().copied().filter(|b| !b.path.is_empty()).collect();
+            run(targets, true);
+        });
     }
     {
         // Something changed on another page (a tweak, undo everything).
         let weak = ui.as_weak();
         ui.on_br_refresh(move || {
-            // Switched off by hand meanwhile: if it comes back, it is the user's own choice.
-            if reg::read(Hive::Hklm, EDGE_NOTE.0, EDGE_NOTE.1).is_some() && !Journal::default().has("edge_debloat") {
-                forget_edge_note();
-            }
-            show(&weak.unwrap(), &list, default)
+            let ui = weak.unwrap();
+            if ui.get_page() != 13 { return; }
+            let selected = list.borrow().get(ui.get_br_sel() as usize).map(|b| b.key);
+            let browsers = installed();
+            let current = default();
+            let index = |key| browsers.iter().position(|b| Some(b.key) == key);
+            let pos = index(selected).or_else(|| index(current)).unwrap_or(0);
+            if selected != browsers.get(pos).map(|b| b.key) { ui.set_br_status(SharedString::new()); }
+            ui.set_br_sel(pos as i32);
+            show(&ui, &browsers, current);
+            *list.borrow_mut() = browsers;
         });
     }
+    if ui.get_page() == 13 { ui.invoke_br_refresh(); }
 }
 
 #[cfg(test)]
@@ -539,6 +543,12 @@ mod tests {
                 assert!(!reg::key_exists(Hive::Hkcu, &op.path), "{}", op.path);
             }
 
+            // Existing empty keys may also be managed by someone else.
+            let empty = op_path(b, "").replace("SOFTWARE", ROOT);
+            reg::Key::create(Hive::Hkcu, &empty).unwrap();
+            tweaks::apply(&t, &j).unwrap();
+            tweaks::undo(&t, &j).unwrap();
+            assert!(reg::key_exists(Hive::Hkcu, &empty));
             // The user's own policy in the same key and an own value of ours survive.
             let (own, ours) = (op_path(b, "").replace("SOFTWARE", ROOT), t.reg.last().unwrap().clone());
             reg::write(Hive::Hkcu, &own, "HomepageLocation", Some(&Value::Sz("x".into()))).unwrap();

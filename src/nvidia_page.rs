@@ -24,7 +24,7 @@ fn root_guess() -> Option<PathBuf> {
 fn update_cache(ui: &AppWindow) {
     let used = root_guess().map(|r| nvidia::used_bytes(&r)).unwrap_or(0);
     ui.set_nv_cache_text(if used > 0 { format!("{} {}", l("Скачано и подготовлено:", "Downloaded and prepared:"), gb(used)) } else { String::new() }.into());
-    let v = ui.get_nv_version().to_string();
+    let v = ui.get_nv_version().trim().to_string();
     let official = ui.get_nv_official();
     let extras: Vec<String> = ui.get_nv_components().iter().filter(|c| c.on).map(|c| c.dir.to_string()).collect();
     let extras: Vec<&str> = extras.iter().map(String::as_str).collect();
@@ -50,7 +50,9 @@ fn load_list(ui: &AppWindow, g: &Gpu, laptop: bool) {
                 if newest {
                     if let Some(first) = list.first() {
                         ui.set_nv_rec_version(first.version.clone().into());
-                        ui.set_nv_version(first.version.clone().into());
+                        if ui.get_nv_version().is_empty() && !ui.get_nv_busy() {
+                            ui.set_nv_version(first.version.clone().into());
+                        }
                     }
                 }
                 if alt_newest {
@@ -72,7 +74,7 @@ fn load_list(ui: &AppWindow, g: &Gpu, laptop: bool) {
                         date: local_date(&d.date).into(),
                     })
                     .collect();
-                if ui.get_nv_version().is_empty() {
+                if ui.get_nv_version().is_empty() && !ui.get_nv_busy() {
                     if let Some(first) = rows.first() {
                         ui.set_nv_version(first.version.clone());
                     }
@@ -94,7 +96,8 @@ fn load_list(ui: &AppWindow, g: &Gpu, laptop: bool) {
 pub fn setup(ui: &AppWindow, hw: &HwInfo) {
     let gpu = hw.gpus.iter().find(|g| g.vendor == Vendor::Nvidia);
     ui.set_nv_has_gpu(gpu.is_some());
-    ui.set_nv_laptop(hw.laptop);
+    let laptop = hw.laptop || gpu.is_some_and(|g| g.name.to_ascii_lowercase().contains("laptop"));
+    ui.set_nv_laptop(laptop);
     if let Some(g) = gpu {
         let fam = nvidia::family(&g.name);
         ui.set_nv_gpu(g.name.clone().into());
@@ -122,18 +125,18 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         }
     }
     if let Some(g) = gpu {
-        load_list(ui, g, hw.laptop);
-        let (weak, g, laptop) = (ui.as_weak(), g.clone(), hw.laptop);
+        if ui.get_page() == 5 { load_list(ui, g, laptop); }
+        let (weak, g) = (ui.as_weak(), g.clone());
         ui.on_nv_reload_list(move || load_list(&weak.unwrap(), &g, laptop));
     }
     let comps: Vec<NvComp> = OPTIONAL
         .iter()
-        .filter(|c| hw.laptop || !c.laptop_only)
+        .filter(|c| laptop || !c.laptop_only)
         .map(|c| NvComp {
             dir: c.dir.into(),
             title: l(c.title_ru, c.title_en).into(),
             desc: l(c.desc_ru, c.desc_en).into(),
-            on: if hw.laptop { c.default_laptop } else { c.default_desktop },
+            on: if laptop { c.default_laptop } else { c.default_desktop },
         })
         .collect();
     let comps = Rc::new(VecModel::from(comps));
@@ -162,11 +165,11 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
             update_cache(&ui);
         });
     }
-    if crate::nv_job::pending().is_some() {
+    if crate::nv_job::pending() {
         ui.set_nv_status(
             l(
-                "Есть незаконченная установка драйвера: она продолжится после перезагрузки и входа в Windows.",
-                "A driver install is pending: it continues after a restart and sign-in.",
+                "Подготовка или установка NVIDIA ещё не завершена. После DDU установка продолжится при входе в Windows.",
+                "NVIDIA preparation or installation is pending. After DDU, installation resumes at sign-in.",
             )
             .into(),
         );
@@ -177,12 +180,12 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let cancel = cancel.clone();
         ui.on_nv_cancel(move || cancel.store(true, Ordering::SeqCst));
     }
-    let laptop = hw.laptop;
     {
         let (weak, comps, cancel) = (ui.as_weak(), comps.clone(), cancel.clone());
         ui.on_nv_prepare(move || {
             let ui = weak.unwrap();
-            if crate::nv_job::pending().is_some() {
+            if ui.get_nv_busy() || !ui.get_elevated() { return; }
+            if crate::nv_job::pending() {
                 ui.set_nv_status(l("Установка уже запланирована", "Install already pending").into());
                 return;
             }
@@ -209,6 +212,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                 };
                 let result = (|| -> Result<String, String> {
                     let root = nvidia::work_root()?;
+                    let _lock = crate::nv_job::lock_idle(&root)?;
                     let pkg = match nvidia::cached_package(&root, &version) {
                         Some(p) => p,
                         None => {
@@ -224,6 +228,7 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                             })?
                         }
                     };
+                    if cancel.load(Ordering::SeqCst) { return Err(l("Отменено", "Cancelled").into()); }
                     status(
                         if official {
                             l("Подпись NVIDIA проверена. Распаковываю пакет целиком (пара минут)…", "NVIDIA signature verified. Extracting the whole package (a couple of minutes)…")
@@ -290,11 +295,13 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
                 components: Some(ui.get_nv_components().iter().filter(|c| c.on && !official).map(|c| c.dir.to_string()).collect()),
                 mpo_before: None,
                 restore_wu: false,
+                restoring: false,
                 mpo: !official && ui.get_nv_t_mpo(),
                 hdcp: !official && ui.get_nv_t_hdcp(),
                 hda_sleep: !official && ui.get_nv_t_hda(),
                 ansel: !official && ui.get_nv_t_ansel(),
                 auto_reboot: ui.get_nv_auto_reboot(),
+                clear_shaders: ui.get_nv_clear_shaders(),
                 ddu_ours: false,
                 irq: vec![],
             };
@@ -314,7 +321,8 @@ pub fn setup(ui: &AppWindow, hw: &HwInfo) {
         let weak = ui.as_weak();
         ui.on_nv_cleanup(move || {
             let ui = weak.unwrap();
-            if crate::nv_job::pending().is_some() {
+            if ui.get_nv_busy() || !ui.get_elevated() { return; }
+            if crate::nv_job::pending() {
                 ui.set_nv_status(l("Сейчас нельзя: установка драйвера ждёт перезагрузки.", "Not now: a driver install is waiting for the restart.").into());
                 return;
             }

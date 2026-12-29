@@ -54,7 +54,7 @@ pub fn reload(ui: &AppWindow) {
             ui.set_aa_reserve_bad(bad);
             STATE.with(|s| {
                 let mut s = s.borrow_mut();
-                let shown = std::env::var("FERROTUNE_FAKE_RESERVE").ok().and_then(|v| v.parse().ok()); // screenshots
+                let shown = cfg!(debug_assertions).then(|| std::env::var("FERROTUNE_FAKE_RESERVE")).and_then(|v| v.ok()?.parse().ok()); // screenshots
                 if saved != s.saved || shown.is_some() {
                     s.want = shown.unwrap_or(saved);
                 }

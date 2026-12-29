@@ -213,9 +213,11 @@ pub fn cpu_sets() -> Vec<CpuSet> {
     let mut out = Vec::new();
     let mut off = 0usize;
     let base = buf.as_ptr() as *const u8;
-    while off + 8 <= len as usize {
-        let item = unsafe { &*(base.add(off) as *const SYSTEM_CPU_SET_INFORMATION) };
-        if item.Size == 0 {
+    let len = (len as usize).min(buf.len() * 8);
+    let size = std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>();
+    while off + size <= len {
+        let item = unsafe { base.add(off).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+        if (item.Size as usize) < size || off + item.Size as usize > len {
             break;
         }
         if item.Type == CpuSetInformation {
@@ -301,7 +303,7 @@ fn bench_on(cpu: u32, ms: u64) -> f64 {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
     std::thread::spawn(move || {
         unsafe {
-            SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu);
+            if cpu >= usize::BITS || SetThreadAffinityMask(GetCurrentThread(), 1usize << cpu) == 0 { return 0.0; }
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         }
         std::thread::sleep(Duration::from_millis(5)); // let the scheduler move us
@@ -385,6 +387,9 @@ fn rank(cores: &mut [Core], latency: &Report) {
 /// measured early, middle and late.
 fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(String, f32), share: f32) -> Result<(Vec<Core>, Report), String> {
     let mut cores = topology();
+    if reserve::groups() != 1 || cores.len() < 2 {
+        return Err(l("Для замера нужны хотя бы два ядра в одной группе процессоров.", "Measurement needs at least two cores and one processor group.").into());
+    }
     const ROUNDS: usize = 5;
     let total = ROUNDS * cores.len();
     let mut best = vec![0f64; cores.len()];
@@ -395,7 +400,11 @@ fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(
             }
             let done = r * cores.len() + i;
             progress(format!("{} {} ({}/{total})", l("Скан ядер: скорость ядра", "Core scan: speed of core"), c.index, done + 1), share * 0.6 * done as f32 / total as f32);
-            best[i] = best[i].max(bench_on(c.logical[0], 400));
+            let score = bench_on(c.logical[0], 400);
+            if score <= 0.0 {
+                return Err(format!("CPU {}: {}", c.logical[0], l("не удалось привязать поток", "thread affinity failed")));
+            }
+            best[i] = best[i].max(score);
         }
     }
     for (c, s) in cores.iter_mut().zip(best) {
@@ -417,9 +426,6 @@ fn rank_cores(latency_secs: u64, cancel: &AtomicBool, progress: &mut impl FnMut(
 
 /// Measure and decide, the quick way. `progress(text, 0..1)`. Does not change anything.
 pub fn plan(latency_secs: u64, cancel: &AtomicBool, mut progress: impl FnMut(String, f32)) -> Result<Plan, String> {
-    if topology().len() < 2 {
-        return Err(l("Нужно хотя бы 2 ядра.", "Needs at least 2 cores.").into());
-    }
     let (cores, latency) = rank_cores(latency_secs, cancel, &mut progress, 1.0)?;
     let gpu = pick_gpu(&irq::devices());
     let now = gpu.as_ref().and_then(pinned_to);
@@ -501,14 +507,20 @@ fn vcache(cores: &[Core]) -> Option<u8> {
 /// For the benchmark: run where a game would. AMD's driver keeps games on the V-Cache chiplet, but it only knows games.
 /// `closed`: not on this CPU either, as if it were reserved. Only this process notices, so it needs no restart; other
 /// programs still go there, which a real reservation would stop too.
-pub fn stay_where_games_run(closed: Option<u32>) {
+pub fn stay_where_games_run(closed: Option<u32>) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
     let l3 = vcache(&topology());
     if l3.is_none() && closed.is_none() {
-        return;
+        return Ok(());
     }
-    let ids: Vec<u32> = cpu_sets().iter().filter(|s| l3.is_none_or(|l| s.l3 == l) && closed != Some(s.cpu)).map(|s| s.id).collect();
-    unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) };
+    let sets = cpu_sets();
+    if closed.is_some_and(|cpu| !sets.iter().any(|s| s.cpu == cpu)) { return Err("Unknown CPU".into()); }
+    let ids: Vec<u32> = sets.iter().filter(|s| l3.is_none_or(|l| s.l3 == l) && closed != Some(s.cpu)).map(|s| s.id).collect();
+    if ids.is_empty() { return Err("No CPUs available".into()); }
+    if unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_ptr(), ids.len() as u32) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
 }
 
 /// The cores a game needs, out of `free` (which never holds core 0). `main`: percent of the time its main thread was
@@ -630,29 +642,28 @@ fn want(dev: &Device, cpus: &[u32]) -> Settings {
 
 /// Undo AutoAffinity: restore the interrupt settings of the GPU, the mouse controllers and a pinned network card.
 pub fn undo() -> Result<usize, String> {
-    save_applied(&[]);
     let j = Journal::default();
     let devs = irq::devices();
     let mut n = 0;
     // One failure must not keep the rest from coming back.
     let mut errors = Vec::new();
-    let released = reserve::release().unwrap_or_else(|e| {
+    let seats = applied();
+    let released = tweaks::undo_affinity(&reserve::tweak(), &j, reserve::follows_gpu() && !seats.is_empty()).unwrap_or_else(|e| {
         errors.push(e);
         false
     });
-    let net = |d: &Device| d.kind == Kind::Net && d.settings.cpus != 0;
-    for dev in devs.iter().filter(|d| d.kind == Kind::Gpu || is_input(d) || net(d)) {
+    for dev in devs.iter().filter(|d| matches!(d.kind, Kind::Gpu | Kind::Net | Kind::Usb)) {
+        let legacy = seats.iter().any(|k| k.ours && k.seat.instance == dev.instance);
         let t = irq::as_tweak(dev, &dev.settings);
-        if j.has(&t.id) {
-            match tweaks::undo(&t, &j) {
-                Ok(()) => n += 1,
-                Err(e) => errors.push(format!("{}: {e}", dev.name)),
-            }
+        match tweaks::undo_affinity(&t, &j, legacy) {
+            Ok(changed) => n += usize::from(changed),
+            Err(e) => errors.push(format!("{}: {e}", dev.name)),
         }
     }
     if !errors.is_empty() {
         return Err(errors.join(" | "));
     }
+    save_applied(&[]);
     Ok(if released { n.max(1) } else { n })
 }
 
@@ -684,8 +695,12 @@ pub fn search_blocked() -> Option<&'static str> {
 /// %ProgramData%\FerroTune\<name> (admin-only folder).
 pub fn data_file(name: &str) -> Option<PathBuf> {
     let dir = PathBuf::from(std::env::var("ProgramData").ok()?).join("FerroTune");
-    let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join(name))
+    crate::sys::safe_path(dir.parent()?).ok()?;
+    if !dir.try_exists().ok()? && crate::sys::is_elevated() { std::fs::create_dir(&dir).ok()?; }
+    crate::sys::safe_path(&dir).ok()?;
+    let path = dir.join(name);
+    if path.try_exists().ok()? { crate::sys::safe_path(&path).ok()?; }
+    Some(path)
 }
 
 /// One tested setting for the GPU, ready to show.
@@ -889,6 +904,14 @@ fn gpu_label(d: &Device) -> String {
 }
 
 impl SearchOut {
+    fn compatible(&self, now: &[Core]) -> bool {
+        let valid = |cpu: &u32| *cpu < 64 && now.iter().any(|c| c.logical.contains(cpu));
+        self.pick < self.rows.len() && !now.is_empty()
+            && (self.cores.is_empty() || self.cores.iter().map(|c| (&c.logical, c.efficiency)).eq(now.iter().map(|c| (&c.logical, c.efficiency))))
+            && self.spare.iter().chain(self.rows.iter().flat_map(|r| &r.cpus)).all(valid)
+            && self.closed.is_none_or(|c| valid(&c.cpu))
+    }
+
     /// What "Apply" sets for a row: the GPU, the controllers with the mouse and keyboard, then the network card if a
     /// core is left for it. With the current setting the GPU stays and the others still get good cores. Nothing
     /// for a setting the driver ignores.
@@ -934,30 +957,44 @@ pub fn save_search(out: &SearchOut) {
 
 /// None also for a file from an older version.
 pub fn load_search() -> Option<SearchOut> {
-    serde_json::from_slice(&std::fs::read(search_path()?).ok()?).ok()
+    let out: SearchOut = serde_json::from_slice(&std::fs::read(search_path()?).ok()?).ok()?;
+    if out.error.is_empty() && !out.compatible(&topology()) { return None; }
+    Some(out)
 }
 
 /// Apply (journaled; takes effect after a reboot). `alone`: CPUs kept free of programs (`reserve::check`); without it
 /// nothing stays reserved.
 pub fn apply(a: &Assign, alone: Option<u64>) -> Result<usize, String> {
-    let devs = irq::devices();
-    // All of them are looked up before the first change: no half-applied result because something was unplugged.
-    let found = a
-        .set
-        .iter()
-        .map(|s| devs.iter().find(|d| d.instance == s.instance).map(|d| (s, d)).ok_or_else(|| format!("{}: {}", s.what, l("устройство не найдено", "device not found"))))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut steps = device_steps(&a.set, &a.keep)?;
     let j = Journal::default();
-    // First, so a failure below cannot leave a core reserved that the GPU no longer uses.
-    reserve::release()?;
-    for (s, dev) in &found {
-        tweaks::apply(&irq::as_tweak(dev, &s.set), &j).map_err(|e| format!("{}: {e}", s.what))?;
-    }
-    remember(a);
     if let Some(m) = alone {
-        reserve::apply(m).map_err(|e| format!("{}: {e}", l("Прерывания сохранены, а ядро зарезервировать не вышло", "Interrupts are saved, but the core could not be reserved")))?;
+        steps.push(reserve::validated(m)?);
+    } else if j.checked_has(reserve::ID)? && reserve::current().is_some() {
+        let mut release = reserve::tweak();
+        let op = &mut release.reg[0];
+        op.value = j.before(reserve::ID, &op.path, &op.name).ok_or("Missing original CPU reservation")?;
+        steps.push(release);
     }
-    Ok(found.len())
+    tweaks::apply_batch(&steps, tweaks::Batch::Auto, &j)?;
+    remember(a);
+    Ok(a.set.len())
+}
+
+fn device_steps(set: &[Seat], keep: &[Seat]) -> Result<Vec<tweaks::Tweak>, String> {
+    let devs = irq::devices();
+    let allowed = cpu_sets().iter().filter(|c| c.cpu < 64).fold(0u64, |bits, c| bits | 1u64 << c.cpu);
+    let stale = || l("Состав устройств или ядер изменился. Повтори подбор.", "Device or CPU layout changed. Repeat the search.").to_string();
+    if set.is_empty() && keep.is_empty() || reserve::groups() != 1 || allowed == 0 { return Err(stale()); }
+    let mut steps = Vec::new();
+    for (i, s) in set.iter().chain(keep).enumerate() {
+        let d = devs.iter().find(|d| d.instance == s.instance).ok_or_else(stale)?;
+        if !matches!(d.kind, Kind::Gpu | Kind::Net) && !is_input(d)
+            || s.set.cpus & !allowed != 0 || s.set.priority > 3
+            || s.set.msi == Some(true) && !d.msi_capable && d.settings.msi != Some(true)
+            || i >= set.len() && d.settings != s.set { return Err(stale()); }
+        if i < set.len() { steps.push(irq::as_tweak(d, &s.set)); }
+    }
+    Ok(steps)
 }
 
 /// A device and the setting it should have.
@@ -1030,12 +1067,9 @@ pub fn accept_lost() {
 
 /// Put the lost ones back.
 pub fn restore_lost() -> Result<usize, String> {
-    let (lost, j, devs) = (lost(), Journal::default(), irq::devices());
-    for s in &lost {
-        if let Some(d) = devs.iter().find(|d| d.instance == s.instance) {
-            tweaks::apply(&irq::as_tweak(d, &s.set), &j).map_err(|e| format!("{}: {e}", s.what))?;
-        }
-    }
+    let lost = lost();
+    if lost.is_empty() { return Ok(0); }
+    tweaks::apply_batch(&device_steps(&lost, &[])?, tweaks::Batch::Repair, &Journal::default())?;
     Ok(lost.len())
 }
 
@@ -1205,18 +1239,25 @@ struct Marker {
     priority: u32,
     cpus: u64,
     had_journal: bool,
+    #[serde(default)]
+    trial: bool,
 }
 
-fn save_marker(m: &Marker) {
-    if let (Some(p), Ok(s)) = (data_file("aa-restore.json"), serde_json::to_string(m)) {
-        let _ = std::fs::write(p, s);
-    }
+// A trial must not overwrite or consume a pre-existing manual IRQ backup.
+fn trial_journal() -> Journal {
+    Journal { path: r"SOFTWARE\FerroTune\AffinityTrial".into(), ..Journal::default() }
 }
 
-fn clear_marker() {
-    if let Some(p) = data_file("aa-restore.json") {
-        let _ = std::fs::remove_file(p);
+fn save_marker(path: &std::path::Path, m: &Marker) -> Result<(), String> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(m).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(e) = f.write_all(&bytes).and_then(|_| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e.to_string());
     }
+    Ok(())
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -1225,36 +1266,48 @@ fn process_alive(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
-            return false;
+            return windows_sys::Win32::Foundation::GetLastError() != windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER;
         }
         let mut code = 0u32;
         let ok = GetExitCodeProcess(h, &mut code) != 0;
         CloseHandle(h);
-        ok && code == 259 // STILL_ACTIVE
+        !ok || code == 259 // STILL_ACTIVE or no reliable answer
     }
 }
 
 /// A search that was cut off (console closed, power loss) left the GPU on a test core: put it back.
 pub fn recover_interrupted() -> Option<String> {
     let p = data_file("aa-restore.json")?;
-    let m: Marker = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+    let m: Marker = match std::fs::read(&p) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(buf) => match serde_json::from_slice(&buf) {
+            Ok(m) => m,
+            Err(e) => return Some(format!("AutoAffinity: {}: {e}", p.display())),
+        },
+        Err(e) => return Some(format!("AutoAffinity: {e}")),
+    };
     if process_alive(m.pid) {
         return None; // still running
     }
     let devs = irq::devices();
-    let gpu = devs.iter().find(|d| d.instance == m.instance)?;
+    let Some(gpu) = devs.iter().find(|d| d.instance == m.instance && d.kind == Kind::Gpu) else {
+        return Some(l("Подбор прервался. Видеокарта недоступна, запись для отката сохранена.", "Search interrupted. GPU unavailable, recovery is pending.").into());
+    };
     let original = Settings { msi: m.msi, priority: m.priority, cpus: m.cpus };
     let t = irq::as_tweak(gpu, &original);
-    let j = Journal::default();
-    if !m.had_journal && !j.has(&t.id) {
-        // Cut off before the first test core: the setting was never touched.
-        let _ = std::fs::remove_file(&p);
-        return None;
-    }
-    let r = if m.had_journal { tweaks::apply(&t, &j) } else { tweaks::undo(&t, &j) };
-    if r.is_ok() {
-        let _ = std::fs::remove_file(&p); // otherwise the next start tries again
-    }
+    let j = if m.trial { trial_journal() } else { Journal::default() };
+    let r = (|| {
+        if j.checked_has(&t.id)? {
+            if !m.trial && m.had_journal {
+                tweaks::apply(&t, &j)?;
+            } else {
+                tweaks::undo(&t, &j)?;
+            }
+        } else if m.had_journal {
+            return Err("Missing GPU journal".to_string());
+        }
+        std::fs::remove_file(&p).map_err(|e| e.to_string())
+    })();
     Some(match r {
         Ok(()) => l(
             "Прошлый подбор прервался: исходная настройка видеокарты возвращена, заработает после перезагрузки.",
@@ -1318,17 +1371,20 @@ pub fn precise(mode: usize, game_cores: &[usize], try_close: bool, cancel: &Atom
     // A pair must leave at least one core for the mouse and keyboard.
     let pairs = free.len() > 2 || (free.len() == 2 && inputs == 0);
 
-    let j = Journal::default();
+    let j = trial_journal();
     let original = gpu.settings.clone();
-    let had_journal = j.has(&irq::as_tweak(&gpu, &original).id);
-    let put_back = || {
-        let t = irq::as_tweak(&gpu, &original);
-        if had_journal { tweaks::apply(&t, &j) } else { tweaks::undo(&t, &j) }
-    };
+    let original_tweak = irq::as_tweak(&gpu, &original);
+    if j.checked_has(&original_tweak.id)? {
+        return Err(l("Сначала нужно завершить откат прошлого подбора.", "Finish recovering the last search first.").into());
+    }
+    let put_back = || tweaks::undo(&original_tweak, &j);
     let current: Vec<u32> = (0..64).filter(|c| original.cpus & (1u64 << c) != 0).collect();
     let same_setting = !current.is_empty() && original == want(&gpu, &current);
     // If this process dies mid-test, the next FerroTune start puts the GPU back from this note.
-    save_marker(&Marker { pid: std::process::id(), instance: gpu.instance.clone(), msi: original.msi, priority: original.priority, cpus: original.cpus, had_journal });
+    let marker = data_file("aa-restore.json").ok_or("AutoAffinity: recovery folder unavailable")?;
+    crate::trust::admin_only(marker.parent().ok_or("ProgramData")?)?;
+    save_marker(&marker, &Marker { pid: std::process::id(), instance: gpu.instance.clone(),
+        msi: original.msi, priority: original.priority, cpus: original.cpus, had_journal: false, trial: true })?;
     let started = Instant::now();
     let (mut done, mut quietest, mut repeated, mut touched) = (0usize, f64::MAX, 0usize, false);
     let check = || if cancel.load(Ordering::SeqCst) { Err::<(), String>(l("Отменено", "Cancelled").into()) } else { Ok(()) };
@@ -1389,14 +1445,14 @@ pub fn precise(mode: usize, game_cores: &[usize], try_close: bool, cancel: &Atom
         Ok((variants, Some(Closed { cpu, gain, margin })))
     });
     progress(l("Возвращаю исходную настройку видеокарты…", "Restoring the GPU's original setting…").into(), 0.99);
-    let restore = if touched { put_back() } else { Ok(()) };
-    let restart = if touched { irq::restart_device(&gpu.instance) } else { Ok(()) };
-    if restore.is_ok() {
-        clear_marker();
+    if touched {
+        put_back().map_err(|e| format!("{}: {e}", l("Не удалось вернуть настройки GPU. Сохранён журнал восстановления", "GPU restore failed. Recovery retained")))?;
     }
+    if touched {
+        irq::restart_device(&gpu.instance).map_err(|e| format!("{e}. {}", l("Перезагрузи ПК.", "Restart the PC.")))?;
+    }
+    std::fs::remove_file(&marker).map_err(|e| format!("AutoAffinity: {e}"))?;
     let (variants, closed) = result?;
-    restore?;
-    restart.map_err(|e| format!("{e}. {}", l("Перезагрузи ПК.", "Restart the PC.")))?;
 
     let mut out = summarize(&variants, repeated);
     out.note += &format!(" {} {}.", l("Одиночных кандидатов для GPU проверено", "Single GPU candidates tested"), singles.len());
@@ -1589,6 +1645,32 @@ pub fn fake_live() -> Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_marker_cannot_replace_pending_recovery() {
+        let file = std::env::temp_dir().join(format!("ferrotune-{}-{}.json", std::process::id(), windows::core::GUID::new().unwrap().data1));
+        let mut marker = Marker { pid: std::process::id(), instance: "GPU".into(), msi: None, priority: 0, cpus: 0, had_journal: false, trial: true };
+        assert!(process_alive(marker.pid));
+        save_marker(&file, &marker).unwrap();
+        marker.cpus = 4;
+        assert!(save_marker(&file, &marker).is_err());
+        let first: Marker = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(first.trial && first.cpus == 0);
+        assert_ne!(trial_journal().path, Journal::default().path);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn stale_cpu_results_are_not_usable() {
+        let mut out = fake_search();
+        let cores = out.cores.clone();
+        assert!(out.compatible(&cores));
+        assert!(!out.compatible(&cores[1..]));
+        out.rows[0].cpus = vec![64];
+        assert!(!out.compatible(&cores));
+        assert_eq!(bench_on(64, 1), 0.0);
+        assert!(stay_where_games_run(Some(64)).is_err());
+    }
 
     #[test]
     fn summary_and_assignment() {
@@ -2048,7 +2130,7 @@ mod tests {
         };
         eprintln!("open {:?}", seen());
         for cpu in [n as u32 - 2, 4] {
-            stay_where_games_run(Some(cpu));
+            stay_where_games_run(Some(cpu)).unwrap();
             let on = seen();
             unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0) };
             eprintln!("CPU {cpu} closed: {on:?}");

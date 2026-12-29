@@ -162,6 +162,7 @@ pub fn setup(ui: &AppWindow, threads: usize) {
                 return;
             }
             let ui = weak.unwrap();
+            if !ui.get_elevated() || ui.get_irq_busy() || ui.get_ua_busy() { return; }
             ui.set_irq_busy(true);
             ui.set_irq_status(l("Применяю…", "Applying…").into());
             let weak2 = weak.clone();
@@ -171,14 +172,18 @@ pub fn setup(ui: &AppWindow, threads: usize) {
                     let j = Journal::default();
                     let followed = crate::reserve::follows_gpu();
                     let mut errors = Vec::new();
-                    for (d, w) in &jobs {
-                        let t = irq::as_tweak(d, w);
-                        let r = if reset { tweaks::undo(&t, &j) } else { tweaks::apply(&t, &j) };
-                        if let Err(e) = r {
-                            errors.push(format!("{}: {e}", d.name));
-                        }
+                    let live = irq::devices();
+                    if jobs.iter().any(|(d, w)| {
+                        !live.iter().any(|cur| cur.instance == d.instance && cur.settings == d.settings)
+                        || !reset && d.settings.cpus != w.cpus && crate::reserve::groups() != 1
+                    }) {
+                        return Err(l("Конфигурация изменилась или не поддерживается. Проверь устройства.", "Configuration changed or unsupported. Check devices.").to_string());
                     }
-                    if !reset {
+                    let changes: Vec<_> = jobs.iter().map(|(d, w)| irq::as_tweak(d, w)).collect();
+                    if reset {
+                        tweaks::undo(&changes[0], &j)?;
+                    } else {
+                        tweaks::apply_batch(&changes, tweaks::Batch::Manual, &j)?;
                         let touched: Vec<String> = jobs.iter().map(|(d, _)| d.instance.clone()).collect();
                         crate::autoaffinity::changed_by_hand(&touched);
                     }

@@ -5,7 +5,7 @@ use crate::{
     AppWindow, PowerRow,
 };
 use slint::{ComponentHandle, ModelRc, VecModel};
-use std::{fs, io::Write, os::windows::fs::OpenOptionsExt};
+use std::{fs, io::Write, path::Path};
 
 const HISTORY: &str = "PowerPlanSwitch";
 const PLANS: [(&str, &str, &[u8]); 6] = [
@@ -50,7 +50,7 @@ fn id_text(id: GUID) -> String {
     )
     .to_ascii_lowercase()
 }
-fn active_scheme() -> Option<String> {
+pub(super) fn active_scheme() -> Option<String> {
     let mut ptr = null_mut();
     unsafe {
         if PowerGetActiveScheme(null_mut(), &mut ptr) != 0 || ptr.is_null() {
@@ -61,7 +61,7 @@ fn active_scheme() -> Option<String> {
         Some(id_text(id))
     }
 }
-fn enumerate() -> Result<Vec<(String, String)>, String> {
+pub(super) fn enumerate() -> Result<Vec<(String, String)>, String> {
     let mut list = vec![];
     for index in 0.. {
         let mut id = GUID::from_u128(0);
@@ -210,6 +210,9 @@ fn timers(id: &str) -> Result<Vec<Option<u32>>, String> {
 fn write_timers(id: &str, values: &[Option<u32>]) -> Result<(), String> {
     let scheme = guid(id).ok_or("Invalid GUID")?;
     let before = timers(id)?;
+    if values.len() != before.len() {
+        return Err("Invalid power timer count".into());
+    }
     for (i, (&value, &old)) in values.iter().zip(&before).enumerate() {
         if value == old || old.is_none() {
             continue;
@@ -237,17 +240,30 @@ fn write_timers(id: &str, values: &[Option<u32>]) -> Result<(), String> {
     if timers(id)?
         .iter()
         .zip(values)
-        .any(|(a, b)| a.is_some() && b.is_some() && a != b)
+        .zip(&before)
+        .any(|((a, b), old)| old.is_some() && b.is_some() && a != b)
     {
         return Err("Timer verification failed".into());
     }
     Ok(())
 }
 
+pub(super) fn legacy_previous() -> Result<Option<String>, String> {
+    Ok(
+        match reg::read_exact(Hive::Hklm, super::PREV.0, super::PREV.1)? {
+            Some(Value::Sz(s)) if guid(&s).is_some() && !s.eq_ignore_ascii_case(PLAN) => {
+                Some(s.to_ascii_lowercase())
+            }
+            _ => None,
+        },
+    )
+}
+
 struct Plans {
     installed: Vec<(String, String)>,
     active: String,
     history: Option<Value>,
+    legacy: Option<String>,
 }
 
 impl Plans {
@@ -261,14 +277,12 @@ impl Plans {
             )
             .into());
         }
-        let history = match reg::Key::open(Hive::Hklm, super::PREV.0, false)? {
-            Some(k) => k.exact(HISTORY)?,
-            None => None,
-        };
+        let history = reg::read_exact(Hive::Hklm, super::PREV.0, HISTORY)?;
         Ok(Self {
             installed,
             active,
             history,
+            legacy: legacy_previous()?,
         })
     }
     fn has(&self, id: &str) -> bool {
@@ -283,6 +297,12 @@ impl Plans {
         };
         (to == &self.active && self.has(from) && from != to).then_some(from)
     }
+    fn removable(&self, id: &str) -> bool {
+        custom(id)
+            && id != self.active
+            && self.previous() != Some(id)
+            && self.legacy.as_deref() != Some(id)
+    }
     fn rows(&self, laptop: bool) -> Vec<PowerRow> {
         let row = |id: &str, name: &str| PowerRow {
             guid: id.into(),
@@ -290,7 +310,7 @@ impl Plans {
             active: id == self.active,
             installed: self.has(id),
             custom: custom(id),
-            removable: custom(id) && id != self.active && self.previous() != Some(id),
+            removable: self.removable(id),
             bundled: PLANS.iter().any(|p| p.0 == id),
             available: id != PLAN || !laptop || self.has(id),
         };
@@ -357,15 +377,17 @@ impl Plans {
                 {
                     return Err(l("Проверь название", "Invalid name").into());
                 }
-                run(tool("powercfg.exe").args(["/changename", id, name]))
+                run(tool("powercfg.exe").args(["/changename", id, name]))?;
+                if !enumerate()?.iter().any(|(k, n)| k == id && n == name) {
+                    return Err("Plan rename not confirmed".into());
+                }
+                Ok(())
             }
             "delete"
-                if custom(id)
-                    && self.previous() != Some(id)
-                    && self.active != id
+                if self.removable(id)
                     && active_scheme().as_deref() == Some(self.active.as_str()) =>
             {
-                run(tool("powercfg.exe").args(["/delete", id]))
+                super::delete_inactive(id)
             }
             _ => Err(l("Схема защищена", "Protected plan").into()),
         }
@@ -385,7 +407,7 @@ impl Plans {
                 .iter()
                 .find(|(id, _, _)| *id == target)
                 .ok_or("Plan unavailable")?;
-            if super::scheme_exists(target) {
+            if super::scheme_exists(target)? {
                 return Err("Plan list changed".into());
             }
             if target == PLAN {
@@ -404,7 +426,8 @@ impl Plans {
             )
             .into());
         }
-        let write = |v: Option<&Value>| reg::write(Hive::Hklm, super::PREV.0, HISTORY, v);
+        let write =
+            |v: Option<&Value>| crate::tweaks::write_checked(Hive::Hklm, super::PREV.0, HISTORY, v);
         if !undo {
             write(Some(&Value::MultiSz(vec![
                 self.active.clone(),
@@ -431,50 +454,167 @@ impl Plans {
     }
 }
 
+// Rebuild only rejected bundled plans. Both hives are private and the source is read-only.
+fn compatible_copy(path: &Path, dest: &Path, active: &str) -> Result<(), String> {
+    let source = guid(active).ok_or("Invalid plan GUID")?;
+    let root = reg::Key::private_file(path, false)?;
+    let output = reg::Key::private_file(dest, true)?;
+    for field in ["Description", "FriendlyName"] {
+        if let Some(value) = root.exact(field)? {
+            output.set(field, &value)?;
+        }
+    }
+    let mut count = 0;
+    for parent in root.checked_subkeys()? {
+        let group = root.child(&parent)?;
+        let parent_guid = guid(&parent).ok_or("Invalid power subgroup")?;
+        let mut leaves = group.checked_subkeys()?;
+        if leaves.is_empty() {
+            leaves.push(parent.clone());
+        }
+        for id in leaves {
+            let setting = guid(&id).ok_or("Invalid setting GUID")?;
+            let (sub, group_id, key_path) = if id == parent {
+                (None, null(), parent.clone())
+            } else {
+                (
+                    Some(group.child(&id)?),
+                    &parent_guid as *const GUID,
+                    format!(r"{parent}\{id}"),
+                )
+            };
+            let key = sub.as_ref().unwrap_or(&group);
+            for (name, read) in ["ACSettingIndex", "DCSettingIndex"]
+                .into_iter()
+                .zip([PowerReadACValueIndex, PowerReadDCValueIndex])
+            {
+                let Some(value) = key.exact(name)? else {
+                    continue;
+                };
+                match unsafe { read(null_mut(), &source, group_id, &setting, &mut 0) } {
+                    0 => (),
+                    2 | 3 | 50 | 1168 => continue,
+                    code => return Err(format!("PowerRead {id}: {code}")),
+                }
+                let index = match value {
+                    Value::Dword(v) => v,
+                    Value::Binary(bytes) if bytes.len() == 4 => {
+                        u32::from_le_bytes(bytes.try_into().unwrap())
+                    }
+                    _ => return Err(format!("Invalid {name} {id}")),
+                };
+                output
+                    .create_child(&key_path)?
+                    .set(name, &Value::Dword(index))?;
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Err("No supported power settings".into());
+    }
+    Ok(())
+}
+
 fn import(id: &str, name: Option<&str>, data: &[u8], active: &str) -> Result<(), String> {
     if !data.starts_with(b"regf") || data.len() < 4096 {
         return Err("Invalid .pow".into());
     }
     let source = timers(active)?;
-    let path = std::env::temp_dir().join(format!("FerroTune-{}-{id}.pow", std::process::id()));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(1)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    let result = file.write_all(data).and_then(|_| file.sync_all());
-    drop(file);
-    let imported = (|| {
-        result.map_err(|e| e.to_string())?;
-        let locked = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .map_err(|e| e.to_string())?;
-        if fs::read(&path).map_err(|e| e.to_string())? != data {
-            return Err("Plan file changed".into());
+    let mut target = guid(id).ok_or("Invalid plan GUID")?;
+    let dir = crate::trust::work_dir("plans")?;
+    let mut created = false;
+    let mut load = |path: &Path| -> Result<u32, String> {
+        if super::scheme_exists(id)? || active_scheme().as_deref() != Some(active) {
+            return Err("Plan list changed".into());
         }
-        run(tool("powercfg.exe").arg("/import").arg(&path).arg(id))?;
-        drop(locked);
-        let prepare = || {
-            if let Some(name) = name {
-                run(tool("powercfg.exe").args(["/changename", id, name, name]))?;
-            }
-            write_timers(id, &source)
-        };
-        if let Err(e) = prepare() {
-            if active_scheme().as_deref() == Some(id) {
-                return Err(e);
-            }
-            run(tool("powercfg.exe").args(["/delete", id]))?;
-            return Err(e);
+        let file = crate::sys::wide(path.to_str().ok_or("Invalid plan path")?);
+        let mut dest = &mut target as *mut GUID;
+        let code = unsafe { PowerImportPowerScheme(null_mut(), file.as_ptr(), &mut dest) };
+        created = code == 0;
+        Ok(code)
+    };
+    let result = with_plan_file(&dir, data, |path| {
+        let mut code = load(path)?;
+        if matches!(code, 2 | 13 | 50) && PLANS.iter().any(|p| p.2 == data) {
+            with_plan_file(&dir, &[], |dest| {
+                compatible_copy(path, dest, active)?;
+                code = load(dest)?;
+                Ok(())
+            })?;
         }
-        Ok(())
+        if code != 0 {
+            return Err(format!(
+                "PowerImportPowerScheme: {}",
+                std::io::Error::from_raw_os_error(code as i32)
+            ));
+        }
+        if !super::scheme_exists(id)? {
+            return Err(l(
+                "Windows не подтвердила импорт плана",
+                "Plan import not confirmed",
+            )
+            .into());
+        }
+        if let Some(name) = name {
+            run(tool("powercfg.exe").args(["/changename", id, name, name]))?;
+            if !enumerate()?.iter().any(|(k, n)| k == id && n == name) {
+                return Err("Plan rename not confirmed".into());
+            }
+        }
+        write_timers(id, &source)
+    });
+    if let Err(e) = &result {
+        if created {
+            super::delete_inactive(id).map_err(|undo| format!("{e} · {undo}"))?;
+        }
+    }
+    result
+}
+
+// RegLoadAppKeyW needs exclusive access, so use a unique file in the protected directory.
+fn with_plan_file(
+    dir: &Path,
+    data: &[u8],
+    load: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let token = windows::core::GUID::new().map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{token:?}.pow"));
+    let file = if data.is_empty() {
+        // RegLoadAppKeyW creates a fresh application hive only when the file does not exist.
+        if path.try_exists().map_err(|e| e.to_string())? {
+            return Err("Temporary file already exists".into());
+        }
+        None
+    } else {
+        Some(fs::File::create_new(&path).map_err(|e| e.to_string())?)
+    };
+    let result = (|| {
+        if let Some(mut file) = file {
+            file.write_all(data)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
+            drop(file);
+            if fs::read(&path).map_err(|e| e.to_string())? != data {
+                return Err("Plan file changed".into());
+            }
+        }
+        load(&path)
     })();
-    let removed = fs::remove_file(path);
-    imported?;
-    removed.map_err(|e| e.to_string())
+    // Loading a hive can also create transaction logs alongside it.
+    let mut cleanup = Ok(());
+    for ext in ["pow", "pow.LOG1", "pow.LOG2"] {
+        let file = path.with_extension(ext);
+        if let Err(e) = fs::remove_file(&file) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                cleanup = Err(format!("{}: {e}", file.display()));
+            }
+        }
+    }
+    match (result, cleanup) {
+        (Err(e), Err(cleanup)) => Err(format!("{e} · {cleanup}")),
+        (outcome, cleanup) => outcome.and(cleanup),
+    }
 }
 
 pub fn setup(ui: &AppWindow, laptop: bool) {
@@ -535,6 +675,43 @@ mod tests {
         }
     }
     #[test]
+    fn staged_plans_allow_windows_to_open_the_hive_without_installing_it() {
+        let dir =
+            std::env::temp_dir().join(format!("ft-plan-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&dir).unwrap();
+        let active = active_scheme().unwrap();
+        for (_, _, bytes) in &PLANS[1..] {
+            with_plan_file(&dir, bytes, |path| {
+                with_plan_file(&dir, &[], |dest| {
+                    compatible_copy(path, dest, &active)?;
+                    let root = reg::Key::private_file(dest, false)?;
+                    assert!(root.checked_subkeys()?.len() >= 6);
+                    assert!(root.exact("FriendlyName")?.is_some());
+                    let personality = root.child("245d8541-3943-4422-b025-13a784f679b7")?;
+                    assert!(matches!(
+                        personality.exact("ACSettingIndex")?,
+                        Some(Value::Dword(_))
+                    ));
+                    Ok(())
+                })
+            })
+            .unwrap();
+        }
+        let fail = with_plan_file(&dir, PLANS[1].2, |_| Err("denied".into()));
+        assert_eq!(fail.unwrap_err(), "denied");
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_powercfg_query_reports_the_failing_step() {
+        let err = run(tool("powercfg.exe").args(["/query", "invalid-guid"])).unwrap_err();
+        assert!(
+            err.starts_with("powercfg /query: ") && !err.ends_with("exit code: 1"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn duplicates_and_external_changes() {
         let a = super::super::BALANCED.to_string();
         let b = PLAN.to_string();
@@ -546,6 +723,7 @@ mod tests {
             ],
             active: b.clone(),
             history: Some(Value::MultiSz(vec![a.clone(), b])),
+            legacy: None,
         };
         assert_eq!(plans.previous(), Some(a.as_str()));
         let rows = plans.rows(false);
@@ -558,7 +736,15 @@ mod tests {
     #[test]
     fn list_windows_plans() {
         let plans = Plans::read().unwrap();
-        assert_eq!(Some(plans.active.clone()), super::super::active_scheme());
+        let check = tool("powercfg.exe")
+            .arg("/getactivescheme")
+            .output()
+            .unwrap();
+        assert_eq!(
+            Some(plans.active.clone()),
+            super::super::guid_in(&String::from_utf8_lossy(&check.stdout))
+        );
+        assert!(super::super::scheme_exists(&plans.active).unwrap());
         assert!(timers(&plans.active).unwrap().iter().flatten().count() >= 4);
         assert_eq!(plans.rows(false).iter().filter(|row| row.active).count(), 1);
     }
@@ -574,8 +760,12 @@ mod tests {
             ],
             active: active.clone(),
             history: Some(Value::MultiSz(vec![prev, active])),
+            legacy: Some("12345678-1111-2222-3333-000000000003".into()),
         };
         assert!(plans.rows(false).iter().all(|p| !p.removable));
+        assert!(!plans.removable(plans.legacy.as_deref().unwrap()));
+        assert!(plans.removable("12345678-1111-2222-3333-000000000004"));
+        assert!(import(PLAN, None, b"bad", &plans.active).is_err());
         assert!(plans
             .rows(false)
             .iter()
@@ -586,42 +776,124 @@ mod tests {
             .all(|(_, id)| !super::super::PLAN_SETTINGS.iter().any(|t| t.1 == *id)));
     }
 
+    fn verify_indices(
+        dir: &Path,
+        bytes: &[u8],
+        active: &str,
+        installed: &str,
+    ) -> Result<(), String> {
+        let src = guid(active).unwrap();
+        let dst = guid(installed).unwrap();
+        with_plan_file(dir, bytes, |file| {
+            let root = reg::Key::private_file(file, false)?;
+            let (mut verified, mut unsupported) = (0, 0);
+            for parent in root.checked_subkeys()? {
+                let group = root.child(&parent)?;
+                let parent_guid = guid(&parent).unwrap();
+                let mut leaves = group.checked_subkeys()?;
+                if leaves.is_empty() {
+                    leaves.push(parent.clone());
+                }
+                for id in leaves {
+                    let setting = guid(&id).unwrap();
+                    let group_id = if id == parent {
+                        null()
+                    } else {
+                        &parent_guid as *const GUID
+                    };
+                    let sub = if id == parent {
+                        None
+                    } else {
+                        Some(group.child(&id)?)
+                    };
+                    let key = sub.as_ref().unwrap_or(&group);
+                    for (name, read) in ["ACSettingIndex", "DCSettingIndex"]
+                        .into_iter()
+                        .zip([PowerReadACValueIndex, PowerReadDCValueIndex])
+                    {
+                        let Some(value) = key.exact(name)? else {
+                            continue;
+                        };
+                        let mut expected = match value {
+                            Value::Dword(v) => v,
+                            Value::Binary(b) if b.len() == 4 => {
+                                u32::from_le_bytes(b.try_into().unwrap())
+                            }
+                            _ => return Err("Unexpected index".into()),
+                        };
+                        let (mut original, mut actual) = (0, 0);
+                        let from =
+                            unsafe { read(null_mut(), &src, group_id, &setting, &mut original) };
+                        if matches!(from, 2 | 3 | 50 | 1168) {
+                            unsupported += 1;
+                            continue;
+                        }
+                        if TIMERS.iter().any(|(g, k)| *g == parent && *k == id) {
+                            expected = original;
+                        }
+                        let code =
+                            unsafe { read(null_mut(), &dst, group_id, &setting, &mut actual) };
+                        if from != 0 || code != 0 || expected != actual {
+                            return Err(format!("{name} {id}: expected {expected} read {actual}, codes {from} {code}"));
+                        }
+                        verified += 1;
+                    }
+                }
+            }
+            println!("Verified {verified} values. Unsupported here: {unsupported}.");
+            Ok(())
+        })
+    }
+
     #[test]
     #[ignore = "Admin: round trip with a temporary inactive power scheme"]
     fn disposable_plan_roundtrip() {
         assert!(crate::sys::is_elevated());
         let active = active_scheme().unwrap();
         let id = format!("{:?}", windows::core::GUID::new().unwrap()).to_ascii_lowercase();
-        let path = std::env::temp_dir().join(format!("{id}.pow"));
-        let generated = format!("Test {id}");
-        let (_, _, bytes) = PLANS.last().unwrap();
-        assert!(!Plans::read().unwrap().has(&id));
-        import(&id, Some(&generated), bytes, &active).unwrap();
-        let test = (|| -> Result<(), String> {
-            let list = Plans::read()?;
-            if !list.installed.contains(&(id.clone(), generated.clone()))
-                || timers(&id)? != timers(&active)?
-            {
-                return Err("Import or timer mismatch".into());
+        let dir = crate::trust::work_dir("plans").unwrap();
+        let path = dir.join(format!("{id}.pow"));
+        let before = timers(&active).unwrap();
+        println!("Test GUID {id}, active {active}");
+        let mut errors = vec![];
+        for &(_, name, bytes) in &PLANS[1..] {
+            assert!(!Plans::read().unwrap().has(&id));
+            assert_eq!(Some(active.as_str()), active_scheme().as_deref());
+            let test = (|| -> Result<(), String> {
+                import(&id, Some(name), bytes, &active)?;
+                verify_indices(&dir, bytes, &active, &id)?;
+                let list = Plans::read()?;
+                let values = timers(&id)?;
+                if !list.installed.contains(&(id.clone(), name.to_owned())) || values != before {
+                    return Err(format!("Import or timer mismatch {values:?}"));
+                }
+                list.manage(&format!("rename:{id}:Проверка {id}"), false)?;
+                if !enumerate()?.contains(&(id.clone(), format!("Проверка {id}"))) {
+                    return Err("Rename mismatch".into());
+                }
+                export(&id, &path)?;
+                let data = fs::read(&path).map_err(|e| e.to_string())?;
+                if !data.starts_with(b"regf") {
+                    return Err("Export mismatch".into());
+                }
+                println!("{name} verified, renamed, exported {} bytes", data.len());
+                Ok(())
+            })();
+            if super::super::scheme_exists(&id).unwrap() {
+                super::super::delete_inactive(&id).unwrap();
             }
-            list.manage(&format!("rename:{id}:Проверка {id}"), false)?;
-            if !enumerate()?.contains(&(id.clone(), format!("Проверка {id}"))) {
-                return Err("Rename mismatch".into());
+            if path.exists() {
+                fs::remove_file(&path).unwrap();
             }
-            export(&id, &path)?;
-            let data = fs::read(&path).map_err(|e| e.to_string())?;
-            fs::remove_file(&path).map_err(|e| e.to_string())?;
-            if !data.starts_with(b"regf") {
-                return Err("Export mismatch".into());
+            assert!(!Plans::read().unwrap().has(&id));
+            assert_eq!(Some(active.as_str()), active_scheme().as_deref());
+            assert_eq!(timers(&active).unwrap(), before);
+            if let Err(e) = test {
+                println!("{name}: {e}");
+                errors.push(e);
             }
-            Ok(())
-        })();
-        Plans::read()
-            .unwrap()
-            .manage(&format!("delete:{id}"), false)
-            .unwrap();
-        assert!(!Plans::read().unwrap().has(&id));
-        assert_eq!(Some(active), active_scheme());
-        test.unwrap();
+        }
+        println!("Test scheme absent. Active scheme and timers unchanged.");
+        assert!(errors.is_empty(), "{errors:?}");
     }
 }

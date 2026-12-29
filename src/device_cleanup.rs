@@ -82,17 +82,21 @@ impl Tree {
         Some(ids)
     }
 
-    fn ready(&self, id: &str, descendants: &[String], done: &HashSet<String>) -> bool {
+    fn registered(&self, id: &str) -> bool {
+        self.children.contains_key(id)
+            || self
+                .children
+                .values()
+                .flatten()
+                .any(|current| current == id)
+    }
+
+    fn ready(&self, id: &str, descendants: &[String], checked: &HashSet<String>) -> bool {
         self.eligible.contains_key(id)
             && !self.children.contains_key(id)
-            && descendants.iter().all(|child| {
-                done.contains(child)
-                    && !self
-                        .children
-                        .values()
-                        .flatten()
-                        .any(|current| current == child)
-            })
+            && descendants
+                .iter()
+                .all(|child| checked.contains(child) && !self.registered(child))
     }
 }
 
@@ -226,7 +230,7 @@ enum Method {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
-    Removed,
+    Accepted,
     Restart,
     InstallerFailed(u32),
 }
@@ -293,27 +297,22 @@ fn attempt_remove(
                 code => return Err(format!("CM_Uninstall_DevNode {code}")),
             },
         }
-        drop(set);
-        let id = wide(id);
-        if CM_Locate_DevNodeW(&mut 0, id.as_ptr(), CM_LOCATE_DEVNODE_NORMAL) != CR_NO_SUCH_DEVNODE {
-            return Err(l(
-                "Устройство подключено или статус неизвестен",
-                "Device present or status unknown",
-            )
-            .into());
-        }
-        if restart {
-            return Ok(Outcome::Restart);
-        }
-        if CM_Locate_DevNodeW(&mut 0, id.as_ptr(), CM_LOCATE_DEVNODE_PHANTOM) != CR_NO_SUCH_DEVNODE
-        {
-            return Err(l("Удаление не подтверждено", "Removal not confirmed").into());
-        }
+        Ok(if restart {
+            Outcome::Restart
+        } else {
+            Outcome::Accepted
+        })
     }
-    Ok(Outcome::Removed)
 }
 
-pub fn remove(mut ids: Vec<(String, Vec<String>)>) -> Result<String, String> {
+fn unregistered(id: &str) -> bool {
+    let id = wide(id);
+    [CM_LOCATE_DEVNODE_NORMAL, CM_LOCATE_DEVNODE_PHANTOM]
+        .into_iter()
+        .all(|flag| unsafe { CM_Locate_DevNodeW(&mut 0, id.as_ptr(), flag) == CR_NO_SUCH_DEVNODE })
+}
+
+pub fn remove(ids: Vec<(String, Vec<String>)>) -> Result<String, String> {
     if !crate::sys::is_elevated() || ids.is_empty() {
         return Err(l(
             "Проверь выбор и права администратора",
@@ -321,17 +320,34 @@ pub fn remove(mut ids: Vec<(String, Vec<String>)>) -> Result<String, String> {
         )
         .into());
     }
+    remove_batch(ids, enumerate, attempt_remove, unregistered)
+}
+
+fn remove_batch<T>(
+    mut ids: Vec<(String, Vec<String>)>,
+    mut scan: impl FnMut() -> Result<(T, Tree), String>,
+    mut attempt: impl FnMut(&str, (T, SP_DEVINFO_DATA), Method) -> Result<Outcome, String>,
+    missing: impl Fn(&str) -> bool,
+) -> Result<String, String> {
     // A proper descendant always has a smaller subtree than its ancestors.
     ids.sort_by_key(|(_, children)| children.len());
-    let mut done = HashSet::new();
-    let mut removed = 0;
+    let initial = scan()?.1;
+    let mut checked = HashSet::new();
     let mut reboot = false;
-    let mut errors = Vec::new();
+    let mut errors = BTreeMap::new();
     for (id, descendants) in &ids {
+        if initial.descendants(id).as_ref() != Some(descendants) {
+            errors.insert(
+                id,
+                l("Список изменился до очистки", "List changed before cleanup").to_owned(),
+            );
+            continue;
+        }
         let result = remove_checked(
             || {
-                let (set, tree) = enumerate()?;
-                if !tree.ready(id, descendants, &done) {
+                let (set, tree) = scan()?;
+                if !tree.ready(id, descendants, &checked) || !descendants.iter().all(|c| missing(c))
+                {
                     return Err(l(
                         "Ветка изменилась или защищена",
                         "Branch changed or protected",
@@ -340,18 +356,46 @@ pub fn remove(mut ids: Vec<(String, Vec<String>)>) -> Result<String, String> {
                 }
                 Ok((set, tree.eligible[id]))
             },
-            |target, method| attempt_remove(id, target, method),
+            |target, method| attempt(id, target, method),
         );
+        checked.insert(id.clone());
         match result {
-            Ok(Outcome::Removed) => {
-                removed += 1;
-                done.insert(id.clone());
-            }
+            Ok(Outcome::Accepted) => (),
             Ok(Outcome::Restart) => reboot = true,
-            Ok(Outcome::InstallerFailed(code)) => errors.push(format!("{id} (DIF_REMOVE {code})")),
-            Err(e) => errors.push(format!("{id} ({e})")),
+            Ok(Outcome::InstallerFailed(code)) => {
+                errors.insert(id, format!("DIF_REMOVE {code}"));
+            }
+            Err(e) => {
+                errors.insert(id, e);
+            }
         }
     }
+
+    // Windows can finish asynchronously or remove related instances in the same operation.
+    let mut gone = HashSet::new();
+    for delay in [0, 100, 250] {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        let tree = scan()
+            .map_err(|e| format!("{} {e}", l("Итог не подтверждён.", "Result not verified.")))?
+            .1;
+        gone.clear();
+        gone.extend(
+            checked
+                .iter()
+                .filter(|id| !tree.registered(id) && missing(id)),
+        );
+        if gone.len() == checked.len() {
+            break;
+        }
+    }
+    let removed = gone.len();
+    let errors: Vec<_> = errors
+        .into_iter()
+        .filter(|(id, _)| !gone.contains(id))
+        .map(|(id, e)| format!("{id} ({e})"))
+        .collect();
     Ok(format!(
         "{} {removed}/{}. {} {}",
         l("Удалено", "Removed"),
@@ -418,6 +462,110 @@ mod tests {
         assert!(!tree.ready("root", &all, &done));
     }
 
+    fn leaves(ids: &[String]) -> Tree {
+        let mut tree = Tree::default();
+        for id in ids {
+            tree.eligible.insert(id.clone(), unsafe { zeroed() });
+        }
+        tree.children.insert("root".into(), ids.to_vec());
+        tree
+    }
+
+    #[test]
+    fn counts_by_instance_after_windows_finishes_not_by_immediate_returns() {
+        let ids: Vec<_> = (0..44).map(|i| format!("instance{i}")).collect();
+        let mut scans = 0;
+        let mut calls = 0;
+        let result = remove_batch(
+            ids.iter().map(|id| (id.clone(), vec![])).collect(),
+            || {
+                scans += 1;
+                let remaining = match scans {
+                    1..=45 => &ids[..],
+                    46 => &ids[35..],
+                    _ => &ids[0..0],
+                };
+                Ok(((), leaves(remaining)))
+            },
+            |_, _, _| {
+                calls += 1;
+                match calls {
+                    1..=35 => Ok(Outcome::Accepted),
+                    36..=40 => Ok(Outcome::Restart),
+                    _ => Err("pending".into()),
+                }
+            },
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!((calls, scans), (44, 47));
+        assert!(
+            result.contains("44/44") && !result.contains("pending"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn reconnected_unconfirmed_and_stale_instances_are_not_credited() {
+        let ids = ["removed", "active", "pending", "stale"].map(String::from);
+        let mut scans = 0;
+        let result = remove_batch(
+            ids.iter().map(|id| (id.clone(), vec![])).collect(),
+            || {
+                scans += 1;
+                let mut tree = leaves(&ids[..3]);
+                if scans > 4 {
+                    tree = leaves(&ids[1..2]);
+                    tree.eligible.clear();
+                }
+                Ok(((), tree))
+            },
+            |id, _, _| {
+                assert_ne!(id, "stale");
+                Ok(Outcome::Accepted)
+            },
+            |id| id != "pending",
+        )
+        .unwrap();
+        assert!(
+            result.contains("1/4") && result.contains("stale"),
+            "{result}"
+        );
+    }
+
+    #[test]
+    fn restarted_child_must_actually_disappear_before_parent_and_scan_failure_is_not_success() {
+        for gone in [false, true] {
+            let mut scans = 0;
+            let mut attempts = Vec::new();
+            let result = remove_batch(
+                vec![
+                    ("middle".into(), vec!["leaf".into()]),
+                    ("leaf".into(), vec![]),
+                ],
+                || {
+                    scans += 1;
+                    if scans > 3 {
+                        return Err("denied".into());
+                    }
+                    let mut tree = branch();
+                    if scans == 3 && gone {
+                        tree.children.remove("middle");
+                        tree.eligible.remove("leaf");
+                    }
+                    Ok(((), tree))
+                },
+                |id, _, _| {
+                    attempts.push(id.to_owned());
+                    Ok(Outcome::Restart)
+                },
+                |_| true,
+            );
+            assert!(result.unwrap_err().contains("denied"));
+            assert_eq!(attempts.contains(&"middle".to_owned()), gone);
+        }
+    }
+
     #[test]
     fn rollback_matches_instance_and_driver_keys_without_prefix_collisions() {
         let paths = vec![
@@ -456,7 +604,7 @@ mod tests {
                     Ok(if method == Method::ClassInstaller {
                         Outcome::InstallerFailed(1)
                     } else {
-                        Outcome::Removed
+                        Outcome::Accepted
                     })
                 },
             );
@@ -464,7 +612,7 @@ mod tests {
             assert_eq!(calls[0], (1, Method::ClassInstaller));
             if recheck {
                 assert_eq!(calls[1], (2, Method::ConfigManager));
-                assert_eq!(result, Ok(Outcome::Removed));
+                assert_eq!(result, Ok(Outcome::Accepted));
             } else {
                 assert_eq!(calls.len(), 1);
                 assert!(result.is_err());
@@ -475,7 +623,7 @@ mod tests {
     #[test]
     fn no_fallback_on_success_restart_or_guard_failure() {
         for result in [
-            Ok(Outcome::Removed),
+            Ok(Outcome::Accepted),
             Ok(Outcome::Restart),
             Err("unknown state".into()),
         ] {
@@ -511,10 +659,10 @@ mod tests {
                 },
                 |(), method| {
                     assert_eq!(method, Method::ClassInstaller);
-                    Ok(Outcome::Removed)
+                    Ok(Outcome::Accepted)
                 },
             );
-            assert_eq!(result, Ok(Outcome::Removed));
+            assert_eq!(result, Ok(Outcome::Accepted));
             tree.children.retain(|_, ids| {
                 ids.retain(|child| child != &id);
                 !ids.is_empty()

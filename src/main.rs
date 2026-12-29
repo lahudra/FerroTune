@@ -56,6 +56,100 @@ use tweaks::{Journal, Level, Restart, Status, Tweak};
 
 slint::include_modules!();
 
+#[test]
+fn telemetry_panel_keeps_the_main_switch_independent() {
+    let hw = hw::detect();
+    let journal = Journal::default();
+    let mut nested = 0;
+    let mut services = 0;
+    for t in tweaks::catalog().iter().filter(|t| t.service_privacy()) {
+        let row = make_row(t, &hw, &journal, false);
+        assert!(!row.selected);
+        for op in &t.svc {
+            assert!(row.service_details.contains(&op.name));
+            services += 1;
+        }
+        if t.id == "telemetry" {
+            assert!(!row.nested_service && row.common && t.oneclick);
+            assert_eq!(t.svc.len(), 1);
+            assert_eq!(t.svc[0].name, "DiagTrack");
+        } else {
+            assert!(row.nested_service && !row.common && !t.oneclick);
+            nested += 1;
+        }
+    }
+    assert_eq!((services, nested), (10, 5));
+}
+
+#[test]
+#[ignore = "offscreen UI and live read-only hardware inventory, run in isolation"]
+fn render_all_pages() {
+    use slint::platform::{self, software_renderer::{MinimalSoftwareWindow, RepaintBufferType}, Platform, WindowAdapter};
+    use std::{cell::Cell, time::Duration};
+    struct Screen(Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>);
+    impl Platform for Screen {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> { Ok(self.0.clone()) }
+        fn duration_since_start(&self) -> Duration { Duration::from_millis(self.1.get()) }
+    }
+    let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let time = Rc::new(Cell::new(1));
+    platform::set_platform(Box::new(Screen(win.clone(), time.clone()))).unwrap();
+    sys::init_lang();
+    let hw = hw::detect();
+    let ui = AppWindow::new().unwrap();
+    ui.global::<L>().set_ru(sys::ru());
+    ui.set_hw(ModelRc::new(VecModel::from(hw_rows(&hw))));
+    ui.set_version(env!("CARGO_PKG_VERSION").into());
+    let journal = Journal::default();
+    let catalog = tweaks::catalog();
+    let model = Rc::new(VecModel::from(catalog.iter().filter(|t| t.id != "power_plan")
+        .map(|t| make_row(t, &hw, &journal, false)).collect::<Vec<_>>()));
+    ui.set_tweaks(ModelRc::from(model.clone()));
+    let removed = model.remove(1);
+    model.insert(0, TweakRow { id: "obsolete".into(), selected: true, ..Default::default() });
+    refresh_rows(&model, &hw, &journal, &[]);
+    assert_eq!(model.row_data(1).unwrap().id, removed.id);
+    assert!(!model.iter().any(|row| row.id == "obsolete" || row.id == "power_plan"));
+    update_counts(&ui, &model);
+    let optional = catalog.iter().filter(|t| t.id == "services_trim" || t.special.as_deref() == Some("defender")).count();
+    assert_eq!(ui.get_tweak_count(), 46 + optional as i32);
+    assert_eq!(ui.get_selected_count(), 0);
+    eprintln!("{} / {} tweaks, RU={}", ui.get_applied_count(), ui.get_tweak_count(), sys::ru());
+    irq_page::setup(&ui, hw.threads as usize);
+    fan::setup(&ui, &hw);
+    cotuner_page::setup(&ui, hw.cores as usize);
+    browser::setup(&ui);
+    // No network at startup, including repeated visits to other pages.
+    let requests = Rc::new(Cell::new(0));
+    ui.set_nv_has_gpu(true);
+    let (calls, weak) = (requests.clone(), ui.as_weak());
+    ui.on_nv_reload_list(move || {
+        calls.set(calls.get() + 1);
+        weak.unwrap().set_nv_drivers_note("Loading".into());
+    });
+    ui.show().unwrap();
+    for (w, h) in [(900, 600), (1180, 760)] {
+        win.set_size(slint::PhysicalSize::new(w, h));
+        for p in 0..=17 {
+            ui.set_gpu_amd(p == 17);
+            ui.set_page(if p == 17 { 5 } else { p });
+            platform::update_timers_and_animations();
+            time.set(time.get() + 500);
+            platform::update_timers_and_animations();
+            assert_eq!(requests.get(), i32::from(w != 900 || p >= 5));
+            let image = ui.window().take_snapshot().unwrap();
+            assert_eq!((image.width(), image.height()), (w, h));
+            let text = image.as_bytes().chunks_exact(w as usize * 4).flat_map(|row| row[240 * 4..].chunks_exact(4))
+                .filter(|pixel| pixel[0] > 125 && pixel[1] > 125).count();
+            assert!(text > 150, "blank page {p} at {w}x{h}, {text} bright pixels");
+            if let Some(dir) = std::env::var_os("FERROTUNE_AUDIT_UI") {
+                std::fs::write(std::path::Path::new(&dir).join(format!("page-{w}-{p}.rgba")), image.as_bytes()).unwrap();
+            }
+        }
+    }
+    ui.hide().unwrap();
+}
+
 fn hw_rows(h: &hw::HwInfo) -> Vec<HwRow> {
     let row = |icon: &str, label: &str, value: String| HwRow { icon: icon.into(), label: label.into(), value: value.into() };
     let gpus = if h.gpus.is_empty() {
@@ -107,14 +201,22 @@ fn category_key(t: &Tweak) -> &'static str {
 }
 
 fn make_row(t: &Tweak, hw: &hw::HwInfo, j: &Journal, selected: bool) -> TweakRow {
-    let reason = t.unavailable(hw);
-    let st = tweaks::status(t);
+    let (st, details) = tweaks::status_details(t);
+    let reason = if t.needs_original() && st == Status::Applied {
+        // Allow undo even if the app has since been uninstalled.
+        (!j.has(&t.id)).then(|| l("уже настроено вне FerroTune, исходное состояние неизвестно",
+            "already configured outside FerroTune, original state unknown").to_string())
+    } else {
+        t.unavailable(hw)
+    };
     TweakRow {
         id: t.id.as_str().into(),
         title: t.title().into(),
         desc: if t.special.as_deref() == Some("usbpower") && st == Status::Partial {
             crate::nic::usb_description(t).into()
         } else { t.desc().into() },
+        service_details: details.trim_start().into(),
+        nested_service: t.service_privacy() && t.id != "telemetry",
         category: category_key(t).into(),
         advanced: t.level == Level::Advanced,
         risky: t.level == Level::Risky,
@@ -128,18 +230,33 @@ fn make_row(t: &Tweak, hw: &hw::HwInfo, j: &Journal, selected: bool) -> TweakRow
         available: reason.is_none(),
         reason: reason.unwrap_or_default().into(),
         restart: restart_text(t.restart).into(),
-        can_undo: st != Status::NotApplied || j.has(&t.id),
         tags: ModelRc::new(VecModel::from(t.tags.iter().map(|g| SharedString::from(g.as_str())).collect::<Vec<_>>())),
     }
+}
+
+fn refresh_row(model: &VecModel<TweakRow>, i: usize, t: &Tweak, hw: &hw::HwInfo, j: &Journal, keep: bool) {
+    let mut row = make_row(t, hw, j, keep);
+    // A pending flip must not turn into its opposite after an external change.
+    if model.row_data(i).is_some_and(|old| (old.status == 2) != (row.status == 2)) {
+        row.selected = false;
+    }
+    model.set_row_data(i, row);
 }
 
 /// Re-read every row after a change: tweaks can share a service or a value, so others may change too.
 /// `done` loses its pending mark, the rest keep theirs.
 fn refresh_rows(model: &VecModel<TweakRow>, hw: &hw::HwInfo, j: &Journal, done: &[Tweak]) {
-    for t in tweaks::catalog() {
-        if let Some(i) = model.iter().position(|r| r.id.as_str() == t.id) {
-            let keep = model.row_data(i).is_some_and(|r| r.selected) && !done.iter().any(|d| d.id == t.id);
-            model.set_row_data(i, make_row(&t, hw, j, keep));
+    let mut catalog = tweaks::catalog();
+    catalog.retain(|t| t.id != "power_plan");
+    // An optional service or a legacy undo-only entry can disappear while the UI is open.
+    for i in (0..model.row_count()).rev() {
+        if model.row_data(i).is_some_and(|r| !catalog.iter().any(|t| t.id == r.id.as_str())) { model.remove(i); }
+    }
+    for (i, t) in catalog.iter().enumerate() {
+        if let Some(old) = model.row_data(i).filter(|r| r.id.as_str() == t.id) {
+            refresh_row(model, i, t, hw, j, old.selected && !done.iter().any(|d| d.id == t.id));
+        } else {
+            model.insert(i, make_row(t, hw, j, false));
         }
     }
 }
@@ -157,9 +274,10 @@ pub(crate) fn reload_rows(ui: &AppWindow) {
 
 fn update_counts(ui: &AppWindow, model: &VecModel<TweakRow>) {
     let rows: Vec<TweakRow> = model.iter().collect();
-    ui.set_applied_count(rows.iter().filter(|r| r.status == 2).count() as i32);
+    ui.set_tweak_count(rows.iter().filter(|r| !r.nested_service).count() as i32);
+    ui.set_applied_count(rows.iter().filter(|r| !r.nested_service && r.status == 2).count() as i32);
+    ui.set_pending_services(rows.iter().filter(|r| r.nested_service && r.selected).count() as i32);
     ui.set_selected_count(rows.iter().filter(|r| r.selected).count() as i32);
-    ui.set_undo_count(rows.iter().filter(|r| r.selected && r.can_undo).count() as i32);
     let bad = rows.iter().any(|r| r.id.as_str() == "clock_repair" && r.available && r.status == 0);
     if bad && !ui.get_ck_bad() {
         ui.set_ck_status(SharedString::new()); // undone: "the normal timer is back" is no longer true
@@ -269,6 +387,13 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     if argv.get(1).map(String::as_str) == Some(cotuner_page::FLAG) {
         sys::ensure_console("FerroTune · CoTuner");
+        // A second worker could overwrite state.json or change CO during validation.
+        let _worker = if sys::is_elevated() && !argv.iter().any(|arg| arg == "--sim") {
+            match sys::exclusive(r"Global\FerroTune-CoTuner") {
+                Ok(lock) => Some(lock),
+                Err(e) => { eprintln!("CoTuner: {e}"); std::process::exit(1); }
+            }
+        } else { None };
         std::process::exit(cotuner::run_hosted(vec![cotuner_page::FLAG.into()], argv[2..].to_vec()));
     }
     // `ferrotune --nv-finish`: the driver install step (after DDU's reboot, or started by the window).
@@ -300,18 +425,32 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_elevated(elevated);
     ui.set_other_account(sys::other_account());
     ui.set_hw(ModelRc::new(VecModel::from(hw_rows(&hw))));
-    if let Some(p) = std::env::args().skip_while(|a| a != "--page").nth(1).and_then(|p| p.parse().ok()) {
+    if let Some(p) = argv.iter().skip_while(|a| *a != "--page").nth(1).and_then(|p| p.parse().ok()).filter(|p| (0..=16).contains(p)) {
         ui.set_page(p);
     }
-    if let Some(t) = std::env::args().skip_while(|a| a != "--tab").nth(1).and_then(|t| t.parse().ok()) {
+    if let Some(t) = argv.iter().skip_while(|a| *a != "--tab").nth(1).and_then(|t| t.parse().ok()).filter(|t| (0..=5).contains(t)) {
         ui.set_auto_tab(t); // preview / screenshots
     }
-    if let Some(f) = std::env::args().skip_while(|a| a != "--filter").nth(1) {
+    if let Some(f) = std::env::args().skip_while(|a| a != "--filter").nth(1).filter(|f| matches!(f.as_str(), "all" | "gaming" | "privacy" | "interface" | "system")) {
         ui.set_filter(f.into());
     }
 
     let model = Rc::new(VecModel::from(catalog.iter().map(|t| make_row(t, &hw, &journal, false)).collect::<Vec<_>>()));
     ui.set_tweaks(ModelRc::from(model.clone()));
+    {
+        let (weak, model, catalog, hw) = (ui.as_weak(), model.clone(), catalog.clone(), hw.clone());
+        ui.on_refresh_services(move || {
+            let ui = weak.unwrap();
+            let j = Journal::default();
+            for t in catalog.iter().filter(|t| t.service_privacy()) {
+                if let Some(i) = model.iter().position(|r| r.id.as_str() == t.id) {
+                    let keep = model.row_data(i).is_some_and(|r| r.selected);
+                    refresh_row(&model, i, t, &hw, &j, keep);
+                }
+            }
+            update_counts(&ui, &model);
+        });
+    }
     update_counts(&ui, &model);
     ui.set_status_text(l("Переключи нужное и нажми «Применить изменения».", "Flip what you need and press Apply changes.").into());
 
@@ -330,11 +469,10 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     {
         let (model, weak) = (model.clone(), ui.as_weak());
-        let catalog = catalog.clone();
         ui.on_select_common(move || {
-            for (i, t) in catalog.iter().enumerate() {
+            for i in 0..model.row_count() {
                 let mut r = model.row_data(i).unwrap();
-                r.selected = r.available && t.common && r.status != 2;
+                r.selected = r.available && r.common && r.status != 2;
                 model.set_row_data(i, r);
             }
             update_counts(&weak.unwrap(), &model);
@@ -379,12 +517,28 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Apply and Undo run on a worker thread so the window stays responsive.
     let run = {
-        let (model, weak, catalog, hw) = (model.clone(), ui.as_weak(), catalog.clone(), hw.clone());
-        Rc::new(move |_: bool| {
+        let (model, weak, hw) = (model.clone(), ui.as_weak(), hw.clone());
+        move || {
+            let ui = weak.unwrap();
+            let confirmed = ui.get_risky_confirmed() && ui.get_risky_ask();
+            ui.set_risky_confirmed(false);
+            if !ui.get_elevated() || ui.get_busy() || ui.get_oc_busy() || ui.get_ua_busy() || ui.get_ck_busy() { return; }
+            // Device inventory, shared settings and eligibility can change while the window is open.
+            let requested = ui.get_selected_count();
+            let live = tweaks::catalog();
+            let journal = Journal::default();
             // A pending row on an applied tweak means "switch off" (undo), otherwise "switch on".
             let mut chosen: Vec<Tweak> = Vec::new();
             let mut off: Vec<String> = Vec::new();
-            for (i, t) in catalog.iter().enumerate() {
+            for i in 0..model.row_count() {
+                let Some(mut row) = model.row_data(i).filter(|r| r.selected) else { continue; };
+                let Some(t) = live.iter().find(|t| t.id == row.id.as_str()) else {
+                    row.selected = false;
+                    row.available = false;
+                    model.set_row_data(i, row);
+                    continue;
+                };
+                refresh_row(&model, i, t, &hw, &journal, true);
                 if let Some(r) = model.row_data(i).filter(|r| r.selected) {
                     if r.status == 2 {
                         off.push(t.id.clone());
@@ -392,13 +546,16 @@ fn main() -> Result<(), slint::PlatformError> {
                     chosen.push(t.clone());
                 }
             }
-            if chosen.is_empty() {
+            update_counts(&ui, &model);
+            if chosen.len() != requested as usize || chosen.is_empty() {
+                ui.set_risky_ask(false);
+                ui.set_risky_confirmed(false);
+                ui.set_status_text(l("Состояние изменилось. Проверьте выбор.", "Settings changed. Review your selection.").into());
                 return;
             }
-            let ui = weak.unwrap();
             // Risky tweaks (Defender, VBS) need a second, explicit confirmation.
             let risky: Vec<&str> = chosen.iter().filter(|t| t.level == Level::Risky && !off.contains(&t.id)).map(|t| t.title()).collect();
-            if !risky.is_empty() && !ui.get_risky_confirmed() {
+            if !risky.is_empty() && (!confirmed || ui.get_risky_names().as_str() != risky.join(" · ")) {
                 ui.set_risky_names(risky.join(" · ").into());
                 ui.set_risky_ask(true);
                 return;
@@ -410,7 +567,7 @@ fn main() -> Result<(), slint::PlatformError> {
             for t in chosen {
                 if !off.contains(&t.id) {
                     for w in &t.with {
-                        if let Some(p) = catalog.iter().find(|c| &c.id == w) {
+                        if let Some(p) = live.iter().find(|c| &c.id == w) {
                             if tweaks::status(p) != Status::Applied && !picked.iter().any(|x| x.id == p.id) {
                                 picked.push(p.clone());
                             }
@@ -432,6 +589,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 let (mut n_on, mut n_off) = (0, 0);
                 let mut notes = Vec::new();
                 for t in &picked {
+                    if matches!(t.id.as_str(), "mpo_off" | "no_wu_drivers") && nv_job::pending() {
+                        errors.push(format!("{} · {}", t.title(), l("Дождись установки NVIDIA", "Wait for NVIDIA installation")));
+                        continue;
+                    }
                     let undo = off.contains(&t.id);
                     let r = if undo { tweaks::undo(t, &j) } else { tweaks::apply(t, &j) };
                     // Believe the system, not the write: some switches are also set by Windows or a policy.
@@ -483,13 +644,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     ui.invoke_oc_refresh();
                 });
             });
-        })
+        }
     };
-    {
-        let run = run.clone();
-        ui.on_apply_selected(move || run(false));
-    }
-    ui.on_undo_selected(move || run(true));
+    ui.on_apply_selected(run);
 
     // ───────────── CS2-style benchmark: results and before / after ─────────────
     let gb_show = |ui: &AppWindow| {
@@ -547,9 +704,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // ───────────── Optimize in one click: the one-click tweaks for this PC + quick AutoAffinity ─────────────
     let oc_list = {
-        let (catalog, hw) = (catalog.clone(), hw.clone());
+        let hw = hw.clone();
         move || -> Vec<Tweak> {
-            catalog.iter().filter(|t| t.oneclick && t.unavailable(&hw).is_none() && tweaks::status(t) != Status::Applied).cloned().collect()
+            tweaks::catalog().into_iter().filter(|t| t.for_one_click() && t.unavailable(&hw).is_none() && tweaks::status(t) != Status::Applied).collect()
         }
     };
     irq_page::show_pinned(&ui);
@@ -566,7 +723,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         "{} {n} {} {} {}",
                         l("Включит", "Turns on"),
                         sys::plural(n, ["твик", "твика", "твиков"], ["tweak", "tweaks"]),
-                        l("под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс, кэш шейдеров без антивируса и другие.", "for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer, shader cache without antivirus and more."),
+                        l("под твоё железо: фоновые службы Windows выключаются, приватность, мышь без ускорения, таймер 0.5 мс и другие настройки.", "for your hardware: background Windows services off, privacy, raw mouse, 0.5 ms timer and more."),
                         l("Каждый откатывается выключением во вкладке «Твики».", "Each one can be switched off on the Tweaks page.")
                     )
                 }
@@ -580,9 +737,10 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.on_oc_refresh(move || oc_describe(&weak.unwrap()));
     }
     {
-        let (weak, hw, oc_list) = (ui.as_weak(), hw.clone(), oc_list.clone());
+        let (weak, hw) = (ui.as_weak(), hw.clone());
         ui.on_oc_run(move || {
             let ui = weak.unwrap();
+            if !ui.get_elevated() || ui.get_oc_busy() || ui.get_busy() || ui.get_ua_busy() || ui.get_ck_busy() { return; }
             // The user decides about restore points: FerroTune only reminds once.
             if ui.get_safety_score() >= 0 && ui.get_safety_score() < 100 && !ui.get_oc_warn() {
                 ui.set_oc_warn(true);
@@ -674,6 +832,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         ui.on_ck_fix(move || {
             let ui = weak.unwrap();
+            if !ui.get_elevated() || ui.get_busy() || ui.get_oc_busy() || ui.get_ua_busy() || ui.get_ck_busy() { return; }
             ui.set_ck_busy(true);
             ui.set_ck_status(SharedString::new());
             let weak = weak.clone();
@@ -700,6 +859,11 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, hw) = (ui.as_weak(), hw.clone());
         ui.on_undo_all(move || {
             let ui = weak.unwrap();
+            if ui.get_ua_busy() || ui.get_busy() || ui.get_oc_busy() || ui.get_ck_busy() || !ui.get_elevated() { return; }
+            if nv_job::pending() || ui.get_nv_busy() || ui.get_am_busy() || ui.get_plans_busy() {
+                ui.set_ua_status(l("Дождись завершения установки или смены плана", "Wait for the installer or plan change").into());
+                return;
+            }
             ui.set_ua_confirm(false);
             ui.set_ua_busy(true);
             ui.set_ua_status(l("Откатываю…", "Undoing…").into());
@@ -711,7 +875,10 @@ fn main() -> Result<(), slint::PlatformError> {
                 let mut errors = Vec::new();
                 let mut done = 0;
                 let mut restart = Restart::None;
-                for id in j.ids() {
+                // Older services_trim backups can predate the separate diagnostic switches.
+                let mut ids = j.ids();
+                ids.sort_by_key(|id| id == "services_trim");
+                for id in ids {
                     let t = if let Some(inst) = id.strip_prefix("irq:") {
                         devs.iter().find(|d| d.instance == inst).map(|d| irq::as_tweak(d, &d.settings)).or_else(|| irq::gone_tweak(inst))
                     } else {
@@ -725,11 +892,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             .or_else(|| (id == reserve::ID).then(reserve::tweak))
                             .or_else(|| browser::tweak_by_id(&id))
                     };
-                    // The device and its registry key are gone (card swapped, driver wiped): nothing left to undo.
-                    if t.is_none() && (id.starts_with("irq:") || id.starts_with("nv_")) && j.forget(&id).is_ok() {
-                        done += 1;
-                        continue;
-                    }
+                    // A failed device query must not destroy the only recovery snapshot.
                     let Some(t) = t else {
                         errors.push(format!("{id}: {}", l("устройства или твика больше нет", "the device or tweak is gone")));
                         continue;
@@ -746,11 +909,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     let m = ui.get_tweaks();
                     if let Some(m) = m.as_any().downcast_ref::<VecModel<TweakRow>>() {
                         let j = Journal::default();
-                        for t in &catalog {
-                            if let Some(i) = m.iter().position(|r| r.id.as_str() == t.id) {
-                                m.set_row_data(i, make_row(t, &hw, &j, false));
-                            }
-                        }
+                        refresh_rows(m, &hw, &j, &catalog);
                         update_counts(&ui, m);
                     }
                     let hint = match restart {
@@ -782,6 +941,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let done = ui.run();
+    latency_page::stop_hotkey();
     latency::stop_at_exit();
     done
 }

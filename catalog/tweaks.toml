@@ -30,8 +30,8 @@ common = true
 category = "privacy"
 level = "safe"
 restart = "reboot"
-title_en = "Limit Windows diagnostics"
-title_ru = "Ограничить диагностику Windows"
+title_en = "Limit Windows telemetry"
+title_ru = "Ограничить телеметрию Windows"
 desc_en = "Disables DiagTrack and requests the minimum diagnostic level. Home and Pro retain required data. Also limits advertising ID, personalised offers, speech and input history. Scheduled tasks keep their current settings."
 desc_ru = "Отключает DiagTrack и запрашивает минимум диагностики. Home и Pro сохраняют обязательные данные. Ограничивает рекламный ID, персональные предложения и историю ввода. Состояние задач планировщика сохраняется."
 reg = [
@@ -49,6 +49,166 @@ reg = [
 ]
 svc = [
   { name = "DiagTrack", start = "Disabled", undo = "Automatic" },
+]
+
+[[tweak]]
+id = "system_diagnostics"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Отключить три службы системной диагностики"
+title_en = "Disable three system diagnostic services"
+desc_ru = "После перезагрузки не запускаются diagsvc, wercplsupport и TroubleshootingSvc. Могут перестать работать диагностика неполадок, автоматические исправления и просмотр отчётов об ошибках."
+desc_en = "Disables startup of diagsvc, wercplsupport and TroubleshootingSvc after reboot. Troubleshooting, recommended fixes and viewing problem reports may stop working."
+svc = [
+  { name = "diagsvc", start = "Disabled", undo = "Manual" },
+  { name = "wercplsupport", start = "Disabled", undo = "Manual" },
+  { name = "TroubleshootingSvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "diagnostic_hosts"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Отключить службу политики диагностики и её узлы"
+title_en = "Disable Diagnostic Policy Service and its hosts"
+desc_ru = "Отключает автоматическое выявление и устранение неполадок Windows, включая диагностику сети. Может затруднить поиск причин сбоев."
+desc_en = "Disables automatic detection and resolution of Windows problems, including network diagnostics. This can make failures harder to diagnose."
+svc = [
+  { name = "DPS", start = "Disabled", undo = "Automatic" },
+  { name = "WdiServiceHost", start = "Disabled", undo = "Manual" },
+  { name = "WdiSystemHost", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "error_reports"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Отключить службу отчётов об ошибках Windows"
+title_en = "Disable Windows Error Reporting service"
+desc_ru = "Может нарушить отправку отчётов о сбоях приложений, сбор диагностических журналов и получение предложенных решений."
+desc_en = "May prevent reporting app crashes, collecting diagnostic logs and receiving suggested solutions."
+svc = [
+  { name = "WerSvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "windows_health"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Отключить мониторинг состояния устройства Windows"
+title_en = "Disable Windows Health and Optimized Experiences"
+desc_ru = "Отключает службу Windows Health and Optimized Experiences. Связанные функции мониторинга устройства могут стать недоступны."
+desc_en = "Disables the Windows Health and Optimized Experiences service. Device monitoring features that rely on it may become unavailable."
+svc = [
+  { name = "whesvc", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "mdm_push"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Отключить маршрутизацию WAP Push для MDM"
+title_en = "Disable WAP Push routing for device management"
+desc_ru = "Служба управления устройством. Отключение нарушает синхронизацию с Microsoft Intune. Оставьте включённой на управляемом ПК."
+desc_en = "Device management service. Disabling it breaks Microsoft Intune sync. Leave it enabled on managed PCs."
+svc = [
+  { name = "dmwappushservice", start = "Disabled", undo = "Manual" },
+]
+
+[[tweak]]
+id = "office_telemetry"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "none"
+title_ru = "Отключить отправку диагностических данных Office"
+title_en = "Disable Office diagnostic data"
+desc_ru = "Политика для текущего пользователя в поддерживаемых выпусках Microsoft 365 Apps. Перезапустите приложения Office. Обязательные данные подключённых служб могут передаваться."
+desc_en = "Sets diagnostic data to Neither for this user in supported Microsoft 365 Apps editions. Restart Office apps. Connected services may still send required service data."
+reg = [
+  { hive = "HKCU", path = 'Software\Policies\Microsoft\office\common\clienttelemetry', name = "SendTelemetry", value = { type = "Dword", data = 3 } },
+]
+
+[[tweak]]
+id = "onedrive_sync"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Запретить синхронизацию OneDrive"
+title_en = "Disable OneDrive sync"
+desc_ru = "Для всех пользователей. OneDrive исчезнет из Проводника, синхронизация остановится. Заранее скачайте нужные файлы из облака. Приложение останется установленным."
+desc_en = "Blocks sync and hides OneDrive in Explorer for all users. Download cloud-only files first. OneDrive stays installed."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Windows\OneDrive', name = "DisableFileSyncNGSC", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "paint_ai"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "none"
+title_ru = "Отключить генеративные функции Paint"
+title_en = "Disable generative features in Paint"
+desc_ru = "Отключает Cocreator, создание изображений и генеративную заливку для всех пользователей. Перезапустите Paint."
+desc_en = "Disables Cocreator, Image Creator and Generative Fill for all users. Restart Paint."
+reg = [
+  { hive = "HKLM", path = 'Software\Microsoft\Windows\CurrentVersion\Policies\Paint', name = "DisableCocreator", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'Software\Microsoft\Windows\CurrentVersion\Policies\Paint', name = "DisableImageCreator", value = { type = "Dword", data = 1 } },
+  { hive = "HKLM", path = 'Software\Microsoft\Windows\CurrentVersion\Policies\Paint', name = "DisableGenerativeFill", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "biometrics"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "reboot"
+title_ru = "Запретить использование биометрии"
+title_en = "Disable biometrics"
+desc_ru = "Отключает распознавание лица и отпечатков пальцев для всех пользователей. Сначала проверьте вход по ПИН-коду или паролю."
+desc_en = "Blocks face and fingerprint recognition for all users. Verify that you can sign in with a PIN or password first."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\Microsoft\Biometrics', name = "Enabled", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "notepad_ai"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "none"
+title_ru = "Отключить функции ИИ в Блокноте"
+title_en = "Disable AI in Notepad"
+desc_ru = "Отключает функции ИИ в Блокноте для всех пользователей. Перезапустите Блокнот."
+desc_en = "Disables AI features in Notepad for all users. Restart Notepad."
+reg = [
+  { hive = "HKLM", path = 'SOFTWARE\Policies\WindowsNotepad', name = "DisableAIFeatures", value = { type = "Dword", data = 1 } },
+]
+
+[[tweak]]
+id = "narrator_online"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "none"
+title_ru = "Отключить онлайн-службы экранного диктора"
+title_en = "Disable Narrator online services"
+desc_ru = "Отключает получение описаний изображений, заголовков страниц и популярных ссылок из интернета для текущего пользователя. Перезапустите экранный диктор."
+desc_en = "Stops online image descriptions, page titles and popular links for this user. Restart Narrator."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Narrator\NoRoam', name = "OnlineServicesEnabled", value = { type = "Dword", data = 0 } },
 ]
 
 [[tweak]]
@@ -251,6 +411,41 @@ reg = [
 ]
 
 [[tweak]]
+id = "no_recommended_apps"
+tags = ["junk"]
+category = "privacy"
+level = "advanced"
+restart = "logoff"
+title_ru = "Запрет автоматической установки рекомендуемых приложений Windows"
+title_en = "Block automatic installation of recommended Windows apps"
+desc_ru = "Отключает тихую установку предложенных приложений Windows и производителя для текущего пользователя и рекомендации в «Пуске». Уже закреплённый ярлык может запустить установку при нажатии. Microsoft Store и обновления остаются доступны."
+desc_en = "Turns off silent delivery of Windows and OEM app suggestions and Start recommendations for this user. Clicking an existing pinned shortcut can still install an app. Store and updates remain available."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "SilentInstalledAppsEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "PreInstalledAppsEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "OemPreInstalledAppsEnabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "Start_IrisRecommendations", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
+id = "general_tips_ads"
+tags = ["privacy"]
+category = "privacy"
+level = "advanced"
+restart = "logoff"
+title_ru = "Отключить подсказки и рекламу Windows"
+title_en = "Disable Windows tips and ads"
+desc_ru = "Скрывает советы Windows, предложения в Параметрах и уведомления поставщиков синхронизации в Проводнике. Автоустановка приложений и рекомендации в «Пуске» управляются отдельно."
+desc_en = "Hides Windows tips, suggestions in Settings and sync provider notifications in Explorer. Automatic app delivery and Start recommendations have a separate switch."
+reg = [
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "SubscribedContent-338389Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "SubscribedContent-338393Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "SubscribedContent-353694Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager', name = "SubscribedContent-353696Enabled", value = { type = "Dword", data = 0 } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced', name = "ShowSyncProviderNotifications", value = { type = "Dword", data = 0 } },
+]
+
+[[tweak]]
 id = "no_wu_drivers"
 tags = ["stable"]
 category = "system"
@@ -258,8 +453,8 @@ level = "advanced"
 restart = "none"
 title_en = "Windows does not install drivers by itself"
 title_ru = "Windows не ставит драйверы сама"
-desc_en = "Windows Update stops fetching drivers when a device is installed, so it cannot swap your chosen graphics driver for its own. FerroTune turns this on before a clean driver install; undo it here any time. Drivers for new devices then come from their makers' sites."
-desc_ru = "Windows Update перестаёт сам качать драйверы для устройств и не подменит выбранный драйвер видеокарты своим. FerroTune включает это перед чистой установкой драйвера, откатить можно здесь. Драйверы для новых устройств тогда ставишь с сайтов производителей."
+desc_en = "Windows Update stops fetching drivers when a device is installed, so it cannot swap your chosen graphics driver for its own. During a clean driver install FerroTune temporarily applies this restriction if needed. Drivers for new devices then come from their makers' sites."
+desc_ru = "Windows Update перестаёт сам качать драйверы для устройств и не подменит выбранный драйвер видеокарты своим. При чистой установке драйвера FerroTune при необходимости временно применяет это ограничение. Драйверы для новых устройств тогда ставишь с сайтов производителей."
 reg = [
   # The group policy "Do not include drivers with Windows Updates": what actually stops Windows Update from
   # installing drivers. The status follows it; the two below also stop Windows from looking for drivers of
@@ -303,6 +498,7 @@ desc_ru = "Маленькая фоновая копия FerroTune (без окн
 reg = [
   { hive = "HKLM", path = 'SYSTEM\CurrentControlSet\Control\Session Manager\kernel', name = "GlobalTimerResolutionRequests", value = { type = "Dword", data = 1 } },
   { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Run', name = "FerroTune Timer", value = { type = "Sz", data = '"{exe}" --timer' } },
+  { hive = "HKCU", path = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', name = "FerroTune Timer", extra = true },
 ]
 
 # Offered only when an old "FPS guide" left Windows on the motherboard's slow timer (src/clock.rs).
@@ -383,7 +579,7 @@ desc_ru = "Проводная сетевая карта сообщает о ка
 
 [[tweak]]
 id = "shader_cache_av"
-oneclick = true
+oneclick = false
 tags = ["smooth", "fps"]
 category = "gaming"
 level = "advanced"

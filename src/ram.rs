@@ -143,7 +143,7 @@ pub fn read(ddr5: bool) -> Result<Timings, String> {
     let r = |a: u32| v[((a - 0x200) / 4) as usize];
     let cfg = r(0x200);
     let mclk = if ddr5 { bits(cfg, 15, 0) as f32 / 100.0 * 100.0 } else { bits(cfg, 6, 0) as f32 / 3.0 * 100.0 };
-    if mclk < 400.0 {
+    if !(400.0..=6000.0).contains(&mclk) || cfg == u32::MAX {
         return Err(l("контроллер памяти вернул странную частоту", "the memory controller reported an odd clock").into());
     }
     let (t204, t208, t20c, t210, t214, t218, t220, t224, t228, t230) =
@@ -232,7 +232,8 @@ pub fn power() -> Result<Power, String> {
     let (_, fc, uc, mc, soc, vddp, misc) = layout(v).ok_or("layout")?;
     let at = |off: usize| f.get(off / 4).copied().unwrap_or(0.0);
     let p = Power { fclk: at(fc), uclk: at(uc), mclk: at(mc), vsoc: at(soc), vddp: vddp.map(at), vmisc: misc.map(at) };
-    if !(300.0..4000.0).contains(&p.fclk) || !(300.0..6000.0).contains(&p.mclk) {
+    if !(300.0..4000.0).contains(&p.fclk) || !(300.0..6000.0).contains(&p.mclk)
+        || !(100.0..6000.0).contains(&p.uclk) || !p.vsoc.is_finite() || p.vsoc <= 0.0 {
         return Err(format!("power table 0x{v:X}: {:.0}/{:.0} MHz", p.fclk, p.mclk));
     }
     Ok(p)
@@ -318,10 +319,10 @@ fn read_hub(bus: &cotuner::api::Smbus, addr: u8) -> Result<Option<Spd>, String> 
     })();
     // Always put the original page back.
     let restored = bus.write_byte(addr, MR11, orig).and_then(|_| bus.read_byte(addr, MR11)).map(|v| v == orig);
-    result?;
     if restored != Ok(true) {
-        return Err(format!("SPD 0x{addr:02X}: page not restored"));
+        return Err(format!("SPD 0x{addr:02X}: {}", l("не удалось вернуть исходную страницу", "page not restored")));
     }
+    result?;
     let part: String = buf[9..39].iter().map(|&c| c as char).filter(|c| c.is_ascii_graphic() || *c == ' ').collect::<String>().trim().to_string();
     Ok(Some(Spd { module_maker: jedec_name(buf[0], buf[1]), chip_maker: jedec_name(buf[40], buf[41]), part }))
 }

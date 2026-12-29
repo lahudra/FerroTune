@@ -8,6 +8,8 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{path::PathBuf, process::Command};
 
 mod quarantine;
+use crate::sys::safe_path;
+pub(crate) mod residue;
 mod scan;
 
 const ARP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
@@ -20,6 +22,7 @@ struct Entry {
     key: String,
     cmd: String,
     root: PathBuf,
+    inferred: bool,
     app: bool,
     publisher: String,
     icon: Option<PathBuf>,
@@ -63,7 +66,8 @@ fn desktop() -> Vec<Entry> {
             let msi = flag("WindowsInstaller");
             let publisher = read("Publisher");
             let mut root = PathBuf::from(read("InstallLocation").trim_matches('"'));
-            if root.as_os_str().is_empty() {
+            let inferred = root.as_os_str().is_empty();
+            if inferred {
                 let image = icon.clone().or_else(|| autoruns::image_of(&cmd));
                 if let Some(parent) = image.as_ref().and_then(|p| p.parent()) {
                     if !scan::inside(
@@ -80,6 +84,7 @@ fn desktop() -> Vec<Entry> {
                 key,
                 cmd,
                 root,
+                inferred,
                 app: false,
                 publisher,
                 icon,
@@ -112,12 +117,8 @@ fn inventory() -> Result<Vec<Entry>, String> {
         install_location: PathBuf,
     }
     for pkg in serde_json::from_str::<Vec<Package>>(json.trim()).map_err(|e| e.to_string())? {
-        let app = debloat::APPS
-            .iter()
-            .position(|a| a.name.eq_ignore_ascii_case(&pkg.name));
-        let name = app.map_or(pkg.name, |i| {
-            l(debloat::APPS[i].title_ru, debloat::APPS[i].title_en).into()
-        });
+        let name = debloat::family_app(&pkg.package_family_name)
+            .map_or(pkg.name, |a| l(a.title_ru, a.title_en).into());
         rows.push(Entry {
             name,
             key: pkg.package_full_name,
@@ -127,6 +128,7 @@ fn inventory() -> Result<Vec<Entry>, String> {
             msi: false,
             hive: Hive::Hkcu,
             root: pkg.install_location,
+            inferred: false,
             cmd: pkg.package_family_name,
         });
     }
@@ -144,7 +146,32 @@ fn guid(s: &str) -> bool {
         })
 }
 
-fn uninstall(r: &Entry) -> Result<(), String> {
+fn unambiguous_exe(raw: &str, exe: &std::path::Path) -> bool {
+    let raw = raw.trim();
+    let path = exe.to_string_lossy();
+    if !quarantine::local(exe) || !exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+        return false;
+    }
+    if let Some(quoted) = raw.strip_prefix('"') {
+        return quoted.split_once('"').is_some_and(|(p, rest)| {
+            p.eq_ignore_ascii_case(&path) && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        });
+    }
+    raw.eq_ignore_ascii_case(&path)
+        || raw.split_whitespace().next().is_some_and(|p| p.eq_ignore_ascii_case(&path))
+}
+
+#[test]
+fn uninstall_command_requires_an_exact_path_and_argument_boundary() {
+    let exe = std::path::Path::new(r"C:\Tools\remove.exe");
+    assert!(unambiguous_exe(r"C:\Tools\remove.exe /uninstall", exe));
+    assert!(unambiguous_exe(r#""C:\Tools\remove.exe" /remove"#, exe));
+    assert!(!unambiguous_exe(r#""C:\Tools\remove.exe".bak"#, exe));
+    assert!(!unambiguous_exe(r"C:\Other\remove.exe", exe));
+    assert!(!unambiguous_exe(r"C:\Other App\remove.exe /s", std::path::Path::new(r"C:\Other App\remove.exe")));
+}
+
+fn uninstall(r: &Entry) -> Result<&'static str, String> {
     if crate::sys::other_account() {
         return Err("Different account".into());
     }
@@ -179,6 +206,7 @@ fn uninstall(r: &Entry) -> Result<(), String> {
         "#,
             r.key
         );
+        residue::protect_data(&r.cmd)?;
         reg::write(
             Hive::Hkcu,
             r"SOFTWARE\FerroTune\UninstallLog",
@@ -186,40 +214,28 @@ fn uninstall(r: &Entry) -> Result<(), String> {
             Some(&Value::Sz(r.cmd.clone())),
         )?;
         debloat::powershell(&script)?;
-        if let Some(a) = debloat::APPS
-            .iter()
-            .find(|a| r.key.split('_').next() == Some(a.name))
-        {
-            debloat::remember_removed(a, &r.cmd);
-        }
-        return Ok(());
+        debloat::remember_removed(&r.cmd)?;
+        return Ok("OK");
     }
     let sub = r.key.rsplit('\\').next().unwrap();
+    let msi = guid(sub) && r.msi;
     let mut command =
-        if guid(sub) && reg::read(r.hive, &r.key, "WindowsInstaller") == Some(Value::Dword(1)) {
+        if msi {
             let mut c = Command::new(crate::nvidia::system_tool("msiexec.exe"));
-            c.args(["/x", sub]);
+            c.args(["/x", sub, "/norestart"]);
             c
         } else {
             use std::os::windows::process::CommandExt;
             let (exe, args) = autoruns::split_command(&r.cmd).ok_or("Missing uninstaller")?;
-            if !exe.is_absolute()
-                || !exe
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-                || !r
-                    .cmd
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("\"{}\"", exe.display()).to_ascii_lowercase())
-                    && !r.cmd.eq_ignore_ascii_case(&exe.to_string_lossy())
-            {
+            if !unambiguous_exe(&r.cmd, &exe) {
                 return Err("Ambiguous uninstall command".into());
             }
             if crate::sys::is_elevated()
                 && (r.hive == Hive::Hkcu
                     || !exe.canonicalize().is_ok_and(|p| {
-                        [r"\\?\C:\Program Files", r"\\?\C:\Program Files (x86)"]
-                            .iter()
+                        ["ProgramFilesDir", "ProgramFilesDir (x86)"].iter()
+                            .filter_map(|n| reg::read_string(Hive::Hklm, r"SOFTWARE\Microsoft\Windows\CurrentVersion", n))
+                            .filter_map(|base| PathBuf::from(base).canonicalize().ok())
                             .any(|base| p.starts_with(base))
                     }))
             {
@@ -233,16 +249,19 @@ fn uninstall(r: &Entry) -> Result<(), String> {
             c
         };
     reg::write(
-        r.hive,
+        quarantine::journal_hive(),
         r"SOFTWARE\FerroTune\UninstallLog",
         &format!("{:?}-{}", std::time::SystemTime::now(), r.name),
         Some(&Value::Sz(r.key.clone())),
     )?;
     let status = command.status().map_err(|e| e.to_string())?;
+    if msi && matches!(status.code(), Some(1641 | 3010)) {
+        return Ok(l("Проверь удаление после перезагрузки Windows", "Check removal after restarting Windows"));
+    }
     if !status.success() || reg::Key::open(r.hive, &r.key, false)?.is_some() {
         return Err(format!("{status} · check registration"));
     }
-    Ok(())
+    Ok("OK")
 }
 
 fn broken_links(dir: &std::path::Path, restore: bool) -> Result<Vec<PathBuf>, String> {
@@ -257,11 +276,7 @@ fn broken_links(dir: &std::path::Path, restore: bool) -> Result<Vec<PathBuf>, St
         if !folder.try_exists().map_err(|e| e.to_string())? {
             continue;
         }
-        if std::fs::symlink_metadata(&folder)
-            .map_err(|e| e.to_string())?
-            .file_attributes()
-            & 0x400
-            != 0
+        if safe_path(&folder).is_err()
         {
             continue;
         }
@@ -324,7 +339,7 @@ fn recover() -> Result<String, String> {
                         path.file_name().ok_or("Invalid path")?.to_string_lossy()
                     ));
                     if old.is_dir()
-                        && !old.is_symlink()
+                        && safe_path(&old).is_ok()
                         && std::fs::read_dir(&old)
                             .map_err(|e| e.to_string())?
                             .next()
@@ -445,6 +460,24 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
+const DELETE_PERMANENTLY: i32 = -10;
+
+fn requires_confirmation(action: i32, selected: bool, confirmed: Option<i32>) -> bool {
+    (matches!(action, -4 | -5) || selected && matches!(action, -6 | DELETE_PERMANENTLY))
+        && confirmed != Some(action)
+}
+
+#[test]
+fn cleanup_confirmation_cannot_switch_modes() {
+    for (action, other) in [(-6, DELETE_PERMANENTLY), (DELETE_PERMANENTLY, -6)] {
+        assert!(requires_confirmation(action, true, None));
+        assert!(requires_confirmation(action, true, Some(other)));
+        assert!(!requires_confirmation(action, true, Some(action)));
+    }
+    assert!(!requires_confirmation(-6, false, None));
+}
+
+
 fn work(
     action: i32,
     mut apps: Vec<Entry>,
@@ -454,11 +487,16 @@ fn work(
     cancel: &AtomicBool,
     progress: &dyn Fn(String),
 ) -> Result<Page, String> {
+    let permanent = action == DELETE_PERMANENTLY;
+    let cleanup = matches!(action, -6 | DELETE_PERMANENTLY);
     let mut messages = Vec::new();
     if action == -4 {
         messages.push(quarantine::restore(cancel)?)
     }
     if action == -5 {
+        if apps.len() > 1 && apps.iter().any(|r| r.app && debloat::protected(r.key.split('_').next().unwrap_or(""))) {
+            return Err(l("Защищённый пакет нельзя удалять в группе", "Protected package cannot be removed in a batch").into());
+        }
         let mut attempted = Vec::new();
         for (i, r) in apps.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
@@ -467,15 +505,13 @@ fn work(
             progress(format!("{}/{} · {}", i + 1, apps.len(), r.name));
             attempted.push(r.clone());
             match uninstall(r) {
-                Ok(()) => {
-                    messages.push(format!("{} OK", r.name));
-                }
+                Ok(note) => messages.push(format!("{} · {note}", r.name)),
                 Err(e) => messages.push(format!("{} · {e}", r.name)),
             }
         }
         apps = attempted;
     }
-    if action == -6 && !selected.is_empty() {
+    if cleanup && !selected.is_empty() {
         if crate::sys::other_account() {
             return Err("Different account".into());
         }
@@ -489,20 +525,25 @@ fn work(
                 "{}/{} · {}",
                 i + 1,
                 selected.len(),
-                l("Карантин", "Quarantine")
+                if permanent { l("Удаляю безвозвратно", "Deleting permanently") } else { l("Карантин", "Quarantine") }
             ));
             let Some(item) = fresh.iter().find(|f| f.object.as_ref() == Some(obj)) else {
                 messages.push(l("Объект изменился, пропущен", "Changed item skipped").into());
                 continue;
             };
-            let result = quarantine::put(obj, cancel)
-                .err()
-                .unwrap_or_else(|| "OK".into());
+            let result = if permanent {
+                residue::delete_permanently(obj, cancel)
+            } else {
+                quarantine::put(obj, cancel)
+            };
+            let result = result.err().unwrap_or_else(|| {
+                if permanent { l("Удалено", "Deleted") } else { l("В карантине", "Quarantined") }.into()
+            });
             messages.push(format!("{result} · {}", item.label));
         }
     }
-    let next = action == -6 && !files && !cancel.load(Ordering::Relaxed);
-    if (matches!(action, -2 | -3 | -5) || next || action == -6 && cancel.load(Ordering::Relaxed))
+    let next = cleanup && !files && !cancel.load(Ordering::Relaxed);
+    if (matches!(action, -2 | -3 | -5) || next || cleanup && cancel.load(Ordering::Relaxed))
         && !apps.is_empty()
     {
         let files = files || next;
@@ -511,7 +552,7 @@ fn work(
                 messages.extend(warnings);
                 hits
             }
-            Err(e) if matches!(action, -5 | -6) => {
+            Err(e) if action == -5 || cleanup => {
                 messages.push(e);
                 vec![]
             }
@@ -653,8 +694,9 @@ pub fn setup(ui: &AppWindow) {
             confirm.set(None);
             return;
         }
-        let files=page.files && matches!(action,-6|-8);
-        let force = action == -3 || ((action == -6 || action == -8) && page.force);
+        let cleanup = matches!(action, -6 | DELETE_PERMANENTLY);
+        let files = page.files && (cleanup || action == -8);
+        let force = action == -3 || ((cleanup || action == -8) && page.force);
         let chosen = |i: usize| picked.row_data(i) == Some(true);
         let apps: Vec<_> = page
             .apps
@@ -670,15 +712,19 @@ pub fn setup(ui: &AppWindow) {
             .filter(|(i, _)| chosen(*i))
             .filter_map(|(_, f)| f.object.clone())
             .collect();
-        if matches!(action, -2 | -3 | -5) && apps.is_empty() || action == -6 && (!page.review || files && selected.is_empty())
+        if matches!(action, -2 | -3 | -5) && apps.is_empty() || cleanup && (!page.review || (files || action == DELETE_PERMANENTLY) && selected.is_empty())
         {
             return;
         }
-        if (matches!(action, -4 | -5) || action == -6 && !selected.is_empty()) && confirm.get() != Some(action) {
+        if requires_confirmation(action, !selected.is_empty(), confirm.get()) {
             let prompt = match action {
                 -4 => l(
                     "Вернуть объекты карантина без замены существующих файлов",
                     "Restore quarantined items without overwriting files",
+                ),
+                DELETE_PERMANENTLY => l(
+                    "Удалить выбранные остатки безвозвратно? Откат невозможен.",
+                    "Permanently delete selected leftovers? This cannot be undone.",
                 ),
                 -6 => l(
                     "Переместить выбранные объекты в карантин",
@@ -787,6 +833,7 @@ fn inspect_selection_and_review() {
         key: format!(r"{ARP}\FerroFixture"),
         cmd: String::new(),
         root: PathBuf::new(),
+        inferred: false,
         app: false,
         publisher: String::new(),
         icon: None,

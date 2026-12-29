@@ -342,7 +342,8 @@ pub fn names(t: &Tweak) -> String {
 type Seen = Vec<(String, String, Option<Value>)>;
 
 fn values(t: &Tweak) -> Seen {
-    t.reg.iter().map(|o| (o.path.clone(), o.name.clone(), reg::read(o.hive, &o.path, &o.name))).collect()
+    t.reg.iter().filter(|o| o.hive == Hive::Hklm && o.path.starts_with(CLASS))
+        .map(|o| (o.path.clone(), o.name.clone(), reg::read(o.hive, &o.path, &o.name))).collect()
 }
 
 static BEFORE: Mutex<Seen> = Mutex::new(Vec::new());
@@ -361,7 +362,11 @@ fn changed(old: &Seen, new: &Seen) -> Vec<String> {
 
 pub fn restart_changed(t: &Tweak) -> Result<(), String> {
     let keys = changed(&BEFORE.lock().unwrap(), &values(t));
-    for nic in physical().iter().filter(|n| keys.contains(&n.key)) {
+    if keys.is_empty() { return Ok(()); }
+    let adapters = physical();
+    for key in keys {
+        let nic = adapters.iter().find(|n| n.key == key)
+            .ok_or_else(|| format!("{}: {key}", l("Сетевой адаптер недоступен", "Network adapter unavailable")))?;
         restart(nic)?;
     }
     Ok(())
@@ -381,7 +386,7 @@ fn restart(nic: &Nic) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(300));
     }
-    Err(format!("{}: {}", nic.name, l("настройка записана, но сетевая карта не перезапустилась. Перезагрузи ПК", "the setting is saved, but the adapter did not restart. Restart the PC")))
+    Err(format!("{}: {}", nic.name, l("сетевая карта не перезапустилась. Перезагрузи ПК", "network adapter did not restart. Restart the PC")))
 }
 
 #[cfg(test)]
@@ -401,6 +406,16 @@ mod tests {
             assert!(op.path.ends_with(r"\Device Parameters") || op.path.ends_with(r"\Device Parameters\WDF"));
             assert_eq!(op.value.clone().and_then(zero_like), op.value);
         }
+    }
+
+    #[test]
+    fn binding_journal_reapply_and_denied_write() {
+        let script = format!("$source = @'\n{}\n'@\n{}", include_str!("ipv4.ps1"), include_str!("../tests/ipv4-bindings.ps1"));
+        let out = std::process::Command::new(crate::nvidia::system_tool(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .env("FERROTUNE_COMPONENTS", BINDINGS.join(","))
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]

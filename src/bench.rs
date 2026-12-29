@@ -129,6 +129,8 @@ unsafe fn gpu_response(device: &ID3D11Device, ctx: &ID3D11DeviceContext, secs: f
     device.CreateFence(0, D3D11_FENCE_FLAG_NONE, &mut fence).map_err(e)?;
     let fence = fence.ok_or("no fence")?;
     let event = CreateEventW(None, false, false, None).map_err(e)?;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let _event = OwnedHandle::from_raw_handle(event.0);
     let desc = D3D11_TEXTURE2D_DESC {
         Width: 16,
         Height: 16,
@@ -156,13 +158,12 @@ unsafe fn gpu_response(device: &ID3D11Device, ctx: &ID3D11DeviceContext, secs: f
         let t = Instant::now();
         ctx.Flush();
         if WaitForSingleObject(event, 2000).0 != 0 {
-            break;
+            return Err("GPU fence timeout".into());
         }
         if start.elapsed().as_secs_f64() > 0.5 {
             out.push(t.elapsed().as_secs_f64() * 1e6);
         }
     }
-    let _ = windows::Win32::Foundation::CloseHandle(event);
     Ok(out)
 }
 
@@ -250,7 +251,15 @@ unsafe extern "system" fn wndproc(h: windows_sys::Win32::Foundation::HWND, m: u3
     DefWindowProcW(h, m, w, l)
 }
 
-pub(crate) fn window() -> std::result::Result<(HWND, u32, u32), String> {
+pub(crate) struct BenchWindow(pub HWND);
+
+impl Drop for BenchWindow {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow((self.0).0); }
+    }
+}
+
+pub(crate) fn window() -> std::result::Result<(BenchWindow, u32, u32), String> {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
@@ -276,7 +285,7 @@ pub(crate) fn window() -> std::result::Result<(HWND, u32, u32), String> {
             return Err("CreateWindow failed".into());
         }
         SetForegroundWindow(hwnd); // Esc works, and Windows gives it a game's priority
-        Ok((HWND(hwnd), w as u32, h as u32))
+        Ok((BenchWindow(HWND(hwnd)), w as u32, h as u32))
     }
 }
 
@@ -330,7 +339,7 @@ fn play(secs: u64, looped: bool) -> std::result::Result<Played, String> {
             Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32,
             ..Default::default()
         };
-        let swap = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None).map_err(e)?;
+        let swap = factory.CreateSwapChainForHwnd(&device, hwnd.0, &desc, None, None).map_err(e)?;
         let back: ID3D11Texture2D = swap.GetBuffer(0).map_err(e)?;
         let mut rtv = None;
         device.CreateRenderTargetView(&back, None, Some(&mut rtv)).map_err(e)?;
@@ -351,7 +360,7 @@ fn play(secs: u64, looped: bool) -> std::result::Result<Played, String> {
         let mut last = Instant::now();
         let mut times: Vec<f64> = Vec::with_capacity(secs as usize * 1000);
         let mut sim = 0x2545_f491_4f6c_dd1du64;
-        let draws: u32 = std::env::var("FERROTUNE_BENCH_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let draws: u32 = if cfg!(debug_assertions) { std::env::var("FERROTUNE_BENCH_DRAWS").ok().and_then(|v| v.parse().ok()).unwrap_or(0) } else { 0 };
         let mut frame: u64 = 0;
         let mut on_cpu = [0u32; 64];
         loop {
@@ -389,7 +398,7 @@ fn play(secs: u64, looped: bool) -> std::result::Result<Played, String> {
             for i in 1..n {
                 ctx.DrawInstanced(3, 1, 0, i); // many small draws: driver + DPC work like a real game (~300 per frame)
             }
-            let _ = swap.Present(0, DXGI_PRESENT_ALLOW_TEARING);
+            swap.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok().map_err(e)?;
             let now = Instant::now();
             if start.elapsed() > warmup && (!looped || pos == 0 || !times.is_empty()) {
                 times.push((now - last).as_secs_f64() * 1000.0);
@@ -407,7 +416,6 @@ fn play(secs: u64, looped: bool) -> std::result::Result<Played, String> {
             // Without fences (Windows 10 before 1703) the frames still count.
             response = with_busy_cores(|| gpu_response(&device, &ctx, 4.0)).unwrap_or_default();
         }
-        windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd.0);
         let mut r = analyze(&times);
         let (cpu, n) = on_cpu.iter().enumerate().max_by_key(|(_, n)| **n).map(|(c, n)| (c, *n)).unwrap_or((0, 0));
         r.main_cpu = cpu as i32;
@@ -433,8 +441,8 @@ fn run_cores(secs: u64) -> std::result::Result<Sample, String> {
 
 pub fn main_cores(args: &[String]) -> i32 {
     let closed = args.iter().skip_while(|a| *a != CLOSED_FLAG).nth(1).and_then(|s| s.parse().ok());
-    crate::autoaffinity::stay_where_games_run(closed);
-    write_out(args, run_cores(args.first().and_then(|s| s.parse().ok()).unwrap_or(12u64).clamp(5, 120)))
+    let secs = args.first().and_then(|s| s.parse().ok()).unwrap_or(12u64).clamp(5, 120);
+    write_out(args, crate::autoaffinity::stay_where_games_run(closed).and_then(|_| run_cores(secs)))
 }
 
 /// Entry for `ferrotune --bench <secs> [--out <file>]`: writes the JSON result.
@@ -442,7 +450,12 @@ pub fn main(args: &[String]) -> i32 {
     write_out(args, run(args.first().and_then(|s| s.parse().ok()).unwrap_or(15u64).clamp(3, 120)))
 }
 
-fn write_out<T: Serialize>(args: &[String], r: std::result::Result<T, String>) -> i32 {
+pub(crate) fn result_path() -> std::result::Result<std::path::PathBuf, String> {
+    let id = windows::core::GUID::new().map_err(|e| e.to_string())?;
+    Ok(std::env::temp_dir().join(format!("ferrotune-bench-{id:?}.json")))
+}
+
+pub(crate) fn write_out<T: Serialize>(args: &[String], r: std::result::Result<T, String>) -> i32 {
     let out = args.iter().skip_while(|a| *a != "--out").nth(1);
     let (code, text) = match r {
         Ok(r) => (0, serde_json::to_string(&r).unwrap_or_default()),
@@ -450,7 +463,7 @@ fn write_out<T: Serialize>(args: &[String], r: std::result::Result<T, String>) -
     };
     match out {
         Some(p) => {
-            let _ = std::fs::write(p, &text);
+            if std::fs::write(p, &text).is_err() { return 1; }
         }
         None => println!("{text}"),
     }
@@ -477,8 +490,7 @@ fn ticks(f: windows_sys::Win32::Foundation::FILETIME) -> u64 {
 pub fn run_cores_child(secs: u64, closed: Option<u32>) -> std::result::Result<(Sample, f64), String> {
     use std::os::windows::io::AsRawHandle;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let out = std::env::temp_dir().join(format!("ferrotune-bench-{}.json", std::process::id()));
-    let _ = std::fs::remove_file(&out);
+    let out = result_path()?;
     #[cfg(not(test))]
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     #[cfg(test)] // the test program has no --bench-cores
@@ -506,9 +518,10 @@ pub fn run_cores_child(secs: u64, closed: Option<u32>) -> std::result::Result<(S
         windows_sys::Win32::System::Threading::GetProcessTimes(child.as_raw_handle() as _, &mut c, &mut e, &mut k, &mut u);
         ticks(k) + ticks(u)
     };
-    let others = (after.0 - before.0).saturating_sub(own) as f64 / (after.1 - before.1).max(1) as f64 * 100.0;
+    let others = after.0.saturating_sub(before.0).saturating_sub(own) as f64 / after.1.saturating_sub(before.1).max(1) as f64 * 100.0;
     let text = std::fs::read_to_string(&out).map_err(|_| format!("benchmark: {st}"))?;
     let _ = std::fs::remove_file(&out);
+    if !st.success() { return Err(text); }
     let mut r: Sample = serde_json::from_str(&text).map_err(|_| text)?;
     if let Some(t) = trace {
         (r.split, r.longest_us) = gpu_work(&t);
@@ -607,6 +620,13 @@ mod tests {
         }
         quit.store(true, Ordering::SeqCst);
         t.join().unwrap();
+    }
+
+    #[test]
+    fn result_paths_do_not_collide_or_mask_io_errors() {
+        let path = result_path().unwrap();
+        assert_ne!(path, result_path().unwrap());
+        assert_ne!(write_out(&["--out".into(), path.join("missing").to_string_lossy().into_owned()], Ok(7)), 0);
     }
 
     #[test]

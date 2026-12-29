@@ -266,16 +266,13 @@ const ALWAYS: &[&str] = &[
 
 /// %ProgramData%\FerroTune\nvidia, writable only by administrators.
 pub fn work_root() -> Result<PathBuf, String> {
-    let pd = std::env::var("ProgramData").map_err(|_| "ProgramData is not set".to_string())?;
-    let root = PathBuf::from(pd).join("FerroTune");
-    std::fs::create_dir_all(root.join("nvidia")).map_err(|e| format!("{}: {e}", root.display()))?;
-    trust::admin_only(&root)?;
-    Ok(root.join("nvidia"))
+    trust::work_dir("nvidia")
 }
 
 pub fn system_tool(name: &str) -> PathBuf {
     let mut buf = [0u16; 260];
     let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() { return PathBuf::new(); }
     PathBuf::from(String::from_utf16_lossy(&buf[..n])).join(name)
 }
 
@@ -332,8 +329,9 @@ pub fn is_ready(out: &Path, extras: &[&str], official: bool) -> bool {
 }
 
 fn validate_parts(out: &Path, extras: &[&str], official: bool) -> Result<(), String> {
-    for file in ["setup.exe", "setup.cfg", "Display.Driver/DisplayDriver.nvi"] {
-        if !out.join(file).is_file() {
+    for file in ["setup.exe", "setup.cfg", "Display.Driver/DisplayDriver.nvi", "NVI2"] {
+        crate::sys::safe_path(&out.join(file))?;
+        if file != "NVI2" && !out.join(file).is_file() {
             return Err(format!("Missing {file}"));
         }
     }
@@ -367,12 +365,18 @@ fn validate_parts(out: &Path, extras: &[&str], official: bool) -> Result<(), Str
 /// ticked. Returns the folder size in bytes.
 pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Result<u64, String> {
     use std::os::windows::process::CommandExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    crate::sys::safe_path(pkg)?;
+    let _locked = std::fs::OpenOptions::new().read(true).share_mode(1).open(pkg).map_err(|e| e.to_string())?;
     trust::require_signer(pkg, SIGNER)?;
-    let _ = std::fs::remove_file(ready_file(out));
-    if out.exists() {
+    if let Err(e) = std::fs::remove_file(ready_file(out)) {
+        if e.kind() != std::io::ErrorKind::NotFound { return Err(e.to_string()); }
+    }
+    if out.try_exists().map_err(|e| e.to_string())? {
+        crate::sys::safe_path(out)?;
         std::fs::remove_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
     }
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    std::fs::create_dir(out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut members: Vec<&str> = if official { vec![] } else { ALWAYS.to_vec() };
     for e in extras.iter().filter(|_| !official) {
         if OPTIONAL.iter().any(|c| c.dir == *e) {
@@ -403,7 +407,7 @@ pub fn prepare(pkg: &Path, out: &Path, extras: &[&str], official: bool) -> Resul
     }
     trust::require_signer(&out.join("setup.exe"), SIGNER)?;
     std::fs::write(ready_file(out), parts(extras, official)).map_err(|e| e.to_string())?;
-    Ok(dir_size(out))
+    Ok(crate::debloat::dir_size(out))
 }
 
 /// The installer's own settings file has two NVIDIA links: ads shown while installing, and a report
@@ -431,23 +435,35 @@ fn without_ads(text: &str) -> String {
     out
 }
 
-fn dir_size(p: &Path) -> u64 {
-    std::fs::read_dir(p)
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| match e.file_type() {
-                    Ok(t) if t.is_dir() => dir_size(&e.path()),
-                    _ => e.metadata().map(|m| m.len()).unwrap_or(0),
-                })
-                .sum()
-        })
-        .unwrap_or(0)
+// Installer jobs and Inspector temporary files share the work folder with downloads.
+fn cache_entry(name: &str, directory: bool) -> bool {
+    if directory {
+        return ["-optimized", "-official"].iter()
+            .any(|s| name.strip_suffix(s).is_some_and(valid_version));
+    }
+    name.strip_suffix(".ok").is_some_and(|n| cache_entry(n, true))
+        || name.strip_suffix(".exe").is_some_and(valid_version)
+        || name.strip_suffix(".part").is_some_and(|n| valid_version(n)
+            || n.rsplit_once('.').is_some_and(|(v, pid)| valid_version(v) && pid.parse::<u32>().is_ok()))
 }
 
-/// Delete everything downloaded and prepared.
+fn cache_files(root: &Path) -> Result<Vec<PathBuf>, String> {
+    crate::sys::safe_path(root)?;
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+        let e = e.map_err(|e| e.to_string())?;
+        let m = e.metadata().map_err(|e| e.to_string())?;
+        if !crate::cleanup::is_link(&m) && cache_entry(&e.file_name().to_string_lossy(), m.is_dir()) {
+            files.push(e.path());
+        }
+    }
+    Ok(files)
+}
+
 pub fn cleanup(root: &Path) -> Result<(), String> {
-    for e in std::fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
-        let p = e.path();
+    let _lock = crate::nv_job::lock_idle(root)?;
+    for p in cache_files(root)? {
+        crate::sys::safe_path(&p)?;
         let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
         r.map_err(|err| format!("{}: {err}", p.display()))?;
     }
@@ -455,7 +471,19 @@ pub fn cleanup(root: &Path) -> Result<(), String> {
 }
 
 pub fn used_bytes(root: &Path) -> u64 {
-    dir_size(root)
+    cache_files(root).unwrap_or_default().iter().map(|p| {
+        if p.is_dir() { crate::debloat::dir_size(p) } else { p.metadata().map_or(0, |m| m.len()) }
+    }).sum()
+}
+
+#[test]
+fn download_cleanup_excludes_jobs_and_foreign_files() {
+    assert!(cache_entry("617.42-optimized", true));
+    assert!(cache_entry("617.42-official.ok", false));
+    assert!(cache_entry("617.42.exe", false));
+    for n in ["job.json", "job.tmp", "npi-123", "my.exe", "617.42-optimized.bak", "617.42-myfiles.ok"] {
+        assert!(!cache_entry(n, false) && !cache_entry(n, true));
+    }
 }
 
 #[cfg(test)]
@@ -501,8 +529,8 @@ mod tests {
     /// "Ready" means finished and with the ticked parts, not just "setup.exe is there".
     #[test]
     fn ready_matches_choice() {
-        let root = std::env::temp_dir().join("ferrotune-ready-test");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = std::env::temp_dir().join(format!("ferrotune-ready-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
         let out = prepared_dir(&root, "617.42", false);
         std::fs::create_dir_all(&out).unwrap();
         std::fs::write(out.join("setup.exe"), b"x").unwrap();

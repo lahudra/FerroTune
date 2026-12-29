@@ -11,7 +11,7 @@
 use crate::autoaffinity::{self, Core};
 use crate::reg::{self, Hive, Value};
 use crate::sys::l;
-use crate::tweaks::{self, Category, Journal, Level, RegOp, Restart, Tweak};
+use crate::tweaks::{self, Journal, RegOp, Tweak};
 
 pub const ID: &str = "cpu_reserve";
 const KERNEL: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel";
@@ -84,38 +84,17 @@ fn pinned() -> u64 {
     crate::irq::devices().iter().map(|d| d.settings.cpus).filter(|m| m.count_ones() <= 4).fold(0, |a, m| a | m)
 }
 
-fn groups() -> u16 {
+pub(crate) fn groups() -> u16 {
     unsafe { windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount() }
 }
 
 fn tweak_at(hive: Hive, path: &str, mask: u64) -> Tweak {
-    Tweak {
-        id: ID.into(),
-        category: Category::System,
-        level: Level::Advanced,
-        common: false,
-        oneclick: false,
-        restart: Restart::Reboot,
-        requires: vec![],
-        tags: vec![],
-        title_en: "Cores closed to programs".into(),
-        title_ru: "Ядра, закрытые от программ".into(),
-        desc_en: String::new(),
-        desc_ru: String::new(),
-        reg: vec![RegOp {
-            hive,
-            path: path.into(),
-            name: VALUE.into(),
-            value: Some(Value::Binary(mask.to_le_bytes().to_vec())),
-            undo: None,
-            extra: false,
-            absent_ok: false,
-            same_as: Vec::new(),
-        }],
-        svc: vec![],
-        special: None,
-        with: Vec::new(),
-    }
+    let mut t = tweaks::dyn_tweak(ID, "Cores closed to programs", vec![RegOp {
+        hive, path: path.into(), name: VALUE.into(), value: Some(Value::Binary(mask.to_le_bytes().to_vec())),
+        undo: None, extra: false, absent_ok: false, same_as: Vec::new(),
+    }]);
+    t.title_ru = "Ядра, закрытые от программ".into();
+    t
 }
 
 /// For "undo everything" and friends: the target value does not matter there.
@@ -193,17 +172,21 @@ pub fn set_by_hand(cores: &[Core], mask: u64) -> Result<(), String> {
     if mask == 0 { release().map(|_| ()) } else { apply(mask) }
 }
 
-pub fn apply(mask: u64) -> Result<(), String> {
-    if mask == 0 {
-        return Err("empty mask".into());
-    }
-    tweaks::apply(&tweak_at(Hive::Hklm, KERNEL, mask), &Journal::default())
+fn apply(mask: u64) -> Result<(), String> {
+    tweaks::apply_batch(&[validated(mask)?], tweaks::Batch::Manual, &Journal::default())
+}
+
+pub(crate) fn validated(mask: u64) -> Result<Tweak, String> {
+    if mask == 0 { return Err("empty mask".into()); }
+    let reason = problem(&autoaffinity::topology(), mask);
+    if !reason.is_empty() { return Err(reason); }
+    Ok(tweak_at(Hive::Hklm, KERNEL, mask))
 }
 
 /// Give the core back to the programs. True if there was something to undo (ours only).
 pub fn release() -> Result<bool, String> {
     let j = Journal::default();
-    if !ours(&j) {
+    if !j.checked_has(ID)? {
         return Ok(false);
     }
     tweaks::undo(&tweak(), &j).map(|_| true)

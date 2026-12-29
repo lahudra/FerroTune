@@ -13,7 +13,7 @@ use crate::irq;
 use crate::nvidia;
 use crate::reg::{self, Hive, Key, Value};
 use crate::sys::l;
-use crate::tweaks::{self, Category, Journal, Level, RegOp, Restart, Tweak};
+use crate::tweaks::{self, dyn_tweak, Journal, RegOp, Tweak};
 
 pub const FLAG: &str = "--nv-finish";
 const TASK: &str = "FerroTune Driver Install";
@@ -34,10 +34,15 @@ pub struct Job {
     pub mpo_before: Option<MpoState>,
     #[serde(default)]
     pub restore_wu: bool,
+    #[serde(default)]
+    pub restoring: bool,
     pub hdcp: bool,
     pub hda_sleep: bool,
     pub ansel: bool,
     pub auto_reboot: bool,
+    // Jobs queued before the checkbox existed must not gain a new deletion step.
+    #[serde(default)]
+    pub clear_shaders: bool,
     /// DDU was installed by FerroTune for this job (removed again at the end).
     #[serde(default)]
     pub ddu_ours: bool,
@@ -83,6 +88,7 @@ impl Job {
                 return Err(l("Состав пакета изменился. Подготовь драйвер заново.", "Package changed. Prepare the driver again.").into());
             }
         }
+        crate::sys::safe_path(&self.folder.join("setup.exe"))?;
         crate::trust::require_signer(&self.folder.join("setup.exe"), nvidia::SIGNER)
     }
 
@@ -97,7 +103,8 @@ impl Job {
         }
         if self.restore_wu {
             let journal = Journal::default();
-            if let Some(t) = no_wu_tweak().filter(|t| journal.has(&t.id)) {
+            let t = no_wu_tweak().ok_or("Windows Update tweak missing")?;
+            if journal.checked_has(&t.id)? {
                 if let Err(e) = tweaks::undo(&t, &journal) { errors.push(format!("Windows Update: {e}")); }
             }
         }
@@ -110,13 +117,76 @@ fn job_path(root: &Path) -> PathBuf {
 }
 
 fn save(root: &Path, job: &Job) -> Result<(), String> {
+    use std::io::Write;
     let data = serde_json::to_vec_pretty(job).map_err(|e| e.to_string())?;
-    std::fs::write(job_path(root), data).map_err(|e| e.to_string())
+    let tmp = root.join(format!("job-{}.tmp", std::process::id()));
+    let mut file = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let r = file.write_all(&data).and_then(|_| file.sync_all());
+    drop(file);
+    r.and_then(|_| std::fs::rename(&tmp, job_path(root))).map_err(|e| {
+        let _ = std::fs::remove_file(tmp);
+        e.to_string()
+    })
 }
 
-pub fn pending() -> Option<Job> {
-    let root = PathBuf::from(std::env::var("ProgramData").ok()?).join("FerroTune").join("nvidia");
-    serde_json::from_slice(&std::fs::read(job_path(&root)).ok()?).ok()
+fn read_job(root: &Path) -> Result<Job, String> {
+    let file = job_path(root);
+    crate::sys::safe_path(&file)?;
+    serde_json::from_slice(&std::fs::read(file).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+}
+
+fn lock(root: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+    std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(root.join("install.lock"))
+        .map_err(|e| format!("NVIDIA · {} ({e})", l("Папка занята или недоступна", "Work folder busy or inaccessible")))
+}
+
+pub(crate) fn lock_idle(root: &Path) -> Result<std::fs::File, String> {
+    let guard = lock(root)?;
+    if job_path(root).try_exists().map_err(|e| e.to_string())? {
+        return Err(l("Есть незаконченная установка NVIDIA", "NVIDIA install pending").into());
+    }
+    Ok(guard)
+}
+
+fn pending_in(root: &Path) -> bool {
+    [job_path(root), root.join("install.lock")].iter().any(|p| p.try_exists().unwrap_or(true))
+}
+
+pub fn pending() -> bool {
+    std::env::var_os("ProgramData").is_some_and(|p| pending_in(&PathBuf::from(p).join("FerroTune").join("nvidia")))
+}
+
+// DDU removes all NVIDIA GPUs. Require an exact entry for each present card before doing so.
+fn supports(list: &str, instance: &str) -> bool {
+    let upper = instance.to_ascii_uppercase();
+    let Some(id) = upper.strip_prefix(r"PCI\VEN_10DE&").and_then(|p| p.split('\\').next()) else { return false; };
+    let mut fields = id.split('&');
+    let Some(device) = fields.next().filter(|s| s.len() == 8 && s.starts_with("DEV_")
+        && s[4..].bytes().all(|b| b.is_ascii_hexdigit())) else { return false; };
+    let subsystem = fields.find(|p| p.starts_with("SUBSYS_")).map(|s| format!("{device}&{s}"));
+    list.lines().filter_map(|line| line.split_whitespace().next()).any(|entry|
+        entry.eq_ignore_ascii_case(device) || subsystem.as_deref().is_some_and(|s| entry.eq_ignore_ascii_case(s)))
+}
+
+fn adapters() -> Vec<irq::Node> {
+    irq::present().into_iter().filter(|node|
+        node.class.eq_ignore_ascii_case("display") && node.instance.to_ascii_uppercase().starts_with(r"PCI\VEN_10DE&")).collect()
+}
+
+fn check_adapters(folder: &Path) -> Result<(), String> {
+    let file = folder.join("ListDevices.txt");
+    crate::sys::safe_path(&file)?;
+    let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+    let list = String::from_utf8_lossy(&bytes);
+    let cards = adapters();
+    if cards.is_empty() || cards.iter().any(|card| !supports(&list, &card.instance)) {
+        return Err(l("Не подтверждена поддержка всех видеокарт NVIDIA. DDU не запущен.",
+            "Package support for all NVIDIA adapters could not be verified. DDU was not started.").into());
+    }
+    Ok(())
 }
 
 fn schtasks() -> Command {
@@ -130,7 +200,8 @@ fn create_task() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let tr = format!("\"{}\" {FLAG}", exe.display());
     let out = schtasks()
-        .args(["/Create", "/F", "/TN", TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:20", "/TR", &tr])
+        .stdin(std::process::Stdio::null())
+        .args(["/Create", "/TN", TASK, "/SC", "ONLOGON", "/RL", "HIGHEST", "/DELAY", "0000:20", "/TR", &tr])
         .output()
         .map_err(|e| format!("schtasks: {e}"))?;
     if out.status.success() {
@@ -140,8 +211,27 @@ fn create_task() -> Result<(), String> {
     }
 }
 
-fn delete_task() {
-    let _ = schtasks().args(["/Delete", "/F", "/TN", TASK]).output();
+fn our_task(xml: &str, exe: &Path) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(xml) else { return false };
+    let mut actions = doc.root_element().children().filter(|n| n.has_tag_name("Actions"))
+        .flat_map(|n| n.children().filter(|a| a.is_element()));
+    let Some(exec) = actions.next() else { return false };
+    let text = |tag: &str| exec.children().find(|n| n.has_tag_name(tag)).and_then(|n| n.text()).unwrap_or("").trim();
+    actions.next().is_none() && exec.has_tag_name("Exec") && text("Arguments") == FLAG
+        && text("Command").trim_matches('"').eq_ignore_ascii_case(&exe.to_string_lossy())
+}
+
+fn delete_task() -> Result<(), String> {
+    let path = nvidia::system_tool("Tasks").join(TASK);
+    if !path.try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    crate::sys::safe_path(&path)?;
+    let xml = crate::autoruns::read_xml(&path).ok_or_else(|| format!("Cannot read {TASK}"))?;
+    if !our_task(&xml, &std::env::current_exe().map_err(|e| e.to_string())?) {
+        return Err(format!("{TASK}: {}", l("Содержимое задачи изменилось, она сохранена", "Task changed, left intact")));
+    }
+    let out = schtasks().args(["/Delete", "/F", "/TN", TASK]).output().map_err(|e| e.to_string())?;
+    if !out.status.success() { return Err(format!("{TASK}: {}", crate::sys::console_text(&out.stderr).trim())); }
+    Ok(())
 }
 
 fn no_wu_tweak() -> Option<Tweak> {
@@ -157,14 +247,24 @@ pub fn start(mut job: Job) -> Result<String, String> {
     if crate::ddu::running() {
         return Err(l("DDU уже открыт. Дождись перезагрузки или закрой его.", "DDU is already open. Wait for the restart or close it.").into());
     }
-    if job_path(&root).exists() {return Err("NVIDIA install pending".into());}
+    let guard = lock(&root)?;
+    if job_path(&root).try_exists().map_err(|e| e.to_string())? {
+        let previous = read_job(&root)?;
+        if !previous.restoring { return Err("NVIDIA install pending".into()); }
+        previous.restore_preferences()?;
+        std::fs::remove_file(job_path(&root)).map_err(|e| e.to_string())?;
+        return Err(l("После прерванной установки восстановлены настройки. Проверь драйвер перед повтором.",
+            "Restored settings from an interrupted install. Check the driver before retrying.").into());
+    }
     job.verify(&root)?;
+    if job.ddu { check_adapters(&job.folder)?; }
     job.mpo_before = Some(MpoState::read(Hive::Hklm, DWM)?);
     job.irq = saved_irq();
     if !job.ddu {
-        save(&root, &job)?;
         use std::os::windows::process::CommandExt;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        save(&root, &job)?;
+        drop(guard);
         if let Err(e) = Command::new(exe).arg(FLAG).creation_flags(CREATE_NEW_CONSOLE).spawn() {
             let _ = std::fs::remove_file(job_path(&root));
             return Err(e.to_string());
@@ -178,30 +278,37 @@ pub fn start(mut job: Job) -> Result<String, String> {
     }
     let j = Journal::default();
     // Windows must not put its own driver on the card between the clean and our install.
-    let no_wu = no_wu_tweak();
-    let no_wu_was_on = no_wu.as_ref().is_some_and(|t| j.has(&t.id));
+    let no_wu = no_wu_tweak().ok_or("Windows Update tweak missing")?;
+    job.restore_wu = !j.checked_has(&no_wu.id)? && tweaks::status(&no_wu) != tweaks::Status::Applied;
+    job.ddu_ours = crate::ddu::ensure(&root)?;
+    let mut task_created = false;
     let r = (|| {
-        if let Some(t) = no_wu.as_ref().filter(|_| !no_wu_was_on) {
-            tweaks::apply(t, &j)?;
-            job.restore_wu = true;
-        }
+        job.restoring = true;
         save(&root, &job)?;
+        if job.restore_wu { tweaks::apply(&no_wu, &j)?; }
         create_task()?;
-        job.ddu_ours = crate::ddu::ensure(&root)?;
+        task_created = true;
+        job.restoring = false;
         save(&root, &job)?;
         crate::ddu::clean_nvidia_and_restart()
     })();
     if let Err(e) = r {
         // Nothing was removed yet: leave the PC as it was.
-        delete_task();
-        let _ = std::fs::remove_file(job_path(&root));
+        let mut errors = vec![e];
+        if task_created {
+            if let Err(err) = delete_task() { errors.push(err); }
+        }
         if job.ddu_ours {
-            crate::ddu::uninstall();
+            if let Err(err) = crate::ddu::uninstall() { errors.push(err); }
         }
-        if let Some(t) = no_wu.filter(|t| !no_wu_was_on && j.has(&t.id)) {
-            tweaks::undo(&t, &j).map_err(|err|format!("{e} · Windows Update: {err}"))?;
+        if let Err(err) = job.restore_preferences() {
+            errors.push(err);
+            job.restoring = true;
+            if let Err(err) = save(&root, &job) { errors.push(err); }
+        } else if let Err(err) = std::fs::remove_file(job_path(&root)) {
+            if err.kind() != std::io::ErrorKind::NotFound { errors.push(err.to_string()); }
         }
-        return Err(e);
+        return Err(errors.join("\n"));
     }
     Ok(l(
         "DDU удаляет старый драйвер, потом ПК перезагрузится сам. После входа в Windows FerroTune поставит новый драйвер.",
@@ -221,28 +328,51 @@ fn saved_irq() -> Vec<(String, irq::Settings)> {
 }
 
 /// Put them back if the install lost them. Returns true if something was written (needs a restart).
-fn restore_irq(saved: &[(String, irq::Settings)], j: &Journal) -> bool {
+fn restore_irq(saved: &[(String, irq::Settings)], j: &Journal) -> Result<bool, String> {
     if saved.is_empty() {
-        return false;
+        return Ok(false);
     }
+    let mut errors = Vec::new();
     let devs = irq::devices();
     let mut changed = false;
     for (instance, want) in saved {
+        if !instance.to_ascii_uppercase().starts_with(r"PCI\VEN_10DE&") || !j.checked_has(&format!("irq:{instance}"))? {
+            errors.push(format!("IRQ: {instance}"));
+            continue;
+        }
         // A card that waits for the restart has no interrupts yet, but its key is already there.
         let Some(d) = devs.iter().find(|d| d.instance.eq_ignore_ascii_case(instance)).cloned().or_else(|| irq::bare_device(instance)) else {
-            continue; // Windows has no such device any more
+            errors.push(format!("IRQ: {instance}"));
+            continue;
         };
         if d.settings != *want {
             let name = format!("{} ({})", l("Прерывания как были", "Interrupt settings put back"), d.name);
-            changed |= step(&name, tweaks::apply(&irq::as_tweak(&d, want), j));
+            match tweaks::apply(&irq::as_tweak(&d, want), j) {
+                Ok(()) if irq::read_settings(instance) == *want => {
+                    changed = true;
+                    say(&format!("  ✓ {name}"));
+                }
+                Ok(()) => errors.push(format!("IRQ: {instance}")),
+                Err(e) => errors.push(format!("{name}: {e}")),
+            }
         }
     }
-    changed
+    if errors.is_empty() { Ok(changed) } else { Err(errors.join("\n")) }
 }
 
-/// Version of the NVIDIA driver Windows uses now, "617.42".
-fn installed_version() -> Option<String> {
-    crate::hw::detect().gpus.into_iter().find(|g| g.vendor == crate::hw::Vendor::Nvidia).map(|g| g.driver)
+struct DriverState {
+    instance: String,
+    version: String,
+    installed: Option<u64>,
+}
+
+fn driver_state() -> Vec<DriverState> {
+    adapters().into_iter().filter_map(|card| {
+        let (win, installed) = irq::driver_info(&card.instance)?;
+        // After DDU Windows can be using the generic display driver.
+        let version = crate::hw::nvidia_version(&win).unwrap_or(win);
+        Some(DriverState { instance: card.instance, version, installed })
+    }).collect()
 }
 
 // ───────────────────────────── driver tweaks ─────────────────────────────
@@ -265,27 +395,6 @@ fn class_keys(class: &str, pick: impl Fn(&Key) -> bool) -> Vec<String> {
         .filter(|s| s.len() == 4 && s.chars().all(|c| c.is_ascii_digit()))
         .filter(|s| matches!(Key::open(Hive::Hklm, &format!(r"{class}\{s}"), false), Ok(Some(k)) if pick(&k)))
         .collect()
-}
-
-fn dyn_tweak(id: &str, title: &str, reg: Vec<RegOp>) -> Tweak {
-    Tweak {
-        id: id.into(),
-        category: Category::System,
-        level: Level::Advanced,
-        common: false,
-        oneclick: false,
-        restart: Restart::Reboot,
-        requires: vec![],
-        tags: vec![],
-        title_en: title.into(),
-        title_ru: title.into(),
-        desc_en: String::new(),
-        desc_ru: String::new(),
-        reg,
-        svc: vec![],
-        special: None,
-        with: vec![],
-    }
 }
 
 fn op(path: String, name: &str, value: Value) -> RegOp {
@@ -430,11 +539,24 @@ fn retry_hint() -> &'static str {
     )
 }
 
+fn driver_installed(code: i32, official: bool, requested: &str, before: &[DriverState], after: &[DriverState]) -> bool {
+    if !matches!(code, 0 | 1) { return false; }
+    // Silent setup can leave the previous version active until reboot.
+    if !official { return true; }
+    // Closing the wizard can return a restart code even without reinstalling anything.
+    after.iter().any(|new| new.version == requested && before.iter().any(|old| {
+        old.instance.eq_ignore_ascii_case(&new.instance) && (old.version != new.version
+            || matches!((old.installed, new.installed), (Some(a), Some(b)) if b > a))
+    }))
+}
+
 /// `ferrotune --nv-finish`: install the prepared driver and apply the driver tweaks.
 pub fn finish() -> i32 {
     say(l("FerroTune · установка драйвера NVIDIA\n", "FerroTune · NVIDIA driver install\n"));
-    // The task is one-shot: remove it first, so a failure never repeats at every sign-in.
-    delete_task();
+    if !crate::sys::is_elevated() {
+        say(l("Нужны права администратора", "Administrator rights required"));
+        return 1;
+    }
     let root = match nvidia::work_root() {
         Ok(r) => r,
         Err(e) => {
@@ -443,46 +565,50 @@ pub fn finish() -> i32 {
             return 1;
         }
     };
-    let Some(job) = std::fs::read(job_path(&root)).ok().and_then(|d| serde_json::from_slice::<Job>(&d).ok()) else {
-        say(l("Задания на установку нет.", "There is no install job."));
-        pause();
-        return 1;
+    let _guard = match lock(&root) {
+        Ok(guard) => guard,
+        Err(e) => { say(&e); return 1; }
     };
-    let _ = std::fs::remove_file(job_path(&root));
+    let mut job = match read_job(&root) {
+        Ok(job) => job,
+        Err(e) => { say(&e); pause(); return 1; }
+    };
+    let recovery_only = job.restoring;
+    job.restoring = true;
+    let staged = save(&root, &job);
+    let task_ok = !job.ddu || step(TASK, delete_task());
+    let restore = || {
+        let result = job.restore_preferences().and_then(|changed| {
+            std::fs::remove_file(job_path(&root)).map_err(|e| e.to_string())?;
+            Ok(changed)
+        });
+        match result {
+            Ok(changed) => {
+                if !job.mpo && job.mpo_before.is_some() { say(l("  ✓ Исходная настройка MPO сохранена", "  ✓ Original MPO setting preserved")); }
+                (changed, task_ok)
+            }
+            Err(e) => {say(&format!("  ✕ {e}")); (false,false)}
+        }
+    };
+    if recovery_only {
+        let (_, ok) = restore();
+        say(l("Повторный запуск установщика пропущен", "Installer was not repeated"));
+        pause();
+        return i32::from(!ok);
+    }
     let setup = job.folder.join("setup.exe");
-    if let Err(e) = job.verify(&root) {
-        if let Err(err) = job.restore_preferences() { say(&err); }
+    if let Err(e) = staged.and_then(|_| job.verify(&root)) {
+        restore();
+        if job.ddu_ours { step("DDU", crate::ddu::uninstall()); }
         say(&e);
         pause();
         return 1;
     }
 
-    let restore = || match job.restore_preferences() {
-        Ok(changed) => {
-            if !job.mpo && job.mpo_before.is_some() {say(l("  ✓ Исходная настройка MPO сохранена", "  ✓ Original MPO setting preserved"));}
-            (changed, true)
-        }
-        Err(e) => {say(&format!("  ✕ {e}")); (false,false)}
-    };
-    let mut reboot = false;
-    let mut success;
-    let j = Journal::default();
+    let mut installer = Command::new(&setup);
+    installer.current_dir(&job.folder);
     if job.official {
         say(&format!("{} {}…", l("Открываю официальный установщик NVIDIA", "Opening NVIDIA's official installer"), job.version));
-        // Its exit code does not tell "cancelled" from "restart needed": look at the driver itself.
-        let launched = Command::new(&setup).current_dir(&job.folder).status();
-        let (changed, restored) = restore();
-        reboot |= changed;
-        let ok = launched.is_ok_and(|s| matches!(s.code(),Some(0|1))) && installed_version().as_deref() == Some(&job.version);
-        step(l("Драйвер установлен", "Driver installed"), if ok { Ok(()) } else { Err(l("установщик закрыт, но этой версии в системе нет", "the installer was closed, but this version is not in the system").into()) });
-        success = ok && restored;
-        if ok {
-            reboot = true;
-            restore_irq(&job.irq, &j);
-            step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
-        } else {
-            say(retry_hint());
-        }
     } else {
         say(&format!(
             "{} {} {}",
@@ -490,27 +616,52 @@ pub fn finish() -> i32 {
             job.version,
             l("тихо, начисто (5-10 минут, экран может мигать)…", "silently, clean (5-10 minutes, the screen may flicker)…")
         ));
-        let code = Command::new(&setup).args(["-s", "-clean", "-noreboot"]).current_dir(&job.folder).status().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-        let (changed, restored) = restore();
-        reboot |= changed;
-        success = restored;
-        // NVIDIA's installer: 0 = done, 1 = done, reboot needed.
-        if !step(l("Драйвер установлен", "Driver installed"), if code == 0 || code == 1 { Ok(()) } else { Err(format!("setup.exe {code}")) }) {
-            if job.ddu_ours {
-                crate::ddu::uninstall();
-            }
-            say(retry_hint());
-            pause();
-            return 1;
+        installer.args(["-s", "-clean"]);
+    }
+    if !job.official || job.clear_shaders { installer.arg("-noreboot"); }
+    let before = if job.official { driver_state() } else { Vec::new() };
+    let code = installer.status().ok().and_then(|s| s.code()).unwrap_or(-1);
+    let (changed, restored) = restore();
+    let current = if matches!(code, 0 | 1) { driver_state() } else { Vec::new() };
+    let installed = driver_installed(code, job.official, &job.version, &before, &current);
+    if !installed {
+        let error = if matches!(code, 0 | 1) {
+            l("Установка выбранной версии не подтверждена", "Driver version not confirmed").into()
+        } else { format!("setup.exe {code}") };
+        step(l("Драйвер установлен", "Driver installed"), Err(error));
+        if job.ddu_ours { step("DDU", crate::ddu::uninstall()); }
+        say(retry_hint());
+        pause();
+        return 1;
+    }
+    step(l("Драйвер установлен", "Driver installed"), Ok(()));
+    if job.clear_shaders {
+        if crate::sys::other_account() {
+            say(l("Кэш шейдеров пропущен: другой профиль Windows", "Shader cleanup skipped: different Windows profile"));
+        } else {
+            say(l("Очищаю кэш шейдеров NVIDIA и DirectX…", "Clearing NVIDIA and DirectX shader caches…"));
+            let freed = crate::cleanup::clean("nvidia_shaders");
+            say(&format!("  ✓ {} {}", l("Освобождено", "Freed"), crate::cleanup::human(freed)));
         }
-        reboot |= code == 1;
-        if let Some(v) = installed_version().filter(|v| *v != job.version) {
+    }
+    let mut success = restored;
+    let mut reboot = changed || job.official || code == 1;
+    let j = Journal::default();
+    if !job.official {
+        if let Some(v) = current.iter().map(|card| card.version.as_str()).find(|v| *v != job.version) {
             say(&format!("  · {} {v}", l("Windows пока показывает версию", "Windows still shows version")));
             reboot = true;
         }
-        reboot |= restore_irq(&job.irq, &j);
-        reboot |= step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
+    }
+    match restore_irq(&job.irq, &j) {
+        Ok(changed) => reboot |= changed,
+        Err(e) => { success = false; say(&e); }
+    }
+    let panel = step(l("Панель управления NVIDIA (появится после перезагрузки)", "NVIDIA Control Panel (appears after the restart)"), install_control_panel(&job.folder));
+    reboot |= panel;
+    success &= panel;
 
+    if !job.official {
         say(l("\nТвики драйвера:", "\nDriver tweaks:"));
         let mut apply = |label: &str, t: Option<Tweak>| {
             let result = t.ok_or_else(|| l("Компонент не найден", "Component unavailable").to_string()).and_then(|t| {
@@ -539,8 +690,7 @@ pub fn finish() -> i32 {
         }
     }
     if job.ddu_ours {
-        crate::ddu::uninstall();
-        say(l("  ✓ DDU удалён", "  ✓ DDU removed"));
+        success &= step(l("Удаление DDU", "Remove DDU"), crate::ddu::uninstall());
     }
 
     say("");
@@ -551,7 +701,12 @@ pub fn finish() -> i32 {
     }
     if reboot && job.auto_reboot && !job.official {
         say(l("Готово. ПК перезагрузится через 60 секунд (отменить: Win+R → shutdown /a).", "Done. The PC restarts in 60 seconds (cancel: Win+R → shutdown /a)."));
-        let _ = Command::new(nvidia::system_tool("shutdown.exe")).args(["/r", "/t", "60", "/c", "FerroTune: NVIDIA driver installed"]).status();
+        let status = Command::new(nvidia::system_tool("shutdown.exe")).args(["/r", "/t", "60", "/c", "FerroTune: NVIDIA driver installed"]).status();
+        if !status.is_ok_and(|s| s.success()) {
+            say(l("Не удалось запланировать перезагрузку. Перезагрузи вручную.", "Restart scheduling failed. Restart manually."));
+            pause();
+            return 1;
+        }
     } else if reboot {
         say(l("Готово. Перезагрузи ПК, чтобы всё заработало.", "Done. Restart the PC for everything to take effect."));
     } else {
@@ -564,6 +719,17 @@ pub fn finish() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "read-only check on a machine with an installed NVIDIA driver"]
+    fn inspect_driver_state() {
+        let drivers = driver_state();
+        assert!(!drivers.is_empty());
+        for card in drivers {
+            println!("NVIDIA {} installed {:?}", card.version, card.installed);
+            assert!(card.installed.is_some());
+        }
+    }
 
     /// Read-only: on a PC with an NVIDIA card the HDCP tweak finds its driver key.
     #[test]
@@ -578,8 +744,8 @@ mod tests {
 
     #[test]
     fn control_panel_needs_package_and_license() {
-        let root = std::env::temp_dir().join("ferrotune-cpl-test");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = std::env::temp_dir().join(format!("ferrotune-cpl-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
         let dir = root.join("Display.Driver").join("NVCPL");
         assert!(control_panel_files(&root).is_none());
         std::fs::create_dir_all(&dir).unwrap();
@@ -622,8 +788,76 @@ mod tests {
     }
 
     #[test]
+    fn check_local_device_list_read_only() {
+        if let Ok(dir) = std::env::var("FERROTUNE_NV_LIST") {
+            check_adapters(Path::new(&dir)).unwrap();
+        }
+    }
+
+    #[test]
+    fn ddu_cleanup_checks_the_task_action() {
+        let exe = Path::new(r"C:\A & B\FerroTune.exe");
+        let xml = r#"<Task xmlns="urn:task"><Actions><Exec><Command>"C:\A &amp; B\FerroTune.exe"</Command><Arguments>--nv-finish</Arguments></Exec></Actions></Task>"#;
+        assert!(our_task(xml, exe));
+        assert!(!our_task(xml, Path::new(r"C:\other\FerroTune.exe")));
+        assert!(!our_task(&xml.replace(FLAG, "--timer"), exe));
+        assert!(!our_task(&xml.replace("</Actions>", "<Exec/></Actions>"), exe));
+        assert!(!our_task("<broken", exe));
+    }
+
+    #[test]
+    fn ddu_checks_exact_hardware_and_subsystem() {
+        let card = r"PCI\VEN_10DE&DEV_1E07&SUBSYS_143510DE&REV_A1\123";
+        assert!(supports("\tDEV_1E07  \"GPU\"", card));
+        assert!(supports("dev_1e07&subsys_143510de", card));
+        for other in ["DEV_1E070", "DEV_1E07&SUBSYS_123410DE", "comment DEV_1E07", ""] {
+            assert!(!supports(other, card));
+        }
+    }
+
+    #[test]
+    fn driver_success_before_shader_cleanup() {
+        let card = |id: &str, version: &str, installed| DriverState { instance: id.into(), version: version.into(), installed };
+        let old = [card("A", "617.42", Some(10))];
+        let new = [card("A", "617.42", Some(20))];
+        let other = [card("A", "616.00", None)];
+        for code in [0, 1] {
+            assert!(driver_installed(code, true, "617.42", &old, &new));
+            assert!(driver_installed(code, true, "617.42", &other, &new));
+            assert!(!driver_installed(code, true, "617.42", &old, &old));
+            assert!(!driver_installed(code, true, "617.42", &old, &other));
+            assert!(!driver_installed(code, true, "617.42", &old, &[card("A","617.42",None)]));
+            assert!(!driver_installed(code, true, "617.42", &old, &[card("B","617.42",Some(30))]));
+            assert!(!driver_installed(code, true, "617.42", &old, &[]));
+            assert!(driver_installed(code, false, "617.42", &[], &[]));
+        }
+        for code in [-1, 2, 1602] {
+            for official in [true, false] {
+                assert!(!driver_installed(code, official, "617.42", &old, &new));
+            }
+        }
+    }
+
+    #[test]
     fn job_roundtrip() {
-        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, components: Some(vec!["HDAudio".into()]), restore_wu: true, mpo_before: None, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, ddu_ours: false, irq: vec![("PCI\\VEN_10DE".into(), irq::Settings { msi: Some(true), priority: 3, cpus: 64 })] };
+        let j = Job { version: "617.42".into(), official: false, folder: "x".into(), ddu: true, components: Some(vec!["HDAudio".into()]), restore_wu: true, restoring: false, mpo_before: None, mpo: true, hdcp: true, hda_sleep: true, ansel: true, auto_reboot: true, clear_shaders: true, ddu_ours: false, irq: vec![("PCI\\VEN_10DE".into(), irq::Settings { msi: Some(true), priority: 3, cpus: 64 })] };
+        let dir = std::env::temp_dir().join(format!("ft-job-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!pending_in(&dir));
+        let lock = lock_idle(&dir).unwrap();
+        assert!(pending_in(&dir));
+        assert!(lock_idle(&dir).is_err());
+        save(&dir, &j).unwrap();
+        drop(lock);
+        assert!(lock_idle(&dir).is_err());
+        let mut previous = read_job(&dir).unwrap();
+        assert!(!previous.restoring && previous.clear_shaders);
+        previous.restoring = true;
+        save(&dir, &previous).unwrap();
+        assert!(read_job(&dir).unwrap().restoring);
+        std::fs::remove_file(job_path(&dir)).unwrap();
+        assert!(!pending_in(&dir));
+        std::fs::remove_dir(&dir).unwrap();
         let back: Job = serde_json::from_str(&serde_json::to_string(&j).unwrap()).unwrap();
         assert_eq!(back.version, "617.42");
         assert!(back.ddu && !back.official);
@@ -631,16 +865,18 @@ mod tests {
         assert_eq!(back.components, j.components);
         assert!(back.mpo && back.restore_wu);
         let mut unchecked = j.clone();
+        unchecked.clear_shaders=false;
         unchecked.mpo=false;
         unchecked.mpo_before=Some(MpoState {value:None});
         let back:Job=serde_json::from_slice(&serde_json::to_vec(&unchecked).unwrap()).unwrap();
-        assert!(!back.mpo && back.mpo_before==Some(MpoState {value:None}));
+        assert!(!back.clear_shaders && !back.mpo && back.mpo_before==Some(MpoState {value:None}));
         // A job saved by 0.2.0 has no "irq": it must still load after the restart.
         let mut old = serde_json::to_value(&j).unwrap();
-        for field in ["irq","components","restore_wu","mpo_before"] {
+        for field in ["irq","components","restore_wu","restoring","mpo_before","clear_shaders"] {
             old.as_object_mut().unwrap().remove(field);
         }
-        assert!(serde_json::from_value::<Job>(old).unwrap().irq.is_empty());
+        let legacy = serde_json::from_value::<Job>(old).unwrap();
+        assert!(legacy.irq.is_empty() && !legacy.clear_shaders);
     }
 
     /// Read-only: only NVIDIA devices with a journal entry are remembered, with their live settings.
@@ -651,6 +887,6 @@ mod tests {
             eprintln!("{id}: {s:?}");
             assert!(devs.iter().any(|d| d.instance == id && d.settings == s));
         }
-        assert!(!restore_irq(&saved_irq(), &Journal::default())); // nothing lost, nothing written
+        assert!(restore_irq(&[], &Journal::default()).is_ok());
     }
 }

@@ -82,6 +82,7 @@ fn newest_point_hours() -> Result<Option<f64>, String> {
     Ok(points
         .iter()
         .filter_map(|p| parse_wmi_time(&p.creation_time))
+        .filter(|&stamp| stamp <= now)
         .max()
         .map(|t| (now - t).max(0) as f64 / 3600.0))
 }
@@ -91,10 +92,19 @@ fn parse_wmi_time(s: &str) -> Option<i64> {
     let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
     let (y, mo, d) = (num(0..4)?, num(4..6)?, num(6..8)?);
     let (h, mi, sec) = (num(8..10)?, num(10..12)?, num(12..14)?);
+    if s.len() != 25 || s.get(14..15) != Some(".") || !(1..=12).contains(&mo) || !(0..24).contains(&h)
+        || !(0..60).contains(&mi) || !(0..60).contains(&sec) { return None; }
+    let last = match mo {
+        4 | 6 | 9 | 11 => 30,
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    };
+    if !(1..=last).contains(&d) { return None; }
     let offset_min = match s.get(21..22) {
-        Some("+") => num(22..25).unwrap_or(0),
-        Some("-") => -num(22..25).unwrap_or(0),
-        _ => 0,
+        Some("+") => num(22..25)?,
+        Some("-") => -num(22..25)?,
+        _ => return None,
     };
     // Days since 1970-01-01 (Howard Hinnant's days_from_civil).
     let y2 = if mo <= 2 { y - 1 } else { y };
@@ -113,16 +123,32 @@ pub fn create_now() -> Result<(), String> {
     }
     // Windows silently skips a new point if another was made in the last 24 h.
     // The user asked for one, so lift that limit for this one call and put the old setting back.
-    let old = reg::read(Hive::Hklm, SR_KEY, FREQ);
-    let _ = reg::write(Hive::Hklm, SR_KEY, FREQ, Some(&Value::Dword(0)));
-    let r = create(l("FerroTune: перед изменениями", "FerroTune: before changes"));
-    let _ = reg::write(Hive::Hklm, SR_KEY, FREQ, old.as_ref());
-    r
+    let _lock = crate::sys::exclusive(r"Global\FerroTune-RestorePoint")?;
+    with_frequency(Hive::Hklm, SR_KEY, r"SOFTWARE\FerroTune", || create(l("FerroTune: перед изменениями", "FerroTune: before changes")))
+}
+
+fn with_frequency(hive: Hive, path: &str, journal: &str, make: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use crate::tweaks::write_checked;
+    const BACKUP: &str = "RestorePointFrequencyBefore";
+    let current = reg::read_exact(hive, path, FREQ)?;
+    let temporary = Value::Dword(0);
+    let old = match reg::read_exact(hive, journal, BACKUP)? {
+        Some(Value::Sz(saved)) if current.as_ref() == Some(&temporary) => serde_json::from_str(&saved).map_err(|e| e.to_string())?,
+        _ => current,
+    };
+    let backup = Value::Sz(serde_json::to_string(&old).map_err(|e| e.to_string())?);
+    write_checked(hive, journal, BACKUP, Some(&backup))?;
+    let result = write_checked(hive, path, FREQ, Some(&temporary)).and_then(|_| make());
+    if reg::read_exact(hive, path, FREQ)?.as_ref() == Some(&temporary) {
+        write_checked(hive, path, FREQ, old.as_ref()).map_err(|e| format!("{FREQ}: {e}"))?;
+    }
+    write_checked(hive, journal, BACKUP, None)?;
+    result
 }
 
 /// Open the Windows "System Protection" dialog, where the user turns protection on themselves.
 pub fn open_settings() {
-    let _ = std::process::Command::new("SystemPropertiesProtection.exe").spawn();
+    let _ = std::process::Command::new(crate::nvidia::system_tool("SystemPropertiesProtection.exe")).spawn();
 }
 
 fn off_message() -> String {
@@ -154,7 +180,9 @@ fn create(desc: &str) -> Result<(), String> {
     }
     info.dwEventType = END_SYSTEM_CHANGE;
     info.llSequenceNumber = st.llSequenceNumber;
-    unsafe { SRSetRestorePointW(&info, &mut st) };
+    let ok = unsafe { SRSetRestorePointW(&info, &mut st) };
+    let status = st.nStatus;
+    if ok == 0 || status != ERROR_SUCCESS { return Err(format!("SRSetRestorePoint (end): {status}")); }
     Ok(())
 }
 
@@ -169,6 +197,27 @@ mod tests {
         // 03:00 at UTC+180 is 00:00 UTC.
         assert_eq!(parse_wmi_time("19700101030000.000000+180"), Some(0));
         assert_eq!(parse_wmi_time("garbage"), None);
+        assert_eq!(parse_wmi_time("20250229010000.000000+000"), None);
+        assert_eq!(parse_wmi_time("20240301120000.000000+***"), None);
+        assert!(parse_wmi_time("20240229010000.000000-060").is_some());
+    }
+
+    #[test]
+    fn frequency_restores_missing_existing_and_interrupted_values_on_failure() {
+        let h = Hive::Hkcu;
+        let path = &format!(r"Software\FerroTune\RestoreTest-{}", std::process::id());
+        for old in [None, Some(Value::Dword(60)), Some(Value::Dword(0))] {
+            reg::write(h, path, FREQ, old.as_ref()).unwrap();
+            assert!(with_frequency(h, path, path, || {
+                assert_eq!(reg::read_exact(h, path, FREQ)?, Some(Value::Dword(0)));
+                Err("denied".into())
+            }).is_err());
+            assert_eq!(reg::read_exact(h, path, FREQ).unwrap(), old);
+        }
+        reg::write(h, path, "RestorePointFrequencyBefore", Some(&Value::Sz("null".into()))).unwrap();
+        with_frequency(h, path, path, || Ok(())).unwrap();
+        assert_eq!(reg::read_exact(h, path, FREQ).unwrap(), None);
+        reg::delete_key_if_empty(h, path).unwrap();
     }
 
     #[test]

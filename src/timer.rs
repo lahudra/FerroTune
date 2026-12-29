@@ -5,7 +5,7 @@
 //! `kernel\GlobalTimerResolutionRequests = 1`: the `timer_res` tweak sets that and the
 //! autostart entry; this file is the process itself.
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND};
 use windows_sys::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE};
 
 use crate::sys::wide;
@@ -42,59 +42,104 @@ pub fn run() -> i32 {
     unsafe {
         let m = wide(MUTEX);
         let mutex = CreateMutexW(std::ptr::null(), 1, m.as_ptr());
-        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
-            return 0; // already running
+        if mutex.is_null() { return 1; }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            return 0;
         }
-        let e = wide(STOP);
-        let stop = CreateEventW(std::ptr::null(), 1, 0, e.as_ptr());
         let mut cur = 0u32;
         if NtSetTimerResolution(TARGET, 1, &mut cur) < 0 {
+            CloseHandle(mutex);
             return 1;
         }
-        if !stop.is_null() {
-            WaitForSingleObject(stop, INFINITE);
-            CloseHandle(stop);
-        } else {
-            loop {
-                std::thread::park();
-            }
+        // The event doubles as a ready signal. Publish it only after the request succeeded.
+        let stop = CreateEventW(std::ptr::null(), 1, 0, wide(STOP).as_ptr());
+        if stop.is_null() {
+            NtSetTimerResolution(TARGET, 0, &mut cur);
+            CloseHandle(mutex);
+            return 1;
         }
+        WaitForSingleObject(stop, INFINITE);
+        CloseHandle(stop);
         NtSetTimerResolution(TARGET, 0, &mut cur);
         CloseHandle(mutex);
     }
     0
 }
 
-pub fn spawn() -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).arg(FLAG).creation_flags(0x0800_0000 | 0x0000_0008).spawn().map(|_| ()).map_err(|e| e.to_string())
+fn signal(name: &str, stop: bool) -> Result<bool, String> {
+    let name = wide(name);
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, name.as_ptr());
+        if h.is_null() {
+            return if GetLastError() == ERROR_FILE_NOT_FOUND { Ok(false) } else { Err(std::io::Error::last_os_error().to_string()) };
+        }
+        let result = if stop && SetEvent(h) == 0 { Err(std::io::Error::last_os_error().to_string()) } else { Ok(true) };
+        CloseHandle(h);
+        result
+    }
 }
 
-pub fn stop() {
-    unsafe {
-        let e = wide(STOP);
-        let h = OpenEventW(EVENT_MODIFY_STATE, 0, e.as_ptr());
-        if !h.is_null() {
-            SetEvent(h);
-            CloseHandle(h);
-        }
-        // Wait until it is really gone: a copy started right after would see it and quit.
-        const SYNCHRONIZE: u32 = 0x0010_0000;
-        let m = wide(MUTEX);
-        for _ in 0..50 {
+pub fn running() -> Result<bool, String> {
+    signal(STOP, false)
+}
+
+pub fn spawn() -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    if running()? { return Ok(()); }
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe).arg(FLAG).creation_flags(0x0800_0000 | 0x0000_0008).spawn().map_err(|e| e.to_string())?;
+    for _ in 0..150 {
+        if running()? { return Ok(()); }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() { break; }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if running()? { return Ok(()); }
+    // Only our own child, which failed to finish initialization.
+    if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        child.kill().map_err(|e| e.to_string())?;
+        child.wait().map_err(|e| e.to_string())?;
+    }
+    Err(crate::sys::l("Не удалось запустить таймер FerroTune", "FerroTune timer failed to start").into())
+}
+
+pub fn stop() -> Result<(), String> {
+    signal(STOP, true)?;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let m = wide(MUTEX);
+    for _ in 0..50 {
+        unsafe {
             let h = OpenMutexW(SYNCHRONIZE, 0, m.as_ptr());
             if h.is_null() {
-                break;
+                return if GetLastError() == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(std::io::Error::last_os_error().to_string()) };
             }
             CloseHandle(h);
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    Err(crate::sys::l("Таймер FerroTune ещё работает", "FerroTune timer is still running").into())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_probe_never_stops_worker() {
+        let name = format!("FerroTuneTimerTest{}", std::process::id());
+        assert!(!signal(&name, false).unwrap());
+        unsafe {
+            let e = CreateEventW(std::ptr::null(), 1, 0, wide(&name).as_ptr());
+            assert!(!e.is_null());
+            assert!(signal(&name, false).unwrap());
+            assert_eq!(WaitForSingleObject(e, 0), windows_sys::Win32::Foundation::WAIT_TIMEOUT);
+            assert!(signal(&name, true).unwrap());
+            assert_eq!(WaitForSingleObject(e, 0), windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+            CloseHandle(e);
+        }
+        assert!(!signal(&name, false).unwrap());
+    }
+
     #[test]
     fn query_works() {
         let ms = super::current_ms().unwrap();

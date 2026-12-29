@@ -211,12 +211,15 @@ pub fn load() -> Option<Key> {
     k.allowed().ok().map(|_| k)
 }
 
-pub fn save(key: Option<Key>) {
-    let Some(p) = file() else { return };
-    let _ = match key.and_then(|k| serde_json::to_string(&k).ok()) {
-        Some(s) => std::fs::write(p, s),
-        None => std::fs::remove_file(p),
-    };
+pub fn save(key: Option<Key>) -> Result<(), String> {
+    let p = file().ok_or("hotkey.json")?;
+    match key {
+        Some(k) => std::fs::write(p, serde_json::to_vec(&k).map_err(|e| e.to_string())?),
+        None => match std::fs::remove_file(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }.map_err(|e| e.to_string())
 }
 
 /// Heard in a game, where the window is not seen: higher = started, lower = stopped. Blocks while it sounds.

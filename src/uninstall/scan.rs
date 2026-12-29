@@ -45,6 +45,11 @@ fn exe(p: &Path) -> bool {
 fn belongs(r: &Entry, p: &Path) -> bool {
     inside(p, &r.root) && exe(p)
 }
+// Sharing an install directory alone does not establish ownership of another EXE.
+fn registered_image(r: &Entry, path: &Path) -> bool {
+    belongs(r, path) && r.icon.iter().chain(autoruns::image_of(&r.cmd).iter())
+        .any(|p| lower(p) == lower(path))
+}
 fn segment(s: &str) -> bool {
     !s.is_empty() && !s.contains(['\\', '/', ':']) && !s.ends_with(['.', ' '])
 }
@@ -154,6 +159,13 @@ fn proof(r: &Entry) -> bool {
     if !private_location(r) {
         return false;
     }
+    // A directory guessed from a single icon or command cannot prove its own ownership.
+    if r.inferred {
+        let command = autoruns::image_of(&r.cmd);
+        return r.icon.as_ref().zip(command.as_ref()).is_some_and(|(icon, cmd)| {
+            belongs(r, icon) && belongs(r, cmd) && lower(icon) != lower(cmd)
+        });
+    }
     if r.icon
         .iter()
         .chain(autoruns::image_of(&r.cmd).iter())
@@ -196,7 +208,7 @@ fn shared_roots(cancel: &AtomicBool) -> Result<Vec<Registration>, String> {
             let Some(k) = reg::Key::open(hive, &arp, false)? else {
                 continue;
             };
-            for sub in k.subkeys() {
+            for sub in k.checked_subkeys()? {
                 check(cancel)?;
                 let path = format!(r"{arp}\{sub}");
                 let Some(item) = reg::Key::open(hive, &path, false)? else {
@@ -239,7 +251,7 @@ fn registration(r: &Entry, out: &mut Vec<Finding>, allowed: bool) -> Result<(), 
         bytes += v.encode().1.len() as u64;
         values.push((n, v));
     }
-    let obj = (allowed && k.subkeys().is_empty() && bytes < 512 * 1024).then(|| Object::Registry {
+    let obj = (allowed && k.checked_subkeys()?.is_empty() && bytes < 512 * 1024).then(|| Object::Registry {
         hive: r.hive,
         key: r.key.clone(),
         values,
@@ -329,8 +341,8 @@ fn data_dirs(r: &Entry, out: &mut Vec<Finding>, cancel: &AtomicBool) -> Result<(
                         &path,
                         false,
                         l(
-                            "Совпадение папки · возможны личные данные",
-                            "Folder match · possible personal data",
+                            "Совпало имя папки, принадлежность приложению не подтверждена",
+                            "Folder name match only, app ownership unverified",
                         ),
                         out,
                         cancel,
@@ -391,7 +403,7 @@ fn links(
                 if let Some(i) = rows.iter().position(|r| belongs(r, &exe)) {
                     folder(
                         &path,
-                        allowed[i] && machine == crate::sys::is_elevated(),
+                        allowed[i] && registered_image(&rows[i], &exe) && machine == crate::sys::is_elevated(),
                         &format!("LNK → {}", exe.display()),
                         out,
                         cancel,
@@ -464,7 +476,7 @@ impl View<'_> {
                     && hive == self.rows[i].hive
                     && (key.starts_with(win) || local_command)
                     && !key.contains(r"\Policies\")
-                    && belongs(&self.rows[i], &path)
+                    && registered_image(&self.rows[i], &path)
                     && !key.contains(r"\Uninstall\")
                 {
                     let real = if self.wow && hive == Hive::Hklm {
@@ -809,9 +821,30 @@ mod tests {
             publisher: "Test vendor".into(),
             icon: Some(root.join("app.exe")),
             root,
+            inferred: false,
             app: false,
             msi: false,
         }
+    }
+    #[test]
+    fn unrelated_exe_cannot_claim_registry_or_shortcut() {
+        let mut entry = broken();
+        entry.cmd = format!(r#""{}" /remove"#, entry.root.join("uninst.exe").display());
+        assert!(registered_image(&entry, &entry.root.join("app.exe")));
+        assert!(registered_image(&entry, &entry.root.join("uninst.exe")));
+        assert!(!registered_image(&entry, &entry.root.join("other.exe")));
+        assert!(!registered_image(&entry, &entry.root.join(r"Other\app.exe")));
+    }
+
+    #[test]
+    fn an_icon_alone_cannot_claim_its_parent_folder() {
+        let mut r = broken();
+        r.inferred = true;
+        assert!(!proof(&r));
+        r.cmd = format!(r#""{}" /remove"#, r.icon.as_ref().unwrap().display());
+        assert!(!proof(&r));
+        r.cmd = format!(r#""{}""#, r.root.join("uninstall.exe").display());
+        assert!(proof(&r));
     }
     #[test]
     fn missing_uninstaller_needs_independent_evidence() {

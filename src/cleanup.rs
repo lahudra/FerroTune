@@ -83,6 +83,21 @@ fn windir() -> PathBuf {
     if w.as_os_str().is_empty() { PathBuf::from(r"C:\Windows") } else { w }
 }
 
+fn nvidia_shader_folders(local: &Path, roaming: &Path, data: &Path) -> Vec<PathBuf> {
+    let mut low = local.as_os_str().to_owned();
+    low.push("Low");
+    let versions = PathBuf::from(low).join(r"NVIDIA\PerDriverVersion");
+    vec![
+        local.join(r"NVIDIA\DXCache"),
+        local.join(r"NVIDIA\GLCache"),
+        versions.join("DXCache"),
+        versions.join("GLCache"),
+        roaming.join(r"NVIDIA\ComputeCache"),
+        local.join("D3DSCache"),
+        data.join(r"NVIDIA Corporation\NV_Cache"),
+    ]
+}
+
 /// (folder, delete the folder's contents only) per group. Folders are never removed themselves.
 fn folders(id: &str) -> Vec<PathBuf> {
     let (local, win, pd) = (env("LOCALAPPDATA"), windir(), env("ProgramData"));
@@ -100,29 +115,47 @@ fn folders(id: &str) -> Vec<PathBuf> {
             pd.join(r"Microsoft\Windows\WER\ReportArchive"),
             pd.join(r"Microsoft\Windows\WER\ReportQueue"),
         ],
-        "drivers" => vec![drive.join("NVIDIA"), drive.join("AMD")],
-        "shaders" => vec![
-            local.join("D3DSCache"),
-            local.join(r"NVIDIA\DXCache"),
-            local.join(r"NVIDIA\GLCache"),
+        "drivers" => driver_packages(&drive),
+        "nvidia_shaders" => nvidia_shader_folders(&local, &env("APPDATA"), &pd),
+        "shaders" => nvidia_shader_folders(&local, &env("APPDATA"), &pd).into_iter().chain([
             local.join(r"NVIDIA Corporation\NV_Cache"),
             local.join(r"AMD\DxCache"),
             local.join(r"AMD\DxcCache"),
             local.join(r"AMD\GLCache"),
             local.join(r"AMD\Dx9Cache"),
             local.join(r"AMD\OglCache"),
-            pd.join(r"NVIDIA Corporation\NV_Cache"),
             local.join(r"AMD\VkCache"),
             local.join(r"Intel\ShaderCache"),
-        ],
+        ]).collect(),
         _ => vec![],
     }
+}
+
+// The vendor's top-level directory can also contain unrelated files.
+fn driver_packages(drive: &Path) -> Vec<PathBuf> {
+    let mut packages = Vec::new();
+    let mut dirs = vec![(drive.join("NVIDIA"), 0), (drive.join("AMD"), 0)];
+    while let Some((dir, depth)) = dirs.pop() {
+        if crate::sys::safe_path(&dir).is_err() { continue; }
+        if depth > 0 && dir.join("setup.exe").is_file()
+            && (dir.join(r"Packages\Drivers").is_dir()
+                || (dir.join("setup.cfg").is_file() && dir.join(r"Display.Driver\DisplayDriver.nvi").is_file()))
+        {
+            packages.push(dir);
+        } else if depth < 4 {
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                dirs.extend(rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .map(|e| (e.path(), depth + 1)));
+            }
+        }
+    }
+    packages
 }
 
 fn is_temp(p: &Path) -> bool {
     p.file_name().is_some_and(|n| {
         let n = n.to_string_lossy().to_lowercase();
-        n.contains("temp") || n.contains("tmp")
+        matches!(n.as_str(), "temp" | "tmp")
     })
 }
 
@@ -133,7 +166,7 @@ fn single_files(id: &str) -> Vec<PathBuf> {
     }
 }
 
-fn is_link(m: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link(m: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
 }
@@ -157,12 +190,8 @@ fn walk(dir: &Path, id: &str, delete: bool, total: &mut u64) {
             if delete && !young(&m, id) {
                 let _ = std::fs::remove_dir(&p); // only succeeds when empty
             }
-        } else if !young(&m, id) {
-            if !delete {
-                *total += m.len();
-            } else if std::fs::remove_file(&p).is_ok() {
-                *total += m.len();
-            }
+        } else if !young(&m, id) && (!delete || std::fs::remove_file(&p).is_ok()) {
+            *total += m.len();
         }
     }
 }
@@ -171,7 +200,8 @@ fn walk(dir: &Path, id: &str, delete: bool, total: &mut u64) {
 fn dedup(mut v: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = Vec::<String>::new();
     v.retain(|p| {
-        let Some(real) = p.canonicalize().ok().filter(|_| p.is_absolute()) else { return false };
+        if crate::sys::safe_path(p).is_err() { return false; }
+        let Ok(real) = p.canonicalize() else { return false };
         let k = real.to_string_lossy().to_lowercase();
         let new = !seen.contains(&k);
         seen.push(k);
@@ -195,7 +225,15 @@ pub fn size(id: &str) -> u64 {
     for d in dedup(folders(id)) {
         walk(&d, id, false, &mut total);
     }
-    total + single_files(id).iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>()
+    total + single_files(id).iter().filter(|f| crate::sys::safe_path(f).is_ok()).filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum::<u64>()
+}
+
+fn clean_folders(id: &str, paths: Vec<PathBuf>) -> u64 {
+    let mut total = 0;
+    for d in dedup(paths) {
+        walk(&d, id, true, &mut total);
+    }
+    total
 }
 
 /// Clean a group, returns bytes freed.
@@ -206,11 +244,9 @@ pub fn clean(id: &str) -> u64 {
         unsafe { SHEmptyRecycleBinW(std::ptr::null_mut(), std::ptr::null(), SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND) };
         return before.saturating_sub(recycle_size());
     }
-    let mut total = 0;
-    for d in dedup(folders(id)) {
-        walk(&d, id, true, &mut total);
-    }
+    let mut total = clean_folders(id, folders(id));
     for f in single_files(id) {
+        if crate::sys::safe_path(&f).is_err() { continue; }
         if let Ok(m) = std::fs::metadata(&f) {
             if std::fs::remove_file(&f).is_ok() {
                 total += m.len();
@@ -236,9 +272,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvidia_shader_install_cleans_only_the_seven_roots_and_skips_busy_files() {
+        use std::fs::{self, OpenOptions};
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("FerroTune-shaders-{:?}", windows::core::GUID::new().unwrap()));
+        let paths = nvidia_shader_folders(&root.join("Local"), &root.join("Roaming"), &root.join("Data"));
+        assert_eq!(paths, [
+            r"Local\NVIDIA\DXCache", r"Local\NVIDIA\GLCache",
+            r"LocalLow\NVIDIA\PerDriverVersion\DXCache", r"LocalLow\NVIDIA\PerDriverVersion\GLCache",
+            r"Roaming\NVIDIA\ComputeCache", r"Local\D3DSCache", r"Data\NVIDIA Corporation\NV_Cache",
+        ].map(|p| root.join(p)));
+        let manual = folders("shaders");
+        let automatic = folders("nvidia_shaders");
+        assert_eq!(automatic.len(), 7);
+        assert!(automatic.iter().all(|p| manual.contains(p)));
+        assert_eq!(clean_folders("nvidia_shaders", paths.clone()), 0);
+        fs::create_dir(&root).unwrap();
+        for dir in &paths {
+            fs::create_dir_all(dir.join("nested")).unwrap();
+            fs::write(dir.join("file"), b"123").unwrap();
+            fs::write(dir.join(r"nested\file"), b"45").unwrap();
+        }
+        let keep = root.join(r"Local\AMD\DxCache");
+        fs::create_dir_all(&keep).unwrap();
+        fs::write(keep.join("file"), b"keep").unwrap();
+        let busy = paths[0].join(r"nested\busy");
+        fs::write(&busy, b"locked").unwrap();
+        let lock = OpenOptions::new().read(true).share_mode(0).open(&busy).unwrap();
+        assert_eq!(clean_folders("nvidia_shaders", paths.clone()), 35);
+        assert!(busy.exists());
+        assert!(paths.iter().all(|d| d.is_dir() && !d.join("file").exists() && !d.join(r"nested\file").exists()));
+        assert_eq!(clean_folders("nvidia_shaders", paths.clone()), 0);
+        drop(lock);
+        assert_eq!(clean_folders("nvidia_shaders", paths.clone()), 6);
+        assert!(paths.iter().all(|d| fs::read_dir(d).unwrap().next().is_none()));
+        assert_eq!(fs::read(keep.join("file")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn walk_skips_links_and_counts() {
-        let root = std::env::temp_dir().join("ferrotune-clean-test");
-        let _ = std::fs::remove_dir_all(&root);
+        let root = std::env::temp_dir().join(format!("ferrotune-clean-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::write(root.join("a").join("f.bin"), vec![0u8; 1000]).unwrap();
         let mut total = 0;
@@ -258,8 +333,10 @@ mod tests {
         let t = std::env::temp_dir();
         assert_eq!(dedup(vec![t.clone(), t.join("."), PathBuf::from("Temp"), PathBuf::from(r"C:\no\such")]).len(), 1);
         // Just created: kept, whatever its date says; an empty fresh folder too.
-        let root = t.join("ferrotune-young-test");
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(!is_temp(Path::new(r"D:\Templates")));
+        assert!(!is_temp(Path::new(r"D:\My temp photos")));
+        let root = t.join(format!("ferrotune-young-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
         std::fs::create_dir_all(root.join("new")).unwrap();
         let f = std::fs::File::create(root.join("old-date.bin")).unwrap();
         f.set_modified(SystemTime::now() - Duration::from_secs(90 * 86400)).unwrap();
@@ -268,6 +345,27 @@ mod tests {
         walk(&root, "temp", true, &mut freed);
         assert!(root.join("old-date.bin").exists() && root.join("new").exists());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn driver_cleanup_requires_a_package_and_skips_redirected_roots() {
+        let root = std::env::temp_dir().join(format!("ferrotune-driver-clean-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let pkg = root.join(r"AMD\Release");
+        std::fs::create_dir_all(pkg.join(r"Packages\Drivers")).unwrap();
+        std::fs::write(root.join(r"AMD\private.txt"), "untouched").unwrap();
+        assert!(driver_packages(&root).is_empty());
+        std::fs::write(pkg.join("Setup.exe"), "setup").unwrap();
+        assert_eq!(driver_packages(&root), [pkg.clone()]);
+        let link = root.join("NVIDIA");
+        crate::debloat::powershell(&format!(
+            "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path '{}' -Target '{}' | Out-Null",
+            link.display().to_string().replace('\'',"''"),root.join("AMD").display().to_string().replace('\'',"''")
+        )).unwrap();
+        assert!(dedup(vec![link.clone(), link.join("Release")]).is_empty());
+        assert_eq!(driver_packages(&root), [pkg]);
+        std::fs::remove_dir(link).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

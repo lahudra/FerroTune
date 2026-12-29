@@ -15,7 +15,7 @@ use crate::reg::{self, Hive, Value};
 const FLAGS: &[(&str, &str)] = &[("useplatformclock", "260000a2"), ("useplatformtick", "260000a4")];
 
 /// What was removed, so undo can put it back: names separated by "|".
-const NOTE: (&str, &str) = (r"SOFTWARE\FerroTune", "ClockFlagsBefore");
+pub(crate) const NOTE: (&str, &str) = (r"SOFTWARE\FerroTune", "ClockFlagsBefore");
 
 /// Boot entry of the running Windows: `{guid}`.
 fn current_entry() -> Option<String> {
@@ -43,38 +43,54 @@ fn current_entry() -> Option<String> {
     Some(format!("{{{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{tail}}}", r.d1, r.d2, r.d3, r.d4[0], r.d4[1]))
 }
 
-fn flag_on(entry: &str, id: &str) -> bool {
-    is_yes(reg::read(Hive::Hklm, &format!(r"BCD00000000\Objects\{entry}\Elements\{id}"), "Element"))
-}
-
-/// "no" is stored too and means the same as a missing value: healthy.
-fn is_yes(v: Option<Value>) -> bool {
-    matches!(v, Some(Value::Binary(b)) if b.first().is_some_and(|x| *x != 0))
-}
-
-/// Can the boot store be read at all (administrators only)?
-pub fn readable() -> bool {
-    current_entry().is_some_and(|e| reg::key_exists(Hive::Hklm, &format!(r"BCD00000000\Objects\{e}\Elements")))
-}
-
-/// Harmful timer options switched on in this Windows. Empty = the timer is fine.
-pub fn forced() -> Vec<&'static str> {
-    if std::env::var("FERROTUNE_FAKE_CLOCK").is_ok() {
-        return vec![FLAGS[0].0]; // preview of the warning (screenshots)
+fn is_yes(v: Option<Value>) -> Result<bool, String> {
+    match v {
+        None => Ok(false),
+        Some(Value::Binary(b)) if !b.is_empty() => Ok(b[0] != 0),
+        _ => Err("Invalid BCD timer value".into()),
     }
-    let Some(entry) = current_entry() else { return vec![] };
-    FLAGS.iter().filter(|(_, id)| flag_on(&entry, id)).map(|(n, _)| *n).collect()
 }
 
-/// Flags FerroTune removed earlier (only known names).
-fn removed() -> Vec<&'static str> {
-    let s = reg::read_string(Hive::Hklm, NOTE.0, NOTE.1).unwrap_or_default();
-    FLAGS.iter().map(|(n, _)| *n).filter(|n| s.split('|').any(|x| x == *n)).collect()
+fn read_flags() -> Result<Vec<&'static str>, String> {
+    let entry = current_entry().ok_or("Boot entry unavailable")?;
+    let base = format!(r"BCD00000000\Objects\{entry}\Elements");
+    let _elements = reg::Key::open(Hive::Hklm, &base, false)?.ok_or("BCD unavailable")?;
+    let mut on = Vec::new();
+    for &(n, id) in FLAGS {
+        if is_yes(reg::read_exact(Hive::Hklm, &format!(r"{base}\{id}"), "Element")?)? {
+            on.push(n);
+        }
+    }
+    Ok(on)
+}
+
+/// Harmful timer options switched on in this Windows.
+pub fn forced() -> Result<Vec<&'static str>, String> {
+    if cfg!(debug_assertions) && std::env::var("FERROTUNE_FAKE_CLOCK").is_ok() {
+        return Ok(vec![FLAGS[0].0]);
+    }
+    read_flags()
+}
+
+fn parse_note(value: Option<Value>) -> Result<Vec<&'static str>, String> {
+    let Some(value) = value else { return Ok(Vec::new()) };
+    let Value::Sz(s) = value else { return Err("Invalid timer journal".into()) };
+    s.split('|').map(|flag| FLAGS.iter().find(|(n, _)| flag == *n)
+        .map(|(n, _)| *n).ok_or_else(|| "Invalid timer flag".to_string())).collect()
+}
+
+fn removed() -> Result<Vec<&'static str>, String> {
+    parse_note(reg::read_exact(Hive::Hklm, NOTE.0, NOTE.1)?)
+}
+
+fn save_note(flags: &[&str]) -> Result<(), String> {
+    let value = (!flags.is_empty()).then(|| Value::Sz(flags.join("|")));
+    crate::tweaks::write_checked(Hive::Hklm, NOTE.0, NOTE.1, value.as_ref())
 }
 
 /// FerroTune repaired this PC's timer (so the repair can be undone).
 pub fn repaired() -> bool {
-    !removed().is_empty()
+    removed().is_ok_and(|v| !v.is_empty())
 }
 
 fn bcdedit(args: &[&str]) -> Result<(), String> {
@@ -87,29 +103,41 @@ fn bcdedit(args: &[&str]) -> Result<(), String> {
     Err(format!("bcdedit: {}", text.split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
+fn restore_flags(flags: &[&str]) -> Result<(), String> {
+    if flags.is_empty() { return Ok(()); }
+    let current = read_flags()?;
+    for n in flags.iter().filter(|n| !current.contains(n)) {
+        bcdedit(&["/set", "{current}", n, "yes"])?;
+    }
+    let now = read_flags()?;
+    if flags.iter().any(|n| !now.contains(n)) { return Err("BCD restore verification failed".into()); }
+    Ok(())
+}
+
 pub fn repair() -> Result<(), String> {
-    let on = forced();
-    if on.is_empty() {
-        return Ok(());
-    }
-    let mut note = removed();
-    note.extend(on.iter().filter(|n| !removed().contains(n)));
-    reg::write(Hive::Hklm, NOTE.0, NOTE.1, Some(&Value::Sz(note.join("|"))))?;
-    for n in on {
-        bcdedit(&["/deletevalue", "{current}", n])?;
-    }
-    if !forced().is_empty() {
-        return Err(crate::sys::l("Windows не дала вернуть таймер", "Windows did not let the timer change").into());
+    let on = read_flags()?;
+    if on.is_empty() { return Ok(()); }
+    let previous = removed()?;
+    let mut note = previous.clone();
+    note.extend(on.iter().filter(|n| !previous.contains(n)));
+    save_note(&note)?;
+    let result = (|| {
+        for n in &on { bcdedit(&["/deletevalue", "{current}", n])?; }
+        if !read_flags()?.is_empty() {
+            return Err(crate::sys::l("Windows не дала вернуть таймер", "Windows did not let the timer change").to_string());
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        restore_flags(&on).and_then(|_| save_note(&previous)).map_err(|r| format!("{e} | BCD: {r}"))?;
+        return Err(e);
     }
     Ok(())
 }
 
-/// Exact undo: the flags that were there come back.
 pub fn unrepair() -> Result<(), String> {
-    for n in removed() {
-        bcdedit(&["/set", "{current}", n, "yes"])?;
-    }
-    reg::write(Hive::Hklm, NOTE.0, NOTE.1, None)
+    restore_flags(&removed()?)?;
+    save_note(&[])
 }
 
 #[cfg(test)]
@@ -118,8 +146,18 @@ mod tests {
 
     #[test]
     fn yes_and_no() {
-        assert!(is_yes(Some(Value::Binary(vec![1]))));
-        assert!(!is_yes(Some(Value::Binary(vec![0]))) && !is_yes(None));
+        assert!(is_yes(Some(Value::Binary(vec![1]))).unwrap());
+        assert!(!is_yes(Some(Value::Binary(vec![0]))).unwrap() && !is_yes(None).unwrap());
+        assert!(is_yes(Some(Value::Binary(vec![]))).is_err());
+        assert!(is_yes(Some(Value::Dword(1))).is_err());
+    }
+
+    #[test]
+    fn reject_unknown_or_damaged_timer_journal() {
+        assert!(parse_note(None).unwrap().is_empty());
+        assert!(parse_note(Some(Value::Dword(0))).is_err());
+        assert!(parse_note(Some(Value::Sz("useplatformtick|other".into()))).is_err());
+        assert_eq!(parse_note(Some(Value::Sz("useplatformtick|useplatformclock".into()))).unwrap().len(), 2);
     }
 
     /// Read-only: the running Windows is found in the boot store.

@@ -105,7 +105,7 @@ pub fn adjust(t: &mut Tweak) {
             t.desc_en.push_str(" Now: the services are not running, but Windows may start them. The tweak forbids that completely.");
         }
         "clock" => {
-            let on = crate::clock::forced();
+            let on = crate::clock::forced().unwrap_or_default();
             if !on.is_empty() {
                 t.desc_ru.push_str(&format!(" Сейчас таймер испорчен: включено {}.", on.join(", ")));
                 t.desc_en.push_str(&format!(" The timer is broken now: {} is on.", on.join(", ")));
@@ -135,6 +135,12 @@ pub fn adjust(t: &mut Tweak) {
             t.desc_en.push_str(" VBS is not running now: virtualization is off in the BIOS or not started.");
         }
         "timer" => {
+            // Retain an existing enabled StartupApproved entry byte-for-byte.
+            if !crate::autostart::user_run_off(TIMER_RUN) {
+                if let Some(op) = t.reg.iter_mut().find(|o| o.extra && o.name == TIMER_RUN) {
+                    op.value = reg::read(op.hive, &op.path, &op.name);
+                }
+            }
             if let (Some(ms), Some(who)) = (crate::timer::current_ms(), other_holder_only()) {
                 let (ru, en) = (
                     format!(" Сейчас {ms:.3} мс: таймер уже держит {who}, поэтому своя копия FerroTune не нужна."),
@@ -173,16 +179,17 @@ pub fn status(t: &Tweak) -> Option<Status> {
     match kind(t) {
         "ipv4only" => Some(crate::nic::ipv4_status().unwrap_or(Status::NotApplied)),
         "usbpower" | "nicpower" | "nicflow" | "nicmod" if t.reg.is_empty() => Some(Status::NotApplied),
-        "clock" => Some(if crate::clock::readable() && crate::clock::forced().is_empty() { Status::Applied } else { Status::NotApplied }),
+        "clock" => Some(if crate::clock::forced().is_ok_and(|on| on.is_empty()) { Status::Applied } else { Status::NotApplied }),
         // SetTimerResolution and the like count: the timer really is at 0.5 ms for every program.
         "timer" if other_holder_only().is_some() => Some(Status::Applied),
         // The autostart entry is there but switched off in Task Manager: after a reboot nothing holds the timer.
-        "timer" if reg::read(Hive::Hkcu, RUN, TIMER_RUN).is_some() && crate::autostart::user_run_off(TIMER_RUN) => Some(Status::Partial),
+        "timer" if reg::read(Hive::Hkcu, RUN, TIMER_RUN).is_some()
+            && (crate::autostart::user_run_off(TIMER_RUN) || crate::timer::running() == Ok(false)) => Some(Status::Partial),
         "shadercache" => {
-            let have = excluded();
+            let Ok(have) = excluded() else { return Some(Status::NotApplied); };
             let dirs = shader_dirs();
             let n = dirs.iter().filter(|d| covered(&d.to_string_lossy(), &have)).count();
-            Some(if n == dirs.len() { Status::Applied } else if n == 0 { Status::NotApplied } else { Status::Partial })
+            Some(if n > 0 && n == dirs.len() { Status::Applied } else if n == 0 { Status::NotApplied } else { Status::Partial })
         }
         // FerroTune's plan, or the user's own plan with the very same values.
         "power" => Some(if active_scheme().is_some_and(|s| plan_matches(&s)) { Status::Applied } else { Status::NotApplied }),
@@ -221,8 +228,9 @@ pub fn unavailable(t: &Tweak) -> Option<String> {
         "usbpower" if t.reg.is_empty() => Some(l("нет доступных устройств USB, HID, PCI или ACPI", "no available USB, HID, PCI or ACPI devices").into()),
         "nicpower" if t.reg.is_empty() => Some(l("нет подходящего адаптера Ethernet или Wi-Fi", "no eligible Ethernet or Wi-Fi adapter").into()),
         "nicflow" | "nicmod" if t.reg.is_empty() => Some(l("нет проводной сетевой карты с такой настройкой", "no wired network adapter with this option").into()),
-        "clock" if !crate::clock::readable() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),
-        "clock" if crate::clock::forced().is_empty() && !crate::clock::repaired() => Some(l("таймер Windows в порядке, чинить нечего", "the Windows timer is fine, nothing to repair").into()),
+        "clock" if crate::clock::forced().is_err() => Some(l("проверить таймер можно только с правами администратора", "the timer can only be checked with administrator rights").into()),
+        "clock" if crate::clock::forced().is_ok_and(|on| on.is_empty()) && !crate::clock::repaired() => Some(l("таймер Windows в порядке, чинить нечего", "the Windows timer is fine, nothing to repair").into()),
+        "shadercache" if shader_dirs().is_empty() && !crate::tweaks::Journal::default().has(&t.id) => Some(l("Нет папок кэша", "No shader cache folders").into()),
         "shadercache" if !defender_running() => Some(l("Microsoft Defender не работает: исключения не нужны", "Microsoft Defender is not running: no exclusions needed").into()),
         _ => None,
     }
@@ -347,14 +355,6 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
             "Microsoft Defender is not running (turned off, or another antivirus is installed): no exclusions needed.",
         )
         .into()),
-        "defender" if tamper_protection_on() => {
-            let _ = Command::new("explorer.exe").arg("windowsdefender://threatsettings").spawn();
-            Err(l(
-                "сначала выключи «Защиту от подделки»: Безопасность Windows → Защита от вирусов и угроз → Управление настройками (окно открыто). Потом снова «Применить».",
-                "turn off Tamper Protection first: Windows Security → Virus & threat protection → Manage settings (opened for you). Then press Apply again.",
-            )
-            .into())
-        }
         _ => Ok(()),
     }
 }
@@ -363,7 +363,7 @@ pub fn before_apply(t: &Tweak) -> Result<(), String> {
 /// Undo would change nothing (or write values nobody asked for) and the switch would jump back.
 fn on_by_itself(t: &Tweak) -> bool {
     let untouched = match kind(t) {
-        "ipv4only" => reg::read(Hive::Hklm, r"SOFTWARE\FerroTune", "IPv4OnlyBindings").is_none(),
+        "ipv4only" => no_external_backup(t),
         "power" => active_scheme().is_some_and(|s| s != PLAN),
         "wpbt" | "hags" | "vbs" | "delivery" => t.reg.iter().all(|o| reg::read(o.hive, &o.path, &o.name).is_none()),
         _ => return false,
@@ -400,20 +400,26 @@ pub fn before_undo(t: &Tweak) -> Result<(), String> {
     }
 }
 
+/// These operations have no generic registry/service snapshot. A failed read keeps the undo entry.
+pub(crate) fn no_external_backup(t: &Tweak) -> bool {
+    let (path, name) = match kind(t) {
+        "ipv4only" => (r"SOFTWARE\FerroTune", "IPv4OnlyBindings"),
+        "clock" => crate::clock::NOTE,
+        "shadercache" => SC_NOTE,
+        _ => return false,
+    };
+    matches!(reg::read_exact(Hive::Hklm, path, name), Ok(None))
+}
+
 pub fn after_apply(t: &Tweak) -> Result<(), String> {
     match kind(t) {
         "ipv4only" => crate::nic::ipv4_only(false),
         "nicpower" | "nicflow" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::repair(),
-        "timer" => {
-            if crate::autostart::user_run_off(TIMER_RUN) {
-                crate::autostart::user_run_allow(TIMER_RUN)?;
-            }
-            crate::timer::spawn()
-        }
+        "timer" => crate::timer::spawn(),
         "hibernate" => run(tool("powercfg.exe").args(["/hibernate", "off"])),
         "shadercache" => {
-            let have = excluded();
+            let have = excluded()?;
             let add: Vec<String> = shader_dirs()
                 .iter()
                 .map(|d| d.to_string_lossy().to_string())
@@ -422,45 +428,40 @@ pub fn after_apply(t: &Tweak) -> Result<(), String> {
             if add.is_empty() {
                 return Ok(());
             }
-            mp("Add-MpPreference", &add)?;
-            // Remember only what FerroTune added, so switching off leaves the user's own exclusions alone.
-            let mut mine = added_by_us();
-            mine.extend(add);
-            reg::write(Hive::Hklm, SC_NOTE.0, SC_NOTE.1, Some(&Value::Sz(mine.join("|"))))
+            // A failed or interrupted operation must never leave an untracked exception.
+            let old = added_by_us()?;
+            let mut mine = old.clone();
+            for path in &add {
+                if !mine.iter().any(|s| s.eq_ignore_ascii_case(path)) { mine.push(path.clone()); }
+            }
+            save_exclusions(&mine)?;
+            let result = mp("Add-MpPreference", &add).and_then(|()| {
+                if matching_exclusions(&add, &excluded()?).len() != add.len() { return Err("Defender verification failed".into()); }
+                Ok(())
+            });
+            if let Err(e) = result {
+                remove_exclusions(&add).and_then(|()| save_exclusions(&old))
+                    .map_err(|err| format!("{e} | {}: {err}", l("Откат не завершён", "Rollback incomplete")))?;
+                return Err(e);
+            }
+            Ok(())
         }
         _ => Ok(()),
     }
 }
 
 pub fn after_undo(t: &Tweak) -> Result<(), String> {
+    if t.id == "edge_debloat" { return crate::browser::forget_edge_note(); }
     match kind(t) {
         "ipv4only" => crate::nic::ipv4_only(true),
         "power" => power_undo(),
-        "browser" => {
-            crate::browser::clean_keys(t);
-            Ok(())
-        }
         "nicpower" | "nicflow" | "nicmod" => crate::nic::restart_changed(t),
         "clock" => crate::clock::unrepair(),
-        "timer" => {
-            crate::timer::stop();
-            Ok(())
-        }
+        "timer" => crate::timer::stop(),
         "shadercache" => {
-            let mut list = added_by_us();
-            if list.is_empty() {
-                // Excluded by someone else: switching off means taking the shader folders out.
-                let have = excluded();
-                list = shader_dirs()
-                    .iter()
-                    .map(|d| d.to_string_lossy().to_string())
-                    .filter(|d| have.iter().any(|h| h.eq_ignore_ascii_case(d)))
-                    .collect();
-            }
-            if !list.is_empty() {
-                mp("Remove-MpPreference", &list)?;
-            }
-            reg::write(Hive::Hklm, SC_NOTE.0, SC_NOTE.1, None)
+            // Without a receipt no exclusion belongs to this tweak.
+            remove_exclusions(&added_by_us()?)?;
+            save_exclusions(&[])
         }
         "hibernate" if reg::read(Hive::Hklm, POWER_KEY, "HibernateEnabled") == Some(Value::Dword(1)) => {
             run(tool("powercfg.exe").args(["/hibernate", "on"]))
@@ -474,8 +475,11 @@ fn run(c: &mut Command) -> Result<(), String> {
     if out.status.success() {
         Ok(())
     } else {
-        let msg = crate::sys::console_text(&out.stdout).trim().to_string();
-        Err(if msg.is_empty() { format!("{:?}: {}", c.get_program(), out.status) } else { msg })
+        let op = c.get_args().next().unwrap_or_default().to_string_lossy();
+        let detail = [&out.stderr, &out.stdout].into_iter()
+            .map(|s| crate::sys::console_text(s).trim().to_owned())
+            .find(|s| !s.is_empty()).unwrap_or_else(|| out.status.to_string());
+        Err(format!("powercfg {op}: {detail}"))
     }
 }
 
@@ -490,19 +494,26 @@ const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 const POWER_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Power";
 const PREV: (&str, &str) = (r"SOFTWARE\FerroTune", "PowerPlanBefore");
 
+#[cfg(test)]
 fn guid_in(text: &str) -> Option<String> {
     text.split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
         .find(|w| w.len() == 36 && w.matches('-').count() == 4)
         .map(str::to_lowercase)
 }
 
-fn active_scheme() -> Option<String> {
-    let out = tool("powercfg.exe").arg("/getactivescheme").output().ok()?;
-    guid_in(&String::from_utf8_lossy(&out.stdout))
+use power_plans::active_scheme;
+
+fn scheme_exists(id: &str) -> Result<bool, String> {
+    Ok(power_plans::enumerate()?.iter().any(|(key, _)| key == id))
 }
 
-fn scheme_exists(guid: &str) -> bool {
-    tool("powercfg.exe").args(["/query", guid]).output().is_ok_and(|o| o.status.success())
+fn delete_inactive(id: &str) -> Result<(), String> {
+    if active_scheme().is_none_or(|active| active == id) {
+        return Err(l("Не удалось подтвердить, что схема не используется", "Cannot verify inactive plan").into());
+    }
+    run(tool("powercfg.exe").args(["/delete", id]))?;
+    if scheme_exists(id)? { return Err("Power plan deletion not confirmed".into()); }
+    Ok(())
 }
 
 #[path = "plan_settings.rs"]
@@ -516,14 +527,7 @@ fn guid(s: &str) -> Option<windows_sys::core::GUID> {
 
 // Copy both power sources, without creating unsupported settings on other hardware.
 fn check_plan(scheme: &str, write: bool) -> Result<bool, String> {
-    use windows_sys::core::GUID;
-    #[link(name = "powrprof")]
-    unsafe extern "system" {
-        fn PowerReadACValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: *mut u32) -> u32;
-        fn PowerReadDCValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: *mut u32) -> u32;
-        fn PowerWriteACValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: u32) -> u32;
-        fn PowerWriteDCValueIndex(root: *mut std::ffi::c_void, scheme: *const GUID, sub: *const GUID, setting: *const GUID, value: u32) -> u32;
-    }
+    use windows_sys::Win32::System::Power::{PowerReadACValueIndex, PowerReadDCValueIndex, PowerWriteACValueIndex, PowerWriteDCValueIndex};
     let scheme = guid(scheme).ok_or("Invalid plan GUID")?;
     let mut known = false;
     for &(group, key, ac, dc) in PLAN_SETTINGS {
@@ -572,27 +576,23 @@ fn prepare_ferrotune(cur: &str) -> Result<(), String> {
         Ok(())
     })();
     if prepared.is_err() {
-        run(tool("powercfg.exe").args(["/delete", PLAN]))?;
+        delete_inactive(PLAN)?;
     }
     prepared
 }
 
 fn power_undo() -> Result<(), String> {
-    let prev = reg::read_string(Hive::Hklm, PREV.0, PREV.1).filter(|g| g != PLAN && scheme_exists(g)).unwrap_or_else(|| BALANCED.into());
-    if active_scheme().as_deref() == Some(PLAN) {
-        run(tool("powercfg.exe").args(["/setactive", &prev]))?;
+    if scheme_exists(PLAN)? {
+        let prev = power_plans::legacy_previous()?
+            .ok_or_else(|| l("Исходная схема неизвестна", "Original plan unknown").to_string())?;
+        if active_scheme().as_deref() == Some(PLAN) {
+            if !scheme_exists(&prev)? { return Err(l("Исходная схема недоступна", "Original plan unavailable").into()); }
+            run(tool("powercfg.exe").args(["/setactive", &prev]))?;
+            if active_scheme().as_deref() != Some(&prev) { return Err("Power plan restore not confirmed".into()); }
+        }
+        delete_inactive(PLAN)?;
     }
-    if scheme_exists(PLAN) {
-        run(tool("powercfg.exe").args(["/delete", PLAN]))?;
-    }
-    reg::write(Hive::Hklm, PREV.0, PREV.1, None)
-}
-
-// ───────────────────────────── defender ─────────────────────────────
-
-/// Tamper Protection: 1 or 5 = on, 0 or 4 = off.
-pub fn tamper_protection_on() -> bool {
-    matches!(reg::read(Hive::Hklm, r"SOFTWARE\Microsoft\Windows Defender\Features", "TamperProtection"), Some(Value::Dword(v)) if v & 1 == 1)
+    crate::tweaks::write_checked(Hive::Hklm, PREV.0, PREV.1, None)
 }
 
 // ───────────────────────────── DirectX settings ─────────────────────────────
@@ -648,6 +648,10 @@ mod tests {
         assert!(covered(r"c:\users\a\appdata\local\nvidia\DXCache", &have));
         assert!(covered(r"D:\Games", &have));
         assert!(!covered(r"C:\Users\a\AppData\Local\NVIDIA Corporation", &have));
+        // Parent paths count for detection but must not be removed on undo.
+        let receipt = vec![r"D:\Games\Cache".into()];
+        assert!(matching_exclusions(&receipt, &have).is_empty());
+        assert_eq!(matching_exclusions(&receipt, &[r"d:\games\cache".into()]), receipt);
     }
 
     #[test]
@@ -675,18 +679,39 @@ mod tests {
 const SC_NOTE: (&str, &str) = (r"SOFTWARE\FerroTune", "ShaderExclusionsAdded");
 const EXCL: &str = r"SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths";
 
-fn added_by_us() -> Vec<String> {
-    reg::read_string(Hive::Hklm, SC_NOTE.0, SC_NOTE.1)
-        .map(|s| s.split('|').filter(|x| !x.is_empty()).map(str::to_string).collect())
-        .unwrap_or_default()
+fn added_by_us() -> Result<Vec<String>, String> {
+    match reg::read_exact(Hive::Hklm, SC_NOTE.0, SC_NOTE.1)? {
+        Some(Value::Sz(s)) => Ok(s.split('|').filter(|x| !x.is_empty()).map(str::to_string).collect()),
+        None => Ok(Vec::new()),
+        _ => Err("Invalid exclusions journal".into()),
+    }
 }
 
-/// Paths currently excluded from Defender scanning (readable by administrators).
-fn excluded() -> Vec<String> {
-    match reg::Key::open(Hive::Hklm, EXCL, false) {
-        Ok(Some(k)) => k.value_names(),
-        _ => Vec::new(),
+fn save_exclusions(paths: &[String]) -> Result<(), String> {
+    let note = (!paths.is_empty()).then(|| Value::Sz(paths.join("|")));
+    crate::tweaks::write_checked(Hive::Hklm, SC_NOTE.0, SC_NOTE.1, note.as_ref())
+}
+
+fn excluded() -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    if let Some(k) = reg::Key::open(Hive::Hklm, EXCL, false)? {
+        k.collect_names(&mut paths)?;
     }
+    Ok(paths)
+}
+
+fn matching_exclusions(paths: &[String], current: &[String]) -> Vec<String> {
+    paths.iter().filter(|p| current.iter().any(|x| x.eq_ignore_ascii_case(p))).cloned().collect()
+}
+
+fn remove_exclusions(paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() { return Ok(()); }
+    let list = matching_exclusions(paths, &excluded()?);
+    if !list.is_empty() {
+        mp("Remove-MpPreference", &list)?;
+        if !matching_exclusions(&list, &excluded()?).is_empty() { return Err("Defender restore verification failed".into()); }
+    }
+    Ok(())
 }
 
 /// Is this folder excluded, by itself or through a folder above it?
@@ -732,7 +757,7 @@ pub fn shader_dirs() -> Vec<std::path::PathBuf> {
     v.extend(steam_libraries().into_iter().map(|l| l.join(r"steamapps\shadercache")));
     let mut out: Vec<PathBuf> = Vec::new();
     for p in v {
-        if p.is_dir() && !out.iter().any(|o| o.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
+        if crate::sys::safe_path(&p).is_ok() && p.is_dir() && !out.iter().any(|o| o.to_string_lossy().eq_ignore_ascii_case(&p.to_string_lossy())) {
             out.push(p);
         }
     }
@@ -758,12 +783,11 @@ fn steam_libraries() -> Vec<std::path::PathBuf> {
 
 /// Add-MpPreference / Remove-MpPreference -ExclusionPath for these folders.
 fn mp(cmdlet: &str, paths: &[String]) -> Result<(), String> {
-    let list: Vec<String> = paths.iter().map(|p| format!("'{}'", p.replace('\'', "''"))).collect();
-    let ps = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let ps = crate::nvidia::system_tool(r"WindowsPowerShell\v1.0\powershell.exe");
     use std::os::windows::process::CommandExt;
     let out = Command::new(ps)
-        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("{cmdlet} -ExclusionPath {} -ErrorAction Stop", list.join(","))])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &format!(r"{cmdlet} -ExclusionPath ($env:FERROTUNE_PATHS -split '\|') -ErrorAction Stop")])
+        .env("FERROTUNE_PATHS", paths.join("|"))
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| e.to_string())?;

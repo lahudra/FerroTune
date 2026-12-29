@@ -8,6 +8,7 @@
 //! - services: startup type "Disabled", the previous type is remembered;
 //! - Store apps: the same switch as Settings → Apps → Startup;
 //! - Explorer extensions: Windows' own "Shell Extensions\Blocked" list.
+//!
 //! Windows' own entries and drivers are shown but cannot be switched off here: a wrong click
 //! there can leave Windows unable to start.
 
@@ -400,7 +401,7 @@ fn store_tasks() -> Vec<Item> {
             let Some(full) = packages.iter().find(|p| p.starts_with(&format!("{base}_")) && p.ends_with(&format!("_{publisher}"))) else { continue };
             let title = crate::reg::read_string(Hive::Hkcu, &format!(r"{repo}\{full}"), "DisplayName").map(|d| indirect(&d)).filter(|d| !d.is_empty() && !d.starts_with("ms-resource")).unwrap_or_else(|| base.rsplit('.').next().unwrap_or(base).to_string());
             // 0 off, 1 off by the user, 2 on, 3 off by policy, 4 on by policy.
-            let policy = matches!(state, 3 | 4);
+            let policy = state > 2;
             let mut it = Item::new(
                 Cat::Logon,
                 title,
@@ -420,10 +421,14 @@ fn store_tasks() -> Vec<Item> {
 
 fn set_store_task(path: &str, on: bool) -> Result<(), String> {
     // What the switch in Settings writes: 2 = on, 1 = switched off by the user.
-    if on {
-        crate::reg::write(Hive::Hkcu, path, "UserEnabledStartupOnce", Some(&Value::Dword(1)))?;
-    }
-    crate::reg::write(Hive::Hkcu, path, "State", Some(&Value::Dword(if on { 2 } else { 1 })))
+    let once = if on { Some(Value::Dword(1)) } else { crate::reg::read_exact(Hive::Hkcu, path, "UserEnabledStartupOnce")? };
+    crate::tweaks::startup_switch(Hive::Hkcu, path, on, &[
+        ("State", Some(Value::Dword(if on { 2 } else { 1 }))),
+        ("UserEnabledStartupOnce", once),
+    ], |v| match v {
+        Some(Value::Dword(n @ 0..=2)) => Some(*n == 2),
+        _ => None,
+    })
 }
 
 fn set_moved(hive: Hive, parent: &str, name: &str, key: bool, on: bool) -> Result<(), String> {
@@ -433,9 +438,22 @@ fn set_moved(hive: Hive, parent: &str, name: &str, key: bool, on: bool) -> Resul
         crate::reg::move_key(hive, &format!(r"{from}\{name}"), &format!(r"{to}\{name}"))
     } else {
         let src = Key::open(hive, from, true)?.ok_or_else(|| format!("{from}: not found"))?;
-        let v = src.get(name)?.ok_or_else(|| format!("{name}: not found"))?;
-        Key::create(hive, to)?.set(name, &v)?;
-        src.delete_value(name)
+        let v = src.exact(name)?.ok_or_else(|| format!("{name}: not found"))?;
+        let dst = Key::create(hive, to)?;
+        if dst.exact(name)?.is_some() {
+            return Err(format!("{to}: {name} already exists"));
+        }
+        dst.set(name, &v)?;
+        if src.exact(name)?.as_ref() != Some(&v) {
+            return Err(format!("{name}: source changed"));
+        }
+        if let Err(e) = src.delete_value(name) {
+            if dst.exact(name)?.as_ref() == Some(&v) {
+                dst.delete_value(name)?;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 }
 
@@ -491,7 +509,7 @@ fn unescape(s: &str) -> String {
     s.replace("&quot;", "\"").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
-fn read_xml(p: &Path) -> Option<String> {
+pub(crate) fn read_xml(p: &Path) -> Option<String> {
     let b = std::fs::read(p).ok()?;
     if b.len() >= 2 && b[0] == 0xFF && b[1] == 0xFE {
         let w: Vec<u16> = b[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
@@ -524,21 +542,29 @@ fn trigger_text(xml: &str) -> String {
     }
 }
 
+fn task_enabled(xml: &str) -> bool {
+    !matches!(tag(xml, "Settings").and_then(|s| tag(s, "Enabled")).map(str::trim), Some("false" | "0"))
+}
+
 pub(crate) fn tasks() -> Vec<Item> {
-    let root = win_dir().join(r"System32\Tasks");
+    use std::os::windows::fs::MetadataExt;
+    let root = crate::nvidia::system_tool("Tasks");
+    if crate::sys::safe_path(&root).is_err() { return Vec::new(); }
     let mut out = Vec::new();
     let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         for e in rd.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.file_attributes() & 0x400 != 0 { continue; }
             let p = e.path();
-            if p.is_dir() {
+            if meta.is_dir() {
                 stack.push(p);
                 continue;
             }
             let Some(xml) = read_xml(&p) else { continue };
             let rel = p.strip_prefix(&root).map(|r| format!(r"\{}", r.display())).unwrap_or_default();
-            let enabled = tag(xml.split("<Settings>").nth(1).unwrap_or(""), "Enabled").is_none_or(|v| v.trim() != "false");
+            let enabled = task_enabled(&xml);
             let (detail, image) = match tag(&xml, "Exec") {
                 Some(exec) => {
                     let cmd = unescape(tag(exec, "Command").unwrap_or("").trim());
@@ -646,23 +672,38 @@ pub(crate) fn services_and_drivers() -> Vec<Item> {
 }
 
 fn set_service(name: &str, on: bool) -> Result<(), String> {
+    let cur = svc::get(name)?.ok_or_else(|| format!("{name}: not installed"))?;
+    if matches!(cur, Start::Other(_)) {
+        return Err(format!("{name}: unsupported startup type"));
+    }
+    if (cur != Start::Disabled) == on { return Ok(()); }
     if on {
-        let prev = crate::reg::read_string(Hive::Hklm, SVC_NOTE, name);
+        let prev = match crate::reg::read_exact(Hive::Hklm, SVC_NOTE, name)? {
+            Some(Value::Sz(v)) => Some(v),
+            None => None,
+            _ => return Err(format!("{name}: invalid startup backup")),
+        };
         let start = match prev.as_deref() {
             Some("AutomaticDelayed") => Start::AutomaticDelayed,
             Some("Manual") => Start::Manual,
-            _ => Start::Automatic,
+            Some("Automatic") | None => Start::Automatic,
+            _ => return Err(format!("{name}: invalid startup backup")),
         };
-        svc::set(name, start)?;
-        crate::reg::write(Hive::Hklm, SVC_NOTE, name, None)
+        if let Err(e) = svc::set(name, start) {
+            // The base type can change before the delayed-start flag fails.
+            if matches!(svc::get(name), Ok(Some(now)) if now != cur) {
+                svc::set(name, cur).map_err(|restore| format!("{e} | {restore}"))?;
+            }
+            return Err(e);
+        }
+        crate::tweaks::write_checked(Hive::Hklm, SVC_NOTE, name, None)
     } else {
-        let cur = svc::get(name)?.ok_or_else(|| format!("{name}: not installed"))?;
         let word = match cur {
             Start::AutomaticDelayed => "AutomaticDelayed",
             Start::Manual => "Manual",
             _ => "Automatic",
         };
-        crate::reg::write(Hive::Hklm, SVC_NOTE, name, Some(&Value::Sz(word.into())))?;
+        crate::tweaks::write_checked(Hive::Hklm, SVC_NOTE, name, Some(&Value::Sz(word.into())))?;
         svc::set(name, Start::Disabled)
     }
 }
@@ -728,7 +769,7 @@ fn explorer() -> Vec<Item> {
 }
 
 fn set_shell_ext(clsid: &str, on: bool) -> Result<(), String> {
-    crate::reg::write(Hive::Hklm, BLOCKED, clsid, if on { None } else { Some(Value::Sz(String::new())) }.as_ref())
+    crate::tweaks::startup_switch(Hive::Hklm, BLOCKED, on, &[(clsid, (!on).then(|| Value::Sz(String::new())))], |v| Some(v.is_none()))
 }
 
 // ───────────────────────────── places viruses use ─────────────────────────────
@@ -925,6 +966,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_task_respects_policy_and_restores_both_values() {
+        let path = format!(r"Software\FerroTune\TestStoreTask{}", std::process::id());
+        assert!(set_store_task(&path, true).is_err());
+        let key = Key::create(Hive::Hkcu, &path).unwrap();
+        for state in 0..=4 {
+            key.set("State", &Value::Dword(state)).unwrap();
+            if state > 2 {
+                assert!(set_store_task(&path, state != 4).is_err());
+            } else {
+                set_store_task(&path, state != 2).unwrap();
+                set_store_task(&path, state == 2).unwrap();
+            }
+            assert_eq!(key.exact("State").unwrap(), Some(Value::Dword(state)));
+            assert_eq!(key.exact("UserEnabledStartupOnce").unwrap(), None);
+        }
+        drop(key);
+        crate::reg::delete_tree(Hive::Hkcu, &path).unwrap();
+    }
+
+    #[test]
     fn images() {
         let w = win_dir();
         assert_eq!(image_of(r"\SystemRoot\System32\drivers\acpi.sys"), Some(w.join(r"System32\drivers\acpi.sys")));
@@ -967,7 +1028,7 @@ mod tests {
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
                 let p = e.path();
-                if p.is_dir() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
                     if let Some(t) = lnk_target(&p) {
@@ -995,6 +1056,9 @@ mod tests {
     fn task_tags() {
         assert_eq!(tag(r#"<Actions><Exec id="a"><Command>x</Command></Exec></Actions>"#, "Exec"), Some("<Command>x</Command>"));
         assert_eq!(tag("<Executable>no</Executable>", "Exec"), None);
+        assert!(task_enabled("<Triggers><Enabled>false</Enabled></Triggers><Settings/>"));
+        assert!(!task_enabled(r#"<Settings id="s"><Enabled> false </Enabled></Settings>"#));
+        assert!(!task_enabled("<Settings><Enabled>0</Enabled></Settings>"));
     }
 
     #[test]
@@ -1019,13 +1083,34 @@ mod tests {
         eprintln!("total {} windows {}", v.len(), v.iter().filter(|i| i.windows).count());
     }
 
+    #[test]
+    fn existing_destinations_are_never_merged_or_replaced() {
+        let base = format!(r"Software\FerroTune\TestCollision{}",std::process::id());
+        let off = format!(r"{base}\{AR_OFF}");
+        for (key, value) in [(&base, 7), (&off, 8)] {
+            Key::create(Hive::Hkcu, key).unwrap().set("Prog", &Value::Dword(value)).unwrap();
+            Key::create(Hive::Hkcu, &format!(r"{key}\Sub")).unwrap().set("", &Value::Dword(value)).unwrap();
+        }
+        for on in [false, true] {
+            assert!(set_moved(Hive::Hkcu, &base, "Prog", false, on).is_err());
+            assert!(set_moved(Hive::Hkcu, &base, "Sub", true, on).is_err());
+        }
+        for (key, value) in [(&base, 7), (&off, 8)] {
+            assert_eq!(crate::reg::read(Hive::Hkcu, key,"Prog"), Some(Value::Dword(value)));
+            assert_eq!(crate::reg::read(Hive::Hkcu, &format!(r"{key}\Sub"),""), Some(Value::Dword(value)));
+        }
+        crate::reg::delete_tree(Hive::Hkcu, &base).unwrap();
+    }
+
     /// Moving keys / values to AutorunsDisabled and back, on a scratch key of our own (HKCU\Software\FerroTuneTest).
     #[test]
     fn moved_roundtrip() {
         if std::env::var("FERROTUNE_REG_TEST").is_err() {
             return;
         }
-        let base = r"Software\FerroTuneTest";
+        let path = format!(r"Software\FerroTuneTest-Moved-{}", std::process::id());
+        let base = path.as_str();
+        assert!(Key::open(Hive::Hkcu, base, false).unwrap().is_none());
         Key::create(Hive::Hkcu, &format!(r"{base}\{{1111}}")).unwrap().set("", &Value::Sz("bho".into())).unwrap();
         Key::create(Hive::Hkcu, base).unwrap().set("Prog", &Value::Sz(r"C:\x.exe".into())).unwrap();
         let r = (|| -> Result<(), String> {

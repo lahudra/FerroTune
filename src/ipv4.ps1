@@ -37,7 +37,8 @@ try {
     $saved = @()
     if (Test-Path -LiteralPath $key) {
         $json = (Get-ItemProperty -LiteralPath $key).$entry
-        if ($json) { $saved = @(ConvertFrom-Json -InputObject $json) }
+        # Windows PowerShell 5.1 emits the entire JSON array as one pipeline object.
+        if ($json) { $saved = @((ConvertFrom-Json -InputObject $json)) }
     }
     foreach ($record in $saved) {
         if ($record.component -notin $components -or !([guid]$record.id)) { throw 'Invalid binding journal' }

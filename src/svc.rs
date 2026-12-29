@@ -26,14 +26,13 @@ impl Drop for Handle {
     }
 }
 
-fn open(name: &str, write: bool) -> Result<Option<(Handle, Handle)>, String> {
+fn open(name: &str, access: u32) -> Result<Option<(Handle, Handle)>, String> {
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
         if scm.is_null() {
             return Err(format!("OpenSCManager: Win32 error {}", GetLastError()));
         }
         let scm = Handle(scm);
-        let access = if write { SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG } else { SERVICE_QUERY_CONFIG };
         let n = wide(name);
         let h = OpenServiceW(scm.0, n.as_ptr(), access);
         if h.is_null() {
@@ -47,27 +46,55 @@ fn open(name: &str, write: bool) -> Result<Option<(Handle, Handle)>, String> {
     }
 }
 
-/// Is the service running right now?
-pub fn running(name: &str) -> bool {
+fn runtime(h: &Handle, name: &str) -> Result<u32, String> {
     unsafe {
-        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
-        if scm.is_null() {
-            return false;
-        }
-        let scm = Handle(scm);
-        let h = OpenServiceW(scm.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS);
-        if h.is_null() {
-            return false;
-        }
-        let h = Handle(h);
         let mut st: SERVICE_STATUS = std::mem::zeroed();
-        QueryServiceStatus(h.0, &mut st) != 0 && st.dwCurrentState != SERVICE_STOPPED
+        if QueryServiceStatus(h.0, &mut st) == 0 {
+            return Err(format!("{name}: QueryServiceStatus error {}", GetLastError()));
+        }
+        Ok(st.dwCurrentState)
     }
 }
 
-/// Current startup type, or `None` if the service is not installed.
+pub fn running(name: &str) -> bool {
+    let Ok(Some((_scm, h))) = open(name, SERVICE_QUERY_STATUS) else { return false };
+    runtime(&h, name).is_ok_and(|state| state != SERVICE_STOPPED)
+}
+
+/// Both reads use the same service handle. A failed query must not look like a stopped service.
+pub fn inspect(name: &str) -> Result<Option<(Start, u32)>, String> {
+    let Some((_scm, h)) = open(name, SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS)? else { return Ok(None) };
+    Ok(Some((startup(&h, name)?, runtime(&h, name)?)))
+}
+
+pub fn describe(start: Start, state: u32) -> String {
+    use crate::sys::l;
+    let mode = match start {
+        Start::Disabled => l("запуск отключён", "startup disabled"),
+        Start::Manual => l("вручную", "manual"),
+        Start::Automatic => l("автоматически", "automatic"),
+        Start::AutomaticDelayed => l("отложенный запуск", "delayed automatic"),
+        Start::Other(_) => l("системный драйвер", "system driver"),
+    };
+    let current = match state {
+        SERVICE_RUNNING => l("работает", "running"),
+        SERVICE_STOPPED => l("остановлена", "stopped"),
+        SERVICE_PAUSED => l("приостановлена", "paused"),
+        SERVICE_START_PENDING => l("запускается", "starting"),
+        SERVICE_STOP_PENDING => l("останавливается", "stopping"),
+        SERVICE_PAUSE_PENDING => l("приостанавливается", "pausing"),
+        SERVICE_CONTINUE_PENDING => l("возобновляется", "resuming"),
+        _ => l("состояние неизвестно", "unknown state"),
+    };
+    format!("{mode} · {current}")
+}
+
 pub fn get(name: &str) -> Result<Option<Start>, String> {
-    let Some((_scm, h)) = open(name, false)? else { return Ok(None) };
+    let Some((_scm, h)) = open(name, SERVICE_QUERY_CONFIG)? else { return Ok(None) };
+    startup(&h, name).map(Some)
+}
+
+fn startup(h: &Handle, name: &str) -> Result<Start, String> {
     unsafe {
         let mut need = 0u32;
         QueryServiceConfigW(h.0, std::ptr::null_mut(), 0, &mut need);
@@ -80,14 +107,14 @@ pub fn get(name: &str) -> Result<Option<Start>, String> {
             return Err(format!("{name}: QueryServiceConfig error {}", GetLastError()));
         }
         let start = (*cfg).dwStartType;
-        Ok(Some(match start {
+        Ok(match start {
             SERVICE_AUTO_START => {
-                if delayed(&h)? { Start::AutomaticDelayed } else { Start::Automatic }
+                if delayed(h)? { Start::AutomaticDelayed } else { Start::Automatic }
             }
             SERVICE_DEMAND_START => Start::Manual,
             SERVICE_DISABLED => Start::Disabled,
             other => Start::Other(other),
-        }))
+        })
     }
 }
 
@@ -112,7 +139,14 @@ pub fn set(name: &str, start: Start) -> Result<(), String> {
         Start::Disabled => (SERVICE_DISABLED, false),
         Start::Other(_) => return Err(format!("{name}: refusing to change a boot/system driver")),
     };
-    let Some((_scm, h)) = open(name, true)? else { return Ok(()) };
+    let Some((_scm, h)) = open(name, SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG)? else {
+        return Err(format!("{name}: service unavailable"));
+    };
+    let before = startup(&h, name)?;
+    if matches!(before, Start::Other(_)) {
+        return Err(format!("{name}: refusing to change a boot/system driver"));
+    }
+    if start == before { return Ok(()); }
     unsafe {
         let ok = ChangeServiceConfigW(
             h.0,
@@ -136,6 +170,9 @@ pub fn set(name: &str, start: Start) -> Result<(), String> {
                 return Err(format!("{name}: ChangeServiceConfig2 error {}", GetLastError()));
             }
         }
+    }
+    if startup(&h, name)? != start {
+        return Err(format!("{name}: startup type verification failed"));
     }
     Ok(())
 }
